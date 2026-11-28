@@ -1,7 +1,8 @@
 param(
     [ValidateSet('win-x64', 'win-arm64')]
     [string[]]$Runtime = @('win-x64', 'win-arm64'),
-    [string]$Compiler = 'ISCC.exe'
+    [string]$Compiler = 'ISCC.exe',
+    [switch]$Checksum
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +28,15 @@ try {
 
         & $iscc /Qp "/DArchitecture=$architecture" "/DVersion=$version" "/DPublishDir=$payload" "/O$output" $definition
         if ($LASTEXITCODE -ne 0) { throw "Luqri installer build failed for $rid ($LASTEXITCODE)." }
-        Write-Output (Join-Path $output "Luqri-Setup-$architecture.exe")
+        $name = "Luqri-Setup-$architecture.exe"
+        $installer = Join-Path $output $name
+        Write-Output $installer
+        if ($Checksum) {
+            $sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumPath = "$installer.sha256"
+            Set-Content -LiteralPath $checksumPath -Value "$sha256  $name" -Encoding ASCII
+            Write-Output $checksumPath
+        }
     }
 }
 finally {

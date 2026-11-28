@@ -11,13 +11,15 @@ internal sealed class ScreenCapture
     private readonly List<SelectionOverlay> windows = new();
     private TaskCompletionSource<Region?>? pending;
     private nint previousWindow;
+    private bool restoreFocus;
 
     public sealed record Region(Drawing.Rectangle Bounds, Drawing.Point Anchor);
 
-    public Task<Region?> SelectAsync()
+    public Task<Region?> SelectAsync(bool restoreFocus = true)
     {
         Cancel();
         previousWindow = Native.GetForegroundWindow();
+        this.restoreFocus = restoreFocus;
         var cursor = Forms.Cursor.Position;
         var completion = new TaskCompletionSource<Region?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending = completion;
@@ -26,6 +28,12 @@ internal sealed class ScreenCapture
             foreach (var screen in Forms.Screen.AllScreens)
             {
                 var overlay = new SelectionOverlay(screen.Bounds, screen.Bounds.Contains(cursor), Finish);
+                overlay.Closed += (_, _) =>
+                {
+                    if (pending != completion) return;
+                    windows.Remove(overlay);
+                    Finish(null);
+                };
                 windows.Add(overlay);
                 Native.FitOverlay(overlay, screen.Bounds);
                 overlay.Show();
@@ -113,7 +121,7 @@ internal sealed class ScreenCapture
         var hadFocus = windows.Any(window => window.IsActive);
         foreach (var window in windows) window.Close();
         windows.Clear();
-        if (hadFocus && previousWindow != 0) Native.SetForegroundWindow(previousWindow);
+        if (hadFocus && previousWindow != 0 && (restoreFocus || region is null)) Native.SetForegroundWindow(previousWindow);
         completion.TrySetResult(region);
     }
 

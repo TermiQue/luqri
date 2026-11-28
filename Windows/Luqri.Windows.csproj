@@ -2,16 +2,20 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
+    <StartupObject>Luqri.Program</StartupObject>
     <UseWPF>true</UseWPF>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <AssemblyName>Luqri</AssemblyName>
     <RootNamespace>Luqri</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <!-- WPF creates windows before the WinForms tray, so DPI awareness is set at launch. -->
+    <!-- Both process roles use the DPI settings in the application manifest. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <ApplicationIcon>Luqri.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>zh-Hans;zh-Hant</SatelliteResourceLanguages>
+    <CopyOutputSymbolsToPublishDirectory Condition="'$(Configuration)' == 'Release'">false</CopyOutputSymbolsToPublishDirectory>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Speech" Version="10.0.0" />

@@ -11,7 +11,7 @@ internal sealed class MonthlyQuota(string filePrefix, string title, decimal limi
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(1);
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly Dictionary<string, State> states = new();
-    private sealed record StoredUsage(string Month, decimal Used);
+    private sealed record StoredUsage(string Month, decimal Used, DateTimeOffset? CheckedAt);
 
     private sealed class State(string path, string month, decimal used)
     {
@@ -19,17 +19,18 @@ internal sealed class MonthlyQuota(string filePrefix, string title, decimal limi
         public string Month { get; } = month;
         public decimal Used { get; set; } = used;
         public DateTimeOffset? RefreshedAt { get; set; }
+        public DateTimeOffset? Checkpoint { get; set; }
     }
 
-    public async Task<decimal> ReadAsync(Credentials credentials, DateTimeOffset now,
+    public async Task<UsageSnapshot?> ReadAsync(Credentials credentials, DateTimeOffset now, bool cached,
         Func<Credentials, DateTimeOffset, CancellationToken, Task<decimal>> query, CancellationToken token)
     {
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             var state = GetState(credentials, now);
-            await RefreshAsync(state, credentials, now, query, token).ConfigureAwait(false);
-            return state.Used;
+            if (!cached) await RefreshAsync(state, credentials, now, query, token).ConfigureAwait(false);
+            return state.RefreshedAt is not null || state.Used > 0 ? new(state.Used, state.RefreshedAt) : null;
         }
         finally { gate.Release(); }
     }
@@ -82,7 +83,8 @@ internal sealed class MonthlyQuota(string filePrefix, string title, decimal limi
     {
         if (state.RefreshedAt is { } refreshed && now >= refreshed && now - refreshed < RefreshInterval) return;
         var observed = await query(credentials, now, token).ConfigureAwait(false);
-        if (observed > state.Used) Store(state, observed);
+        if (observed > state.Used || state.Checkpoint is not { } checkpoint || now - checkpoint >= TimeSpan.FromHours(12))
+            Store(state, Math.Max(state.Used, observed), now);
         state.RefreshedAt = now;
     }
 
@@ -93,19 +95,25 @@ internal sealed class MonthlyQuota(string filePrefix, string title, decimal limi
         var path = Preferences.QuotaPath($"{filePrefix}-{fingerprint}.usage.json");
         if (states.TryGetValue(path, out var current) && current.Month == month) return current;
 
-        decimal used = 0;
+        var state = new State(path, month, 0);
         if (File.Exists(path))
         {
             var saved = JsonSerializer.Deserialize<StoredUsage>(File.ReadAllBytes(path))
                 ?? throw new InvalidOperationException("本地用量记录无法读取。");
-            if (saved.Month == month) used = Math.Max(0, saved.Used);
+            if (saved.Month == month)
+            {
+                state.Used = Math.Max(0, saved.Used);
+                state.RefreshedAt = state.Checkpoint = saved.CheckedAt;
+            }
         }
-        return states[path] = new(path, month, used);
+        return states[path] = state;
     }
 
-    private static void Store(State state, decimal used)
+    private static void Store(State state, decimal used, DateTimeOffset? checkedAt = null)
     {
-        Preferences.WriteAtomically(state.Path, JsonSerializer.SerializeToUtf8Bytes(new StoredUsage(state.Month, used)));
+        checkedAt ??= state.RefreshedAt;
+        Preferences.WriteAtomically(state.Path, JsonSerializer.SerializeToUtf8Bytes(new StoredUsage(state.Month, used, checkedAt)));
+        state.Checkpoint = checkedAt;
         state.Used = used;
     }
 }
