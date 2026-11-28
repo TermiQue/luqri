@@ -2,7 +2,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Threading;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
@@ -24,10 +23,12 @@ internal static class Native
     [DllImport("user32")] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
     [DllImport("user32")] private static extern bool GetWindowRect(nint window, out WindowRect rect);
     [DllImport("dwmapi")] internal static extern int DwmFlush();
+    [DllImport("dwmapi")] private static extern int DwmSetWindowAttribute(nint window, uint attribute, ref int value, uint size);
 
     private const uint DontSize = 0x0001;
     private const uint DontChangeZOrder = 0x0004;
     private const uint DontActivate = 0x0010;
+    private const uint CloakWindow = 13;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WindowRect { public int Left, Top, Right, Bottom; }
@@ -73,14 +74,19 @@ internal static class Native
 
     internal static nint WindowHandle(Window window) => new WindowInteropHelper(window).EnsureHandle();
 
-    internal static void KeepOnScreen(Window window)
+    internal static double KeepTranslationOnScreen(Window window)
     {
         var handle = WindowHandle(window);
-        if (!GetWindowRect(handle, out var rect)) return;
         var work = Forms.Screen.FromHandle(handle).WorkingArea;
-        var x = Math.Clamp(rect.Left, work.Left, Math.Max(work.Left, work.Right - (rect.Right - rect.Left)));
-        var y = Math.Clamp(rect.Top, work.Top, Math.Max(work.Top, work.Bottom - (rect.Bottom - rect.Top)));
+        const int margin = 8;
+        var scale = Math.Max(96, GetDpiForWindow(handle)) / 96.0;
+        if (!GetWindowRect(handle, out var rect)) return work.Height / scale;
+        var x = Math.Clamp(rect.Left, work.Left + margin, Math.Max(work.Left + margin, work.Right - margin - (rect.Right - rect.Left)));
+        var minimumVisibleHeight = (int)Math.Ceiling(140 * scale);
+        var y = Math.Clamp(rect.Top, work.Top + margin, Math.Max(work.Top + margin, work.Bottom - margin - minimumVisibleHeight));
+        window.MaxHeight = Math.Max(1, (work.Bottom - margin - y) / scale);
         if (x != rect.Left || y != rect.Top) SetWindowPos(handle, 0, x, y, 0, 0, DontChangeZOrder | DontActivate | DontSize);
+        return work.Height / scale;
     }
 
     internal static void FitOverlay(Window window, Drawing.Rectangle bounds)
@@ -93,39 +99,70 @@ internal static class Native
         SetWindowPos(hwnd, 0, bounds.X, bounds.Y, bounds.Width, bounds.Height, DontChangeZOrder | DontActivate);
     }
 
-    internal static void ShowPositioned(Window window, Drawing.Point anchor, bool aboveCenter = false, bool byCursor = false)
+    internal static void ShowPositioned(Window window, Drawing.Point anchor, bool aboveCenter = false, bool byCursor = false,
+        Action<double>? setScreenHeight = null)
     {
-        var opacity = window.Opacity;
-        // SizeToContent settles during the first layout, so keep layered windows transparent until they are positioned.
-        if (window.AllowsTransparency) window.SetCurrentValue(UIElement.OpacityProperty, 0.0);
-
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
         var hwnd = WindowHandle(window);
         var screen = Forms.Screen.FromPoint(anchor);
         var work = screen.WorkingArea;
-        SetWindowPos(hwnd, 0, work.Left, work.Top, 0, 0, DontChangeZOrder | DontActivate | DontSize);
-        var scale = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
-        window.MaxWidth = Math.Max(1, work.Width / scale - 16);
-        window.MaxHeight = Math.Max(1, work.Height / scale - 16);
-        window.Top = work.Top / scale;
-        window.Left = work.Left / scale;
-        window.Show();
-        window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        const uint moveOnly = DontChangeZOrder | DontActivate | DontSize;
+        var margin = aboveCenter ? 8 : 4;
+        var cloak = 1;
+        // Hide the whole HWND, including the title bar, while WPF attaches and measures its content.
+        var cloaked = DwmSetWindowAttribute(hwnd, CloakWindow, ref cloak, sizeof(int)) >= 0;
+        var hideLayer = !cloaked && window.AllowsTransparency;
+        var opacity = window.Opacity;
+        var activate = window.ShowActivated;
+        if (hideLayer) window.SetCurrentValue(UIElement.OpacityProperty, 0.0);
+
+        try
         {
-            if (!window.IsVisible) return;
+            SetWindowPos(hwnd, 0, work.Left + work.Width / 2, work.Top + work.Height / 2, 0, 0, moveOnly);
+            var scale = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
+            window.MaxWidth = Math.Max(1, work.Width / scale - 16);
+            window.MaxHeight = Math.Max(1, work.Height / scale - 16);
+            setScreenHeight?.Invoke(work.Height / scale);
+            Position(scale);
+            window.ShowActivated = false;
+            window.Show();
             window.UpdateLayout();
-            if (GetWindowRect(hwnd, out var rect))
+            Position();
+            if (aboveCenter)
             {
-                var width = rect.Right - rect.Left;
-                var height = rect.Bottom - rect.Top;
-                var x = byCursor ? anchor.X + 12 : work.Left + (work.Width - width) / 2;
-                var y = byCursor ? anchor.Y + 12 : work.Top + (work.Height - height) / 2;
-                if (aboveCenter) y -= (int)(screen.Bounds.Height * 0.12);
-                x = Math.Clamp(x, work.Left + 4, Math.Max(work.Left + 4, work.Right - width - 4));
-                y = Math.Clamp(y, work.Top + 4, Math.Max(work.Top + 4, work.Bottom - height - 4));
-                SetWindowPos(hwnd, 0, x, y, 0, 0, DontChangeZOrder | DontActivate | DontSize);
+                KeepTranslationOnScreen(window);
+                window.UpdateLayout();
             }
-            if (window.AllowsTransparency) window.SetCurrentValue(UIElement.OpacityProperty, opacity);
-        });
+        }
+        finally
+        {
+            window.ShowActivated = activate;
+            if (hideLayer) window.SetCurrentValue(UIElement.OpacityProperty, opacity);
+            if (cloaked)
+            {
+                cloak = 0;
+                DwmSetWindowAttribute(hwnd, CloakWindow, ref cloak, sizeof(int));
+            }
+        }
+        if (activate && window.IsVisible) window.Activate();
+
+        void Position(double? initialScale = null)
+        {
+            if (!GetWindowRect(hwnd, out var rect)) return;
+            var width = rect.Right - rect.Left;
+            var height = rect.Bottom - rect.Top;
+            var x = byCursor ? anchor.X + 12 : work.Left + (work.Width - width) / 2;
+            var y = byCursor ? anchor.Y + 12 : work.Top + (work.Height - height) / 2;
+            if (aboveCenter) y -= (int)(screen.Bounds.Height * 0.12);
+            x = Math.Clamp(x, work.Left + margin, Math.Max(work.Left + margin, work.Right - width - margin));
+            y = Math.Clamp(y, work.Top + margin, Math.Max(work.Top + margin, work.Bottom - height - margin));
+            if (initialScale is { } scale)
+            {
+                window.Left = x / scale;
+                window.Top = y / scale;
+            }
+            SetWindowPos(hwnd, 0, x, y, 0, 0, moveOnly);
+        }
     }
 }
 

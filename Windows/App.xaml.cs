@@ -191,7 +191,7 @@ public partial class App : Application
             if (positionUpdate is { Status: DispatcherOperationStatus.Pending }) return;
             positionUpdate = window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
-                if (window.IsVisible) Native.KeepOnScreen(window);
+                if (window.IsVisible) Native.KeepTranslationOnScreen(window);
             });
         }
         window.SizeChanged += (_, _) => SchedulePositionUpdate();
