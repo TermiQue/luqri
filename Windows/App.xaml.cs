@@ -70,10 +70,12 @@ public partial class App : Application
         if (light is not 0) return;
         var colors = new Dictionary<string, string>
         {
-            ["Surface"] = "#232323", ["Card"] = "#303030", ["SettingsCard"] = "#292929",
+            ["Surface"] = "#232323", ["SettingsCard"] = "#292929",
             ["Ink"] = "#F4F4F4", ["Muted"] = "#B8B8B8", ["Line"] = "#494949",
             ["Hover"] = "#454545", ["ButtonFill"] = "#434343", ["FocusRing"] = "#659DFC",
-            ["Danger"] = "#FF9D97"
+            ["Danger"] = "#FF9D97",
+            ["TranslationSurface"] = "#1E1E1E", ["TranslationCard"] = "#2A2A2A",
+            ["TranslationOutline"] = "#454545", ["TranslationAccent"] = "#0A84FF", ["TranslationFocus"] = "#800A84FF"
         };
         foreach (var (name, hex) in colors)
             Resources[name] = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)
@@ -175,9 +177,10 @@ public partial class App : Application
         translation?.Dismiss();
         var window = translation ?? CreateTranslationWindow();
         window.PrepareToShow();
-        Native.ShowPositioned(window, anchor, aboveCenter: true);
+        var loading = window.LoadAsync(text, image, ocrProvider);
+        Native.ShowPositioned(window, anchor, aboveCenter: true, setScreenHeight: window.SetScreenHeight);
         window.FocusEditor();
-        return window.LoadAsync(text, image, ocrProvider);
+        return loading;
     }
 
     private TranslationWindow CreateTranslationWindow()
@@ -191,7 +194,7 @@ public partial class App : Application
             if (positionUpdate is { Status: DispatcherOperationStatus.Pending }) return;
             positionUpdate = window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
-                if (window.IsVisible) Native.KeepTranslationOnScreen(window);
+                if (window.IsVisible) window.SetScreenHeight(Native.KeepTranslationOnScreen(window));
             });
         }
         window.SizeChanged += (_, _) => SchedulePositionUpdate();

@@ -7,8 +7,11 @@ namespace Luqri;
 public partial class TranslationResultCard : UserControl
 {
     private bool expanded = true;
+    private bool sourceHasText;
+    private bool hasTranslation;
 
-    internal event Action<TranslationResultCard>? Collapsed;
+    internal bool IsExpanded => expanded;
+    internal event Action<TranslationResultCard>? ExpansionChanged;
     internal event Action<TranslationResultCard>? CopyRequested;
     internal event Action<TranslationResultCard>? SpeakRequested;
 
@@ -23,32 +26,49 @@ public partial class TranslationResultCard : UserControl
 
     internal void Reset()
     {
+        hasTranslation = false;
         Result.Text = "";
         ResultCopyIcon.Glyph = "copy";
-        ResultStatus.Text = "按 Ctrl+Enter 翻译";
+        ResultStatus.IsSweeping = false;
+        ResultStatus.Text = "按 Enter 翻译";
     }
+
+    internal void RestoreExpansion() => expanded = true;
 
     internal void BeginTranslation()
     {
         expanded = true;
-        ResultStatus.Text = "正在翻译…";
+        ResultStatus.Text = "正在翻译";
+        ResultStatus.IsSweeping = true;
+    }
+
+    internal void FinishTranslation(string? text, string? error = null)
+    {
+        ResultStatus.IsSweeping = false;
+        hasTranslation = !string.IsNullOrEmpty(text);
+        Result.Text = hasTranslation ? text! : error ?? "服务未返回译文。";
+        AutomationProperties.SetName(Result, hasTranslation ? "译文" : "翻译失败");
     }
 
     internal void UpdateLayoutState(bool hasText)
     {
-        ServiceHeader.IsEnabled = hasText;
-        ResultPanel.Visibility = expanded && hasText ? Visibility.Visible : Visibility.Collapsed;
-        Chevron.Glyph = ResultPanel.Visibility == Visibility.Visible ? "chevron-down" : "chevron-right";
-        var hasResult = Result.Text.Length != 0;
-        ResultStatus.Visibility = hasResult ? Visibility.Collapsed : Visibility.Visible;
-        Result.Visibility = ResultActions.Visibility = hasResult ? Visibility.Visible : Visibility.Collapsed;
+        sourceHasText = hasText;
+        var showsOutput = expanded && hasText;
+        ResultPanel.Visibility = showsOutput ? Visibility.Visible : Visibility.Collapsed;
+        Chevron.Glyph = showsOutput ? "chevron-down" : "chevron-right";
+        AutomationProperties.SetItemStatus(ServiceHeader, showsOutput ? "已展开" : "已折叠");
+        var hasOutput = Result.Text.Length != 0;
+        ResultStatus.Visibility = hasOutput ? Visibility.Collapsed : Visibility.Visible;
+        Result.Visibility = hasOutput ? Visibility.Visible : Visibility.Collapsed;
+        ResultActions.Visibility = hasTranslation ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ToggleResult(object sender, RoutedEventArgs e)
     {
+        if (!sourceHasText) return;
         expanded = !expanded;
-        if (!expanded) Collapsed?.Invoke(this);
-        UpdateLayoutState(ServiceHeader.IsEnabled);
+        UpdateLayoutState(hasText: true);
+        ExpansionChanged?.Invoke(this);
     }
 
     private void CopyResult(object sender, RoutedEventArgs e) => CopyRequested?.Invoke(this);

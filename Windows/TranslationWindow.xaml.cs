@@ -2,7 +2,9 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Speech.Synthesis;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -25,6 +27,7 @@ public partial class TranslationWindow : Window
     private bool initialized;
     private TranslationLanguage? resultLanguage;
     private string? inputError;
+    private double screenHeight = double.PositiveInfinity;
 
     internal TranslationWindow(Preferences preferences, WindowSession session, Action openSettings)
     {
@@ -33,6 +36,7 @@ public partial class TranslationWindow : Window
         this.openSettings = openSettings;
         InitializeComponent();
         initialized = true;
+        Editor.SizeChanged += (_, _) => UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
         Loaded += (_, _) => Editor.Focus();
         Activated += (_, _) => tookFocus = true;
         UpdateControls();
@@ -50,6 +54,13 @@ public partial class TranslationWindow : Window
 
     internal void FocusEditor() => Editor.Focus();
 
+    internal void SetScreenHeight(double height)
+    {
+        if (screenHeight == height) return;
+        screenHeight = height;
+        UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
+    }
+
     internal void Dismiss()
     {
         if (!IsVisible) return;
@@ -60,9 +71,11 @@ public partial class TranslationWindow : Window
         CancelWork();
         StopSpeech();
         ClearResult();
+        foreach (var card in results.Values) card.RestoreExpansion();
         inputError = null;
         Editor.Clear();
         SourceCopyIcon.Glyph = "copy";
+        ClipboardHint.Visibility = Visibility.Collapsed;
         SetNotice(null);
         WindowScroll.ScrollToTop();
         UpdateControls();
@@ -100,7 +113,7 @@ public partial class TranslationWindow : Window
                 }
                 current.Dispose();
             }
-            if (!IsVisible) return;
+            if (current.IsCancellationRequested) return;
         }
         if (string.IsNullOrWhiteSpace(text)) return;
         Editor.Text = text;
@@ -147,12 +160,12 @@ public partial class TranslationWindow : Window
                 {
                     Provider = provider, Text = input, Source = source?.Code, Target = target.Code
                 }, current.Token);
-                if (!current.IsCancellationRequested) card.Result.Text = result.Text ?? "";
+                if (!current.IsCancellationRequested) card.FinishTranslation(result.Text);
             }
             catch (OperationCanceledException) when (current.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!current.IsCancellationRequested) card.ResultStatus.Text = CloudServices.DescribeError(provider, error);
+                if (!current.IsCancellationRequested) card.FinishTranslation(null, CloudServices.DescribeError(provider, error));
             }
             if (!current.IsCancellationRequested) card.UpdateLayoutState(hasText: true);
         }
@@ -191,9 +204,10 @@ public partial class TranslationWindow : Window
         var hasProvider = CloudServices.Providers.Any(preferences.UsesTranslation);
         Editor.IsReadOnly = loadingInput;
         Placeholder.Visibility = text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        Placeholder.Text = loadingInput ? "正在识别文字…" : inputError ?? "输入或粘贴文字…";
+        Placeholder.Text = loadingInput ? "正在识别文字" : inputError ?? "输入或粘贴文字";
+        Placeholder.IsSweeping = loadingInput;
         SourceSpeak.IsEnabled = SourceCopy.IsEnabled = hasText;
-        TranslateButton.IsEnabled = hasText && !loadingInput && work is null && hasProvider;
+        TranslateButton.IsEnabled = !loadingInput && work is null && hasProvider;
         PasteButton.IsEnabled = !loadingInput;
         DisabledCard.Visibility = hasProvider ? Visibility.Collapsed : Visibility.Visible;
         foreach (var provider in CloudServices.Providers)
@@ -206,13 +220,41 @@ public partial class TranslationWindow : Window
             }
             else if (results.TryGetValue(provider, out var card)) card.Visibility = Visibility.Collapsed;
         }
+        if (hasText) ClipboardHint.Visibility = Visibility.Collapsed;
+        UpdateContentHeights(hasText);
+    }
+
+    private void UpdateContentHeights(bool hasText)
+    {
+        var providers = 0;
+        var expanded = 0;
+        foreach (var card in results.Values)
+        {
+            if (card.Visibility != Visibility.Visible) continue;
+            providers++;
+            if (hasText && card.IsExpanded) expanded++;
+        }
+
+        var visibleResults = Math.Max(1, expanded);
+        // Reserve the shadow gutter, card controls and scrollable output on short displays.
+        var contentHeight = screenHeight - 48 - 110 - 42 * providers - 50 * visibleResults;
+        if (Notice.Visibility == Visibility.Visible) contentHeight -= 32;
+        var editorLimit = contentHeight - 48 * visibleResults;
+        Editor.MaxHeight = Math.Max(Editor.MinHeight, Math.Min(176, Math.Min((screenHeight - 48) * 0.3, editorLimit)));
+        var editorHeight = Math.Clamp(Editor.ActualHeight, Editor.MinHeight, Editor.MaxHeight);
+        var resultHeight = Math.Clamp((contentHeight - editorHeight) / visibleResults, 24, expanded > 1 ? 160 : 220);
+        foreach (var card in results.Values) card.Result.MaxHeight = resultHeight;
     }
 
     private TranslationResultCard GetResultCard(CloudProvider provider)
     {
         if (results.TryGetValue(provider, out var existing)) return existing;
         var card = new TranslationResultCard(provider);
-        card.Collapsed += result => { if (speakingResult == result) StopSpeech(); };
+        card.ExpansionChanged += result =>
+        {
+            if (!result.IsExpanded && speakingResult == result) StopSpeech();
+            UpdateContentHeights(hasText: true);
+        };
         card.CopyRequested += result => Copy(result.Result.Text, result.ResultCopyIcon);
         card.SpeakRequested += result => Speak(result.Result.Text, resultLanguage, result);
         results.Add(provider, card);
@@ -232,7 +274,7 @@ public partial class TranslationWindow : Window
         else if ((modifiers == ModifierKeys.Control && e.Key == Key.OemComma))
         {
             e.Handled = true;
-            openSettings();
+            ShowSettings();
         }
         else if (modifiers == ModifierKeys.Control && e.Key == Key.H)
         {
@@ -252,17 +294,31 @@ public partial class TranslationWindow : Window
         }
     }
 
+    private void OnPreviewScroll(object sender, MouseWheelEventArgs e)
+    {
+        if (WindowScroll.ScrollableHeight <= 0 || e.OriginalSource is not Visual source) return;
+        for (DependencyObject? view = source; view is Visual && view != WindowScroll; view = VisualTreeHelper.GetParent(view))
+        {
+            if (view is not ScrollViewer inner) continue;
+            var canScroll = e.Delta > 0 ? inner.VerticalOffset > 0 : inner.VerticalOffset < inner.ScrollableHeight;
+            if (canScroll) return;
+            WindowScroll.ScrollToVerticalOffset(WindowScroll.VerticalOffset - e.Delta * 0.4);
+            e.Handled = true;
+            return;
+        }
+    }
+
     private void TogglePin(object sender, RoutedEventArgs e)
-        => SetPinned(!pinned);
+        => SetPinned(PinButton.IsChecked == true);
 
     private void SetPinned(bool enabled)
     {
         pinned = enabled;
-        Topmost = enabled;
-        var label = enabled ? "取消置顶" : "置顶浮窗";
+        PinButton.IsChecked = enabled;
+        Topmost = pinned;
+        var label = pinned ? "取消置顶" : "置顶浮窗";
         PinButton.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(PinButton, label);
-        PinIcon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, enabled ? "Accent" : "Ink");
     }
 
     private void OnDeactivated(object? sender, EventArgs e)
@@ -294,18 +350,30 @@ public partial class TranslationWindow : Window
         if (e.LeftButton == MouseButtonState.Pressed) DragMove();
     }
 
-    private void OpenSettings(object sender, RoutedEventArgs e) => openSettings();
-    private void CloseWindow(object sender, RoutedEventArgs e) => Dismiss();
-    private async void OnTranslate(object sender, RoutedEventArgs e) => await TranslateAsync();
+    private void ShowSettings()
+    {
+        openSettings();
+        Dismiss();
+    }
 
-    private async void PasteAndTranslate(object sender, RoutedEventArgs e)
+    private void OpenSettings(object sender, RoutedEventArgs e) => ShowSettings();
+    private void CloseWindow(object sender, RoutedEventArgs e) => Dismiss();
+    private async void OnTranslate(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(Editor.Text)) await TranslateClipboardAsync();
+        else await TranslateAsync();
+    }
+
+    private async void PasteAndTranslate(object sender, RoutedEventArgs e) => await TranslateClipboardAsync();
+
+    private async Task TranslateClipboardAsync()
     {
         try
         {
             var text = Clipboard.GetText();
             if (string.IsNullOrWhiteSpace(text))
             {
-                SetNotice("剪贴板中没有可翻译的文字");
+                if (string.IsNullOrWhiteSpace(Editor.Text)) ClipboardHint.Visibility = Visibility.Visible;
                 Editor.Focus();
                 return;
             }
@@ -383,5 +451,6 @@ public partial class TranslationWindow : Window
     {
         Notice.Text = text ?? "";
         Notice.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+        UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
     }
 }
