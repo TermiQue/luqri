@@ -19,12 +19,13 @@ public partial class TranslationWindow : Window
     private CancellationTokenSource? work;
     private SpeechSynthesizer? speech;
     private TranslationResultCard? speakingResult;
-    private bool pinned;
     private bool tookFocus;
     private bool destroying;
     private int presentation;
     private bool loadingInput;
     private bool initialized;
+    private bool hasText;
+    private bool hasCharacters;
     private TranslationLanguage? resultLanguage;
     private string? inputError;
     private double screenHeight = double.PositiveInfinity;
@@ -36,7 +37,7 @@ public partial class TranslationWindow : Window
         this.openSettings = openSettings;
         InitializeComponent();
         initialized = true;
-        Editor.SizeChanged += (_, _) => UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
+        Editor.SizeChanged += (_, _) => UpdateContentHeights();
         Loaded += (_, _) => Editor.Focus();
         Activated += (_, _) => tookFocus = true;
         UpdateControls();
@@ -58,7 +59,7 @@ public partial class TranslationWindow : Window
     {
         if (screenHeight == height) return;
         screenHeight = height;
-        UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
+        UpdateContentHeights();
     }
 
     internal void Dismiss()
@@ -73,7 +74,9 @@ public partial class TranslationWindow : Window
         ClearResult();
         foreach (var card in results.Values) card.RestoreExpansion();
         inputError = null;
+        Editor.IsUndoEnabled = false;
         Editor.Clear();
+        Editor.IsUndoEnabled = true;
         SourceCopyIcon.Glyph = "copy";
         ClipboardHint.Visibility = Visibility.Collapsed;
         SetNotice(null);
@@ -188,43 +191,49 @@ public partial class TranslationWindow : Window
     private void OnEdited(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
         if (!initialized) return;
+        var text = Editor.Text;
+        var newHasText = !string.IsNullOrWhiteSpace(text);
+        var newHasCharacters = text.Length != 0;
+        var refresh = newHasText != hasText || newHasCharacters != hasCharacters ||
+            work is not null || inputError is not null || resultLanguage is not null;
+        hasText = newHasText;
+        hasCharacters = newHasCharacters;
         CancelWork();
         inputError = null;
         StopSpeech();
         if (resultLanguage is not null) ClearResult();
         SourceCopyIcon.Glyph = "copy";
         SetNotice(null);
-        UpdateControls();
+        if (refresh) UpdateControls();
     }
 
     private void UpdateControls()
     {
-        var text = Editor.Text;
-        var hasText = !string.IsNullOrWhiteSpace(text);
-        var hasProvider = CloudServices.Providers.Any(preferences.UsesTranslation);
         Editor.IsReadOnly = loadingInput;
-        Placeholder.Visibility = text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Placeholder.Visibility = hasCharacters ? Visibility.Collapsed : Visibility.Visible;
         Placeholder.Text = loadingInput ? "正在识别文字" : inputError ?? "输入或粘贴文字";
         Placeholder.IsSweeping = loadingInput;
         SourceSpeak.IsEnabled = SourceCopy.IsEnabled = hasText;
-        TranslateButton.IsEnabled = !loadingInput && work is null && hasProvider;
         PasteButton.IsEnabled = !loadingInput;
-        DisabledCard.Visibility = hasProvider ? Visibility.Collapsed : Visibility.Visible;
+        var hasProvider = false;
         foreach (var provider in CloudServices.Providers)
         {
             if (preferences.UsesTranslation(provider))
             {
+                hasProvider = true;
                 var card = GetResultCard(provider);
                 card.Visibility = Visibility.Visible;
                 card.UpdateLayoutState(hasText);
             }
             else if (results.TryGetValue(provider, out var card)) card.Visibility = Visibility.Collapsed;
         }
+        TranslateButton.IsEnabled = !loadingInput && work is null && hasProvider;
+        DisabledCard.Visibility = hasProvider ? Visibility.Collapsed : Visibility.Visible;
         if (hasText) ClipboardHint.Visibility = Visibility.Collapsed;
-        UpdateContentHeights(hasText);
+        UpdateContentHeights();
     }
 
-    private void UpdateContentHeights(bool hasText)
+    private void UpdateContentHeights()
     {
         var providers = 0;
         var expanded = 0;
@@ -253,7 +262,7 @@ public partial class TranslationWindow : Window
         card.ExpansionChanged += result =>
         {
             if (!result.IsExpanded && speakingResult == result) StopSpeech();
-            UpdateContentHeights(hasText: true);
+            UpdateContentHeights();
         };
         card.CopyRequested += result => Copy(result.Result.Text, result.ResultCopyIcon);
         card.SpeakRequested += result => Speak(result.Result.Text, resultLanguage, result);
@@ -313,21 +322,20 @@ public partial class TranslationWindow : Window
 
     private void SetPinned(bool enabled)
     {
-        pinned = enabled;
         PinButton.IsChecked = enabled;
-        Topmost = pinned;
-        var label = pinned ? "取消置顶" : "置顶浮窗";
+        Topmost = enabled;
+        var label = enabled ? "取消置顶" : "置顶浮窗";
         PinButton.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(PinButton, label);
     }
 
     private void OnDeactivated(object? sender, EventArgs e)
     {
-        if (pinned || !tookFocus) return;
+        if (PinButton.IsChecked == true || !tookFocus) return;
         var current = presentation;
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
         {
-            if (current == presentation && IsVisible && !IsActive && !pinned) Dismiss();
+            if (current == presentation && IsVisible && !IsActive && PinButton.IsChecked != true) Dismiss();
         });
     }
 
@@ -449,8 +457,10 @@ public partial class TranslationWindow : Window
 
     private void SetNotice(string? text)
     {
+        var visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
         Notice.Text = text ?? "";
-        Notice.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
-        UpdateContentHeights(!string.IsNullOrWhiteSpace(Editor.Text));
+        if (Notice.Visibility == visibility) return;
+        Notice.Visibility = visibility;
+        UpdateContentHeights();
     }
 }

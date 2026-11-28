@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text.Json;
@@ -24,7 +25,7 @@ internal sealed record WindowMessage(WindowAction Action)
     public string? Text { get; init; }
     public string? Source { get; init; }
     public string? Target { get; init; }
-    public byte[]? Payload { get; init; }
+    [JsonIgnore] public byte[]? Payload { get; init; }
     public decimal? Used { get; init; }
     public DateTimeOffset? CheckedAt { get; init; }
     public string? Note { get; init; }
@@ -33,15 +34,19 @@ internal sealed record WindowMessage(WindowAction Action)
     public Command[]? Unavailable { get; init; }
 }
 
+[JsonSerializable(typeof(WindowMessage))]
+internal sealed partial class WindowSessionJson : JsonSerializerContext;
+
 internal sealed class WindowSession(Stream input, Stream output) : IDisposable
 {
     private const int MaximumFrameLength = 24 * 1024 * 1024;
     private const int MaximumPayloadLength = 10_000_000;
-    private static readonly JsonSerializerOptions Json = new()
+    private const int MaximumPooledEnvelopeLength = 64 * 1024;
+    private static readonly WindowSessionJson Json = new(new JsonSerializerOptions
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
+    });
     private readonly SemaphoreSlim writer = new(1, 1);
     private readonly CancellationTokenSource closing = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<WindowMessage>> replies = new();
@@ -60,10 +65,7 @@ internal sealed class WindowSession(Stream input, Stream output) : IDisposable
                 var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(sizeof(int)));
                 if (length is <= 0 or > MaximumFrameLength || payloadLength is < 0 or > MaximumPayloadLength)
                     throw new InvalidDataException("Invalid window message size.");
-                var data = GC.AllocateUninitializedArray<byte>(length);
-                await input.ReadExactlyAsync(data, token).ConfigureAwait(false);
-                var message = JsonSerializer.Deserialize<WindowMessage>(data, Json)
-                    ?? throw new InvalidDataException("Invalid window message.");
+                var message = await ReadEnvelopeAsync(length, token).ConfigureAwait(false);
                 if (payloadLength > 0)
                 {
                     var payload = GC.AllocateUninitializedArray<byte>(payloadLength);
@@ -85,6 +87,28 @@ internal sealed class WindowSession(Stream input, Stream output) : IDisposable
         }
     }
 
+    private async Task<WindowMessage> ReadEnvelopeAsync(int length, CancellationToken token)
+    {
+        var pooled = length <= MaximumPooledEnvelopeLength;
+        var buffer = pooled ? ArrayPool<byte>.Shared.Rent(length) : GC.AllocateUninitializedArray<byte>(length);
+        var envelope = buffer.AsMemory(0, length);
+        try
+        {
+            await input.ReadExactlyAsync(envelope, token).ConfigureAwait(false);
+            return JsonSerializer.Deserialize(envelope.Span, Json.WindowMessage)
+                ?? throw new InvalidDataException("Invalid window message.");
+        }
+        finally
+        {
+            if (pooled)
+            {
+                // Translation text can be private. Clear the bytes before returning them to the pool.
+                envelope.Span.Clear();
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+    }
+
     private async Task SendAsync(WindowMessage message, CancellationToken requestToken = default)
     {
         var token = closing.Token;
@@ -93,7 +117,7 @@ internal sealed class WindowSession(Stream input, Stream output) : IDisposable
         {
             requestToken.ThrowIfCancellationRequested();
             var payload = message.Payload;
-            var data = JsonSerializer.SerializeToUtf8Bytes(message with { Payload = null }, Json);
+            var data = JsonSerializer.SerializeToUtf8Bytes(message, Json.WindowMessage);
             if (data.Length > MaximumFrameLength || payload?.Length > MaximumPayloadLength)
                 throw new InvalidOperationException("窗口消息过大。");
             requestToken.ThrowIfCancellationRequested();

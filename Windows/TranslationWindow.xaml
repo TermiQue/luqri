@@ -11,11 +11,7 @@
         <ResourceDictionary Source="TranslationControls.xaml"/>
     </Window.Resources>
     <Grid Margin="16">
-        <Border Background="{DynamicResource TranslationSurface}" CornerRadius="13" IsHitTestVisible="False">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.32" RenderingBias="Performance"/>
-            </Border.Effect>
-        </Border>
+        <local:PanelShadow IsHitTestVisible="False" Margin="-16"/>
         <Border Background="{DynamicResource TranslationSurface}" BorderBrush="{DynamicResource TranslationOutline}"
                 BorderThickness="1" CornerRadius="13" Padding="11">
             <DockPanel>

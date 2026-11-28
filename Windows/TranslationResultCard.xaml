@@ -16,7 +16,7 @@
                 <Border Background="{DynamicResource Line}" Height="1" Margin="0,0,0,8"/>
                 <local:LoadingSweepLabel x:Name="ResultStatus" FontSize="14" Foreground="{DynamicResource Muted}"/>
                 <TextBox x:Name="Result" Style="{DynamicResource PanelText}"
-                         FontSize="14" MaxHeight="220" IsReadOnly="True" Visibility="Collapsed"
+                         FontSize="14" MaxHeight="220" IsReadOnly="True" IsUndoEnabled="False" Visibility="Collapsed"
                          AutomationProperties.Name="译文"/>
                 <StackPanel x:Name="ResultActions" Orientation="Horizontal" Margin="0,6,0,0" Visibility="Collapsed">
                     <Button Style="{DynamicResource PanelIconButton}" Click="SpeakResult" Margin="0,0,3,0"
