@@ -6,6 +6,7 @@ import Observation
 @Observable
 final class SettingsPermissions {
     var granted = Set<AppPermission>()
+    var loginItem = LoginItemStatus.unavailable
 }
 
 struct SettingsView: View {
@@ -170,10 +171,11 @@ struct SettingsView: View {
 
     private var systemPermissions: some View {
         Section("系统权限") {
-            ForEach(AppPermission.allCases, id: \.self) { permission in
+            ForEach(AppPermission.privacyPermissions, id: \.self) { permission in
                 let granted = permissions.granted.contains(permission)
                 permissionRow(permission, status: granted ? "已授权" : "未授权", canManage: granted)
             }
+            permissionRow(.loginItem, status: permissions.loginItem.label, canManage: permissions.loginItem.isRegistered)
         }
     }
 

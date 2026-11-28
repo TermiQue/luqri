@@ -230,7 +230,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .closeTranslation: closeTranslation()
         case .quit: exitFrontend()
         case .shortcuts(let snapshot): shortcuts?.update(from: snapshot)
-        case .permissions(let granted): settingsPermissions.granted = granted
+        case .permissions(let granted, let loginItem):
+            settingsPermissions.granted = granted
+            settingsPermissions.loginItem = loginItem
         case .result(let id, let result):
             guard let pending = frontendRequests.removeValue(forKey: id) else { return }
             if let error = result.error { pending.resume(throwing: CloudFailure(error)) }
@@ -258,7 +260,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func sendPermissionStatus(to session: WindowProcess) {
-        session.channel.send(.permissions(Set(AppPermission.allCases.filter(\.isGranted))))
+        session.channel.send(.permissions(Set(AppPermission.privacyPermissions.filter(\.isGranted)), loginItem: .current))
     }
 
     private func shortcutsChanged() {

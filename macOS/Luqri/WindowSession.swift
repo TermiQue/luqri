@@ -34,7 +34,7 @@ enum WindowMessage: Codable {
     case quit
     case shortcutEdit(ShortcutEdit)
     case shortcuts(ShortcutSnapshot)
-    case permissions(Set<AppPermission>)
+    case permissions(Set<AppPermission>, loginItem: LoginItemStatus)
     case refreshPermissions
     case requestPermission(AppPermission)
     case credentialsChanged(CloudAccount)
