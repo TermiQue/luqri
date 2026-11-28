@@ -34,18 +34,24 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("翻译服务") {
-                Picker("原文语言", selection: $model.source) {
-                    Text("自动检测").tag(nil as Language?)
-                    ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
+                centeredRow("原文语言") {
+                    Picker("原文语言", selection: $model.source) {
+                        Text("自动检测").tag(nil as Language?)
+                        ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
+                    }
+                    .labelsHidden()
                 }
-                Picker("译文语言", selection: $model.target) {
-                    Text("自动选择").tag(nil as Language?)
-                    ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
+                centeredRow("译文语言") {
+                    Picker("译文语言", selection: $model.target) {
+                        Text("自动选择").tag(nil as Language?)
+                        ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
+                    }
+                    .labelsHidden()
                 }
                 ForEach(Provider.allCases) { provider in
                     let title = provider == .apple ? "Apple" : provider.title
                     let enabled = model.enabledProviders.contains(provider)
-                    LabeledContent {
+                    centeredRow {
                         HStack(spacing: 11) {
                             if enabled, let meter = provider.meter { usageRing(meter) }
                             Toggle(title, isOn: Binding(
@@ -65,7 +71,7 @@ struct SettingsView: View {
             }
 
             Section("OCR 服务") {
-                LabeledContent {
+                centeredRow {
                     HStack(spacing: 6) {
                         if let meter = ocrProvider.meter { usageRing(meter) }
                         Picker("识别服务", selection: $ocrProvider) {
@@ -82,10 +88,13 @@ struct SettingsView: View {
             }
 
             Section("访问密钥") {
-                Picker("服务商", selection: $account) {
-                    ForEach(CloudAccount.allCases) { Text($0.title).tag($0) }
+                centeredRow("服务商") {
+                    Picker("服务商", selection: $account) {
+                        ForEach(CloudAccount.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
                 credentialField("Access Key ID", text: $accessKey)
                 credentialField(account == .aliyun ? "AccessKey Secret" : "Secret Access Key", text: $secretKey)
                 HStack {
@@ -106,7 +115,7 @@ struct SettingsView: View {
 
             Section("快捷键") {
                 ForEach(Command.allCases, id: \.self) { command in
-                    LabeledContent(command.title) {
+                    centeredRow(command.title) {
                         if shortcuts.failed.contains(command) {
                             Text("不可用").foregroundStyle(.secondary)
                         }
@@ -128,21 +137,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("系统权限") {
-                ForEach(AppPermission.allCases, id: \.self) { permission in
-                    let granted = permissions.granted.contains(permission)
-                    LabeledContent(permission.title) {
-                        Text(granted ? "已授权" : "未授权")
-                            .foregroundStyle(.secondary)
-                        Button(granted ? "管理…" : "授权…") {
-                            if granted { permission.openSettings() }
-                            else { requestPermission(permission) }
-                        }
-                            .accessibilityLabel("\(granted ? "管理" : "授权")\(permission.title)")
-                    }
-                    .help(permission.purpose)
-                }
-            }
+            systemPermissions
 
             Section("运行模式") {
                 centeredRow("轻量模式") {
@@ -171,6 +166,28 @@ struct SettingsView: View {
             drafts[previous] = CloudCredentials(accessKey: accessKey, secretKey: secretKey)
             loadCredentials()
         }
+    }
+
+    private var systemPermissions: some View {
+        Section("系统权限") {
+            ForEach(AppPermission.allCases, id: \.self) { permission in
+                let granted = permissions.granted.contains(permission)
+                permissionRow(permission, status: granted ? "已授权" : "未授权", canManage: granted)
+            }
+        }
+    }
+
+    private func permissionRow(_ permission: AppPermission, status: String, canManage: Bool) -> some View {
+        let action = canManage ? "管理" : "授权"
+        return centeredRow(permission.title) {
+            Text(status).foregroundStyle(.secondary)
+            Button("\(action)…") {
+                if canManage { permission.openSettings() }
+                else { requestPermission(permission) }
+            }
+            .accessibilityLabel("\(action)\(permission.title)")
+        }
+        .help(permission.purpose)
     }
 
     private func usageRing(_ meter: CloudMeter) -> some View {
@@ -237,11 +254,11 @@ struct SettingsView: View {
     }
 
     private func credentialField(_ title: String, text: Binding<String>) -> some View {
-        LabeledContent(title) {
+        centeredRow(title) {
             HStack(spacing: 7) {
                 SecureField("", text: text)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
+                    .frame(minWidth: 130, idealWidth: 230, maxWidth: 230)
                     .accessibilityLabel(title)
                 Button {
                     status = Clipboard.writeCredential(text.wrappedValue) ? "已复制密钥。" : "无法写入剪贴板，请重试。"
