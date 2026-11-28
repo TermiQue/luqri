@@ -56,18 +56,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var coreRequests: [UUID: Task<Void, Never>] = [:]
     private var pendingOCR: (id: UUID, provider: OCRProvider, screenshot: Screenshot)?
     private var frontendExiting = false
+    private var frontendIsIdle: Bool { translationWindow == nil && settingsWindow == nil }
     private var statusItem: NSStatusItem?
     private var shortcuts: GlobalShortcuts?
     private var applicationKeyMonitor: Any?
     private var ocrUsageTracking: Task<Void, Never>?
     private var translationPanel: UtilityPanel?
+    private var translationWindow: (panel: UtilityPanel, hosting: NSHostingController<TranslationView>)?
+    private lazy var translationPresentation = TranslationPresentation()
     private var translationScreenshot: UUID?
     private var translationResize: Task<Void, Never>?
     private var pendingTranslationSize: CGSize?
     private var translationHasTakenFocus = false
-    private var translationPinned = false
     private var settingsWindow: NSWindow?
     private weak var settingsAwaitingFocus: NSWindow?
+    private var settingsRaiseTask: Task<Void, Never>?
     private var feedbackPanel: NSPanel?
     private var feedbackTask: Task<Void, Never>?
     private var work: Task<Void, Never>?
@@ -227,7 +230,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .closeTranslation: closeTranslation()
         case .quit: exitFrontend()
         case .shortcuts(let snapshot): shortcuts?.update(from: snapshot)
-        case .permissions(let granted): settingsPermissions.granted = granted
+        case .permissions(let granted, let loginItem):
+            settingsPermissions.granted = granted
+            settingsPermissions.loginItem = loginItem
         case .result(let id, let result):
             guard let pending = frontendRequests.removeValue(forKey: id) else { return }
             if let error = result.error { pending.resume(throwing: CloudFailure(error)) }
@@ -255,7 +260,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func sendPermissionStatus(to session: WindowProcess) {
-        session.channel.send(.permissions(Set(AppPermission.allCases.filter(\.isGranted))))
+        session.channel.send(.permissions(Set(AppPermission.privacyPermissions.filter(\.isGranted)), loginItem: .current))
     }
 
     private func shortcutsChanged() {
@@ -264,9 +269,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func exitFrontendIfIdle() {
-        guard frontendChannel != nil, translationPanel == nil, settingsWindow == nil else { return }
+        guard frontendChannel != nil, frontendIsIdle else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.translationPanel == nil, self.settingsWindow == nil else { return }
+            guard let self, self.frontendIsIdle else { return }
             self.exitFrontend()
         }
     }
@@ -352,8 +357,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if let window = settingsAwaitingFocus {
-            settingsAwaitingFocus = nil
             window.makeKeyAndOrderFront(nil)
+            if window.isKeyWindow { finishSettingsRaise(window) }
         }
         if let panel = translationPanel, !translationHasTakenFocus {
             panel.makeKeyAndOrderFront(nil)
@@ -371,8 +376,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if translationPanel != nil, !translationHasTakenFocus { return false }
         guard let window = settingsWindow else { return true }
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
+        focusSettings(window)
         return false
     }
 
@@ -630,14 +634,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return
         }
         let screen = NSScreen.main ?? NSScreen.screens.first
-        settingsAwaitingFocus = nil
+        if let window = settingsAwaitingFocus { finishSettingsRaise(window) }
         closeTranslation(checkForExit: false)
+        let window = translationWindow ?? makeTranslationWindow()
+        translationWindow = window
+        let panel = window.panel
+        translationPresentation.availableHeight = screen?.visibleFrame.insetBy(dx: 8, dy: 8).height ?? .greatestFiniteMagnitude
+        panel.appearance = appearance
+        panel.level = .floating
+        panel.prepareEditorForOpening()
+        if let loadInput {
+            model.loadInput(loadInput)
+        } else if let input, input.hasNonWhitespace {
+            model.begin(with: input)
+        }
+        let size = window.hosting.sizeThatFits(in: CGSize(width: TranslationView.preferredWidth, height: 0))
+        if let screen {
+            panel.setFrame(translationFrame(contentSize: size, screen: screen.frame, visible: screen.visibleFrame), display: false)
+        } else {
+            panel.setContentSize(size)
+            panel.center()
+        }
+        translationPanel = panel
+        translationScreenshot = screenshot
+        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeTranslationWindow() -> (panel: UtilityPanel, hosting: NSHostingController<TranslationView>) {
         let panel = UtilityPanel(
             contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered, defer: false
         )
-        panel.appearance = appearance
-        panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -656,7 +684,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return true
         }
         let view = TranslationView(
-            model: model, availableHeight: screen?.visibleFrame.insetBy(dx: 8, dy: 8).height ?? .greatestFiniteMagnitude,
+            model: model, presentation: translationPresentation,
             focusEditor: { [weak panel] in panel?.focusSourceEditor() },
             close: { [weak self] in self?.closeTranslation() },
             openSettings: { [weak self] in
@@ -664,8 +692,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.showSettings()
                 self.closeTranslation()
             },
-            setPinned: { [weak self, weak panel] pinned in
-                self?.translationPinned = pinned
+            setPinned: { [weak panel] pinned in
                 panel?.level = pinned ? .floating : .normal
             },
             resize: { [weak self, weak panel] size in
@@ -673,25 +700,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self?.scheduleTranslationResize(panel, size: size)
             }
         )
-        let hosting = NSHostingController(rootView: view.clipShape(RoundedRectangle(cornerRadius: TranslationView.cornerRadius)))
+        let hosting = NSHostingController(rootView: view)
         hosting.sizingOptions = []
         panel.contentViewController = hosting
-        if let loadInput {
-            model.loadInput(loadInput)
-        } else if let input, input.hasNonWhitespace {
-            model.begin(with: input)
-        }
-        let size = hosting.sizeThatFits(in: CGSize(width: TranslationView.preferredWidth, height: 0))
-        if let screen {
-            panel.setFrame(translationFrame(contentSize: size, screen: screen.frame, visible: screen.visibleFrame), display: false)
-        } else {
-            panel.setContentSize(size)
-            panel.center()
-        }
-        translationPanel = panel
-        translationScreenshot = screenshot
-        panel.orderFrontRegardless()
-        panel.makeKeyAndOrderFront(nil)
+        return (panel, hosting)
     }
 
     private func translationFrame(contentSize: CGSize, screen: CGRect, visible: CGRect) -> CGRect {
@@ -743,23 +755,41 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self.translationScreenshot = nil
         }
         translationHasTakenFocus = false
-        translationPinned = false
-        panel?.delegate = nil
-        panel?.close()
-        panel?.contentViewController = nil
-        if panel != nil { model.reset() }
+        if let panel {
+            panel.orderOut(nil)
+            model.reset()
+            translationPresentation.reset()
+            if UserDefaults.standard.bool(forKey: TranslationPresentation.lightweightModeKey) {
+                discardTranslationWindow()
+            }
+        }
         if checkForExit { exitFrontendIfIdle() }
     }
 
+    private func discardTranslationWindow() {
+        guard let panel = translationWindow?.panel else { return }
+        translationWindow = nil
+        panel.delegate = nil
+        panel.initialFirstResponder = nil
+        panel.close()
+        panel.contentViewController = nil
+    }
+
+    private func updateLightweightMode(_ enabled: Bool) {
+        guard enabled, translationPanel == nil else { return }
+        discardTranslationWindow()
+        exitFrontendIfIdle()
+    }
+
     private func dismissUnpinnedTranslation() {
-        guard translationHasTakenFocus, !translationPinned, translationPanel?.attachedSheet == nil else { return }
+        guard translationHasTakenFocus, !translationPresentation.pinned, translationPanel?.attachedSheet == nil else { return }
         closeTranslation()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === translationPanel { translationHasTakenFocus = true }
-        if window === settingsAwaitingFocus, NSApp.isActive { settingsAwaitingFocus = nil }
+        if NSApp.isActive { finishSettingsRaise(window) }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -787,6 +817,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     permissions: settingsPermissions,
                     refreshPermissions: { frontendChannel.send(.refreshPermissions) },
                     requestPermission: { frontendChannel.send(.requestPermission($0)) },
+                    lightweightModeChanged: { [weak self] enabled in self?.updateLightweightMode(enabled) },
                     readUsage: { [weak self] meter, forceRefresh in
                         guard let self else { throw CancellationError() }
                         let reply = try await self.request(.usage(meter, forceRefresh: forceRefresh))
@@ -822,17 +853,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func focusSettings(_ window: NSWindow) {
+        cancelSettingsRaise()
         settingsAwaitingFocus = window
+        window.level = .floating
+        settingsRaiseTask = Task { @MainActor [weak self, weak window] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let window else { return }
+            self?.finishSettingsRaise(window)
+        }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.orderFrontRegardless()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         if NSApp.isActive {
-            if window.isKeyWindow { settingsAwaitingFocus = nil }
+            if window.isKeyWindow { finishSettingsRaise(window) }
         } else {
             NSRunningApplication.current.activate()
         }
+    }
+
+    private func finishSettingsRaise(_ window: NSWindow) {
+        guard settingsAwaitingFocus === window else { return }
+        cancelSettingsRaise()
+        window.level = .normal
+        if window.isKeyWindow { window.orderFront(nil) }
+    }
+
+    private func cancelSettingsRaise() {
+        settingsAwaitingFocus = nil
+        settingsRaiseTask?.cancel()
+        settingsRaiseTask = nil
     }
 
     private func settingsFrame(for window: NSWindow, screen: CGRect, visible: CGRect) -> CGRect {
@@ -848,7 +899,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         shortcuts?.cancelRecording()
-        settingsAwaitingFocus = nil
+        cancelSettingsRaise()
         settingsWindow = nil
         window.delegate = nil
         window.initialFirstResponder = nil
