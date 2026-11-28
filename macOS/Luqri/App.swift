@@ -68,6 +68,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var translationPinned = false
     private var settingsWindow: NSWindow?
     private weak var settingsAwaitingFocus: NSWindow?
+    private var settingsRaiseTask: Task<Void, Never>?
     private var feedbackPanel: NSPanel?
     private var feedbackTask: Task<Void, Never>?
     private var work: Task<Void, Never>?
@@ -352,8 +353,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if let window = settingsAwaitingFocus {
-            settingsAwaitingFocus = nil
             window.makeKeyAndOrderFront(nil)
+            if window.isKeyWindow { finishSettingsRaise(window) }
         }
         if let panel = translationPanel, !translationHasTakenFocus {
             panel.makeKeyAndOrderFront(nil)
@@ -371,8 +372,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if translationPanel != nil, !translationHasTakenFocus { return false }
         guard let window = settingsWindow else { return true }
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
+        focusSettings(window)
         return false
     }
 
@@ -630,7 +630,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return
         }
         let screen = NSScreen.main ?? NSScreen.screens.first
-        settingsAwaitingFocus = nil
+        if let window = settingsAwaitingFocus { finishSettingsRaise(window) }
         closeTranslation(checkForExit: false)
         let panel = UtilityPanel(
             contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
@@ -759,7 +759,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === translationPanel { translationHasTakenFocus = true }
-        if window === settingsAwaitingFocus, NSApp.isActive { settingsAwaitingFocus = nil }
+        if NSApp.isActive { finishSettingsRaise(window) }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -822,17 +822,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func focusSettings(_ window: NSWindow) {
+        cancelSettingsRaise()
         settingsAwaitingFocus = window
+        window.level = .floating
+        settingsRaiseTask = Task { @MainActor [weak self, weak window] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let window else { return }
+            self?.finishSettingsRaise(window)
+        }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.orderFrontRegardless()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         if NSApp.isActive {
-            if window.isKeyWindow { settingsAwaitingFocus = nil }
+            if window.isKeyWindow { finishSettingsRaise(window) }
         } else {
             NSRunningApplication.current.activate()
         }
+    }
+
+    private func finishSettingsRaise(_ window: NSWindow) {
+        guard settingsAwaitingFocus === window else { return }
+        cancelSettingsRaise()
+        window.level = .normal
+        if window.isKeyWindow { window.orderFront(nil) }
+    }
+
+    private func cancelSettingsRaise() {
+        settingsAwaitingFocus = nil
+        settingsRaiseTask?.cancel()
+        settingsRaiseTask = nil
     }
 
     private func settingsFrame(for window: NSWindow, screen: CGRect, visible: CGRect) -> CGRect {
@@ -848,7 +868,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         shortcuts?.cancelRecording()
-        settingsAwaitingFocus = nil
+        cancelSettingsRaise()
         settingsWindow = nil
         window.delegate = nil
         window.initialFirstResponder = nil
