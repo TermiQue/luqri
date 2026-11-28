@@ -58,16 +58,18 @@ internal sealed class VolcengineOcrUsage(
         }
     }
 
-    public async Task<decimal> ReadAsync(Credentials credentials, DateTimeOffset now, CancellationToken token)
+    public async Task<UsageSnapshot?> ReadAsync(Credentials credentials, DateTimeOffset now, bool cached, CancellationToken token)
     {
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             var state = GetState(credentials, now);
-            await RefreshAsync(state, credentials, now, token).ConfigureAwait(false);
-            if (state.History.SynchronizedThrough is null && state.AuditError is { } error)
+            if (!cached) await RefreshAsync(state, credentials, now, token).ConfigureAwait(false);
+            if (!cached && state.History.SynchronizedThrough is null && state.AuditError is { } error)
                 ExceptionDispatchInfo.Throw(error);
-            return state.Used;
+            if (cached && state.History.SynchronizedThrough is null && state.Used == 0) return null;
+            var note = state.AuditError is { } auditError ? CloudServices.DescribeError(CloudProvider.Volcengine, auditError) : null;
+            return new(state.Used, state.History.SynchronizedThrough, note);
         }
         finally { gate.Release(); }
     }

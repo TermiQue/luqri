@@ -4,11 +4,11 @@
         xmlns:local="clr-namespace:Luqri"
         Title="Luqri 翻译" Width="420" SizeToContent="Height" WindowStyle="None"
         ResizeMode="NoResize" AllowsTransparency="True" ShowInTaskbar="False"
-        Topmost="True" Background="Transparent"
-        PreviewKeyDown="OnKeyDown" Deactivated="OnDeactivated" Closed="OnClosed">
+        Background="Transparent"
+        PreviewKeyDown="OnKeyDown" Deactivated="OnDeactivated" Closing="OnClosing" Closed="OnClosed">
     <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
             BorderThickness="1" CornerRadius="13" Padding="11">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+        <ScrollViewer x:Name="WindowScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                       Focusable="False">
             <StackPanel>
                 <DockPanel LastChildFill="True" Margin="0,0,0,8">

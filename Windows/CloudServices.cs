@@ -1,19 +1,18 @@
 using System.Globalization;
 using System.Net.Http;
 using System.Text.Json;
-using System.Windows.Media.Imaging;
 
 namespace Luqri;
 
 internal enum CloudProvider { Volcengine, Aliyun }
+internal sealed record UsageSnapshot(decimal Used, DateTimeOffset? CheckedAt, string? Note = null);
 
 internal interface ICloudService
 {
     Task<string> TranslateAsync(string text, TranslationLanguage? source, TranslationLanguage target,
         Credentials credentials, CancellationToken token);
-    Task<string> RecognizeAsync(BitmapSource image, Credentials credentials, CancellationToken token);
-    Task<decimal> ReadTranslationUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token);
-    Task<decimal> ReadOcrUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token);
+    Task<string> RecognizeAsync(byte[] payload, Credentials credentials, CancellationToken token);
+    Task<UsageSnapshot?> ReadUsageAsync(bool ocr, bool cached, Credentials credentials, CancellationToken token);
 }
 
 internal sealed class CloudServices(HttpClient client)

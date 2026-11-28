@@ -6,7 +6,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Windows;
-using System.Windows.Media.Imaging;
 using static Luqri.CloudJson;
 
 namespace Luqri;
@@ -69,18 +68,15 @@ internal sealed class Volcengine : ICloudService
         return result.ToString();
     }
 
-    public async Task<string> RecognizeAsync(BitmapSource image, Credentials credentials, CancellationToken token)
+    public async Task<string> RecognizeAsync(byte[] payload, Credentials credentials, CancellationToken token)
     {
-        var text = await ocrUsage.SendAsync(credentials, () => RecognizeImageAsync(image, credentials, token), token)
+        var text = await ocrUsage.SendAsync(credentials, () => RecognizeImageAsync(payload, credentials), token)
             .ConfigureAwait(false);
         return text.Length > 0 ? text : throw new InvalidOperationException("选区中没有识别到文字。");
     }
 
-    private async Task<(string? RequestId, string Text)> RecognizeImageAsync(BitmapSource image, Credentials credentials,
-        CancellationToken token)
+    private async Task<(string? RequestId, string Text)> RecognizeImageAsync(byte[] payload, Credentials credentials)
     {
-        var payload = await Task.Run(() => OcrImage.Encode(image, token), token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
         // Keep the response after dispatch even if the caller moves on, so the accepted request can be counted.
         using var response = await SendAsync(Ocr, payload, credentials, CancellationToken.None).ConfigureAwait(false);
         var root = response.RootElement;
@@ -114,11 +110,9 @@ internal sealed class Volcengine : ICloudService
         return bounds;
     }
 
-    public Task<decimal> ReadTranslationUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token) =>
-        translationQuota.ReadAsync(credentials, now, QueryUsageAsync, token);
-
-    public Task<decimal> ReadOcrUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token) =>
-        ocrUsage.ReadAsync(credentials, now, token);
+    public Task<UsageSnapshot?> ReadUsageAsync(bool ocr, bool cached, Credentials credentials, CancellationToken token) => ocr
+        ? ocrUsage.ReadAsync(credentials, DateTimeOffset.UtcNow, cached, token)
+        : translationQuota.ReadAsync(credentials, DateTimeOffset.UtcNow, cached, QueryUsageAsync, token);
 
     private async Task<Dictionary<string, DateTimeOffset>> QueryOcrUsageAsync(Credentials credentials,
         DateTimeOffset begin, DateTimeOffset end, CancellationToken token)

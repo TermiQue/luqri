@@ -21,7 +21,7 @@ public sealed class Icon : Shape
 
     protected override Geometry DefiningGeometry => Glyph.Length == 0 ? Geometry.Empty : DrawingFor(Glyph);
 
-    internal static Geometry DrawingFor(string glyph)
+    private static Geometry DrawingFor(string glyph)
     {
         if (Icons.TryGetValue(glyph, out var cached)) return cached;
         try { return Icons[glyph] = LoadDrawing(glyph); }

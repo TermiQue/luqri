@@ -8,13 +8,13 @@ namespace Luqri;
 
 internal enum Command { Translate = 1, Recognize, ScreenshotTranslate }
 
-internal sealed record CommandInfo(Command Id, string Title, string Icon, Shortcut Default)
+internal sealed record CommandInfo(Command Id, string Title, Shortcut Default)
 {
     public static readonly CommandInfo[] All =
     [
-        new(Command.Translate, "划词翻译", "languages", new(ModifierKeys.Alt, Key.D)),
-        new(Command.Recognize, "OCR 识别", "scan-text", new(ModifierKeys.Alt, Key.W)),
-        new(Command.ScreenshotTranslate, "OCR 翻译", "languages", new(ModifierKeys.Alt, Key.S))
+        new(Command.Translate, "划词翻译", new(ModifierKeys.Alt, Key.D)),
+        new(Command.Recognize, "OCR 识别", new(ModifierKeys.Alt, Key.W)),
+        new(Command.ScreenshotTranslate, "OCR 翻译", new(ModifierKeys.Alt, Key.S))
     ];
 }
 
@@ -91,6 +91,7 @@ internal sealed class Preferences
 
     public string? Source { get; set; }
     public string? Target { get; set; }
+    public bool LightweightMode { get; set; }
     public CloudProvider[]? TranslationProviders { get; set; }
     [JsonPropertyName("TranslationEnabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? LegacyTranslationEnabled { get; set; }

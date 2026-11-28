@@ -35,6 +35,7 @@
                 <Setter Property="Margin" Value="0,0,8,0"/>
                 <Setter Property="VerticalAlignment" Value="Center"/>
                 <Setter Property="Focusable" Value="True"/>
+                <Setter Property="ToolTipService.Placement" Value="Left"/>
                 <Setter Property="ToolTipService.InitialShowDelay" Value="0"/>
                 <Setter Property="ToolTipService.ShowDuration" Value="12000"/>
                 <Setter Property="Template">
@@ -125,30 +126,32 @@
                     </DockPanel>
                     <Border Style="{StaticResource Divider}"/>
                     <DockPanel Style="{StaticResource Row}">
-                        <Grid DockPanel.Dock="Right" Width="100">
-                            <CheckBox x:Name="EnableVolcengine" Style="{StaticResource RoundedCheckBox}" HorizontalAlignment="Right"
-                                      AutomationProperties.Name="启用火山引擎翻译" Checked="TranslationChanged" Unchecked="TranslationChanged"/>
-                        </Grid>
-                        <ContentControl x:Name="VolcengineUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"/>
+                        <CheckBox x:Name="EnableVolcengine" DockPanel.Dock="Right" Style="{StaticResource RoundedCheckBox}"
+                                  AutomationProperties.Name="启用火山引擎翻译" Checked="TranslationChanged" Unchecked="TranslationChanged"/>
+                        <Button x:Name="VolcengineUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"
+                                Click="UsageClicked" MouseEnter="UsageHovered"/>
                         <TextBlock>
                             <Run Text="火山引擎"/><Run Text="   "/>
+                            <Hyperlink Foreground="{DynamicResource Accent}" NavigateUri="https://console.volcengine.com/translate"
+                                       RequestNavigate="OpenLink"><Run Text="开通" FontSize="11"/></Hyperlink><Run Text="  "/>
                             <Hyperlink Foreground="{DynamicResource Accent}"
                                        NavigateUri="https://docs.volcengine.com/docs/machine-translation/product-billing"
-                                       RequestNavigate="OpenLink"><Run Text="开通与计费" FontSize="11"/></Hyperlink>
+                                       RequestNavigate="OpenLink"><Run Text="计费" FontSize="11"/></Hyperlink>
                         </TextBlock>
                     </DockPanel>
                     <Border Style="{StaticResource Divider}"/>
                     <DockPanel Style="{StaticResource Row}">
-                        <Grid DockPanel.Dock="Right" Width="100">
-                            <CheckBox x:Name="EnableAliyun" Style="{StaticResource RoundedCheckBox}" HorizontalAlignment="Right"
-                                      AutomationProperties.Name="启用阿里云翻译" Checked="TranslationChanged" Unchecked="TranslationChanged"/>
-                        </Grid>
-                        <ContentControl x:Name="AliyunUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"/>
+                        <CheckBox x:Name="EnableAliyun" DockPanel.Dock="Right" Style="{StaticResource RoundedCheckBox}"
+                                  AutomationProperties.Name="启用阿里云翻译" Checked="TranslationChanged" Unchecked="TranslationChanged"/>
+                        <Button x:Name="AliyunUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"
+                                Click="UsageClicked" MouseEnter="UsageHovered"/>
                         <TextBlock>
                             <Run Text="阿里云"/><Run Text="   "/>
+                            <Hyperlink Foreground="{DynamicResource Accent}" NavigateUri="https://mt.console.aliyun.com/service"
+                                       RequestNavigate="OpenLink"><Run Text="开通" FontSize="11"/></Hyperlink><Run Text="  "/>
                             <Hyperlink Foreground="{DynamicResource Accent}"
                                        NavigateUri="https://help.aliyun.com/zh/machine-translation/product-overview/pricing-of-machine-translation-general-purpose-edition"
-                                       RequestNavigate="OpenLink"><Run Text="开通与计费" FontSize="11"/></Hyperlink>
+                                       RequestNavigate="OpenLink"><Run Text="计费" FontSize="11"/></Hyperlink>
                         </TextBlock>
                     </DockPanel>
                 </StackPanel>
@@ -159,12 +162,15 @@
                 <DockPanel Style="{StaticResource Row}">
                     <ComboBox x:Name="OcrProvider" DockPanel.Dock="Right" Width="100" SelectionChanged="OcrProviderChanged"
                               AutomationProperties.Name="OCR 服务商"/>
-                    <ContentControl x:Name="OcrUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"/>
+                    <Button x:Name="OcrUsageRing" DockPanel.Dock="Right" Style="{StaticResource UsageRingStyle}"
+                            Click="UsageClicked" MouseEnter="UsageHovered"/>
                     <TextBlock>
                         <Run Text="识别服务"/><Run Text="   "/>
+                        <Hyperlink x:Name="OcrActivation" Foreground="{DynamicResource Accent}"
+                                   RequestNavigate="OpenLink"><Run Text="开通" FontSize="11"/></Hyperlink><Run Text="  "/>
                         <Hyperlink x:Name="OcrBilling" Foreground="{DynamicResource Accent}"
                                    NavigateUri="https://docs.volcengine.com/docs/large-model-of-image-generation/ability-to-introduce-1"
-                                   RequestNavigate="OpenLink"><Run Text="开通与计费" FontSize="11"/></Hyperlink>
+                                   RequestNavigate="OpenLink"><Run Text="计费" FontSize="11"/></Hyperlink>
                     </TextBlock>
                 </DockPanel>
             </Border>
@@ -173,29 +179,38 @@
             <Border Style="{StaticResource Group}">
                 <StackPanel>
                     <DockPanel Style="{StaticResource Row}">
-                        <ComboBox x:Name="CredentialProvider" DockPanel.Dock="Right" SelectionChanged="CredentialProviderChanged"
-                                  AutomationProperties.Name="访问密钥服务商"/>
-                        <Label Content="服务商" Target="{Binding ElementName=CredentialProvider}"/>
+                        <Border DockPanel.Dock="Right" Background="{DynamicResource ButtonFill}" CornerRadius="7"
+                                Padding="2" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" AutomationProperties.Name="访问密钥服务商">
+                                <RadioButton x:Name="VolcengineCredentials" Content="火山引擎" GroupName="CredentialProvider"
+                                             Style="{StaticResource CredentialSegment}" Checked="CredentialProviderChanged"/>
+                                <RadioButton x:Name="AliyunCredentials" Content="阿里云" GroupName="CredentialProvider"
+                                             Style="{StaticResource CredentialSegment}" Checked="CredentialProviderChanged"/>
+                            </StackPanel>
+                        </Border>
+                        <Label Content="服务商" Target="{Binding ElementName=VolcengineCredentials}"/>
                     </DockPanel>
                     <Border Style="{StaticResource Divider}"/>
-                    <Label Content="Access Key ID" Target="{Binding ElementName=AccessKey}" Margin="0,9,0,6"/>
-                    <DockPanel Margin="0,0,0,10">
-                        <Button Style="{StaticResource IconButton}" DockPanel.Dock="Right" Click="PasteAccess"
-                                ToolTip="粘贴 Access Key ID" AutomationProperties.Name="粘贴 Access Key ID"><local:Icon Glyph="clipboard-paste"/></Button>
-                        <Button x:Name="CopyAccessKey" Style="{StaticResource IconButton}" DockPanel.Dock="Right" Click="CopyAccess"
-                                ToolTip="复制 Access Key ID" AutomationProperties.Name="复制 Access Key ID"><local:Icon Glyph="copy"/></Button>
-                        <PasswordBox x:Name="AccessKey" Style="{StaticResource RoundedPasswordBox}"
-                                     PasswordChanged="CredentialChanged" AutomationProperties.Name="Access Key ID"/>
+                    <DockPanel Style="{StaticResource Row}">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <PasswordBox x:Name="AccessKey" Width="180" Style="{StaticResource RoundedPasswordBox}"
+                                         PasswordChanged="CredentialChanged" AutomationProperties.Name="Access Key ID"/>
+                            <Button x:Name="CopyAccessKey" Style="{StaticResource CredentialIconButton}" Click="CopyAccess"
+                                    ToolTip="复制 Access Key ID" AutomationProperties.Name="复制 Access Key ID"><local:Icon Glyph="copy"/></Button>
+                            <Button Style="{StaticResource CredentialIconButton}" Click="PasteAccess"
+                                    ToolTip="粘贴 Access Key ID" AutomationProperties.Name="粘贴 Access Key ID"><local:Icon Glyph="clipboard-paste"/></Button>
+                        </StackPanel>
+                        <Label Content="Access Key ID" Target="{Binding ElementName=AccessKey}"/>
                     </DockPanel>
                     <Border Style="{StaticResource Divider}"/>
-                    <Label Content="Secret Access Key" Target="{Binding ElementName=SecretKey}" Margin="0,9,0,6"/>
-                    <DockPanel Margin="0,0,0,10">
-                        <Button Style="{StaticResource IconButton}" DockPanel.Dock="Right" Click="PasteSecret"
-                                ToolTip="粘贴 Secret Access Key" AutomationProperties.Name="粘贴 Secret Access Key"><local:Icon Glyph="clipboard-paste"/></Button>
-                        <Button x:Name="CopySecretKey" Style="{StaticResource IconButton}" DockPanel.Dock="Right" Click="CopySecret"
-                                ToolTip="复制 Secret Access Key" AutomationProperties.Name="复制 Secret Access Key"><local:Icon Glyph="copy"/></Button>
-                        <PasswordBox x:Name="SecretKey" Style="{StaticResource RoundedPasswordBox}"
-                                     PasswordChanged="CredentialChanged" AutomationProperties.Name="Secret Access Key"/>
+                    <DockPanel Style="{StaticResource Row}">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <PasswordBox x:Name="SecretKey" Width="180" Style="{StaticResource RoundedPasswordBox}"
+                                         PasswordChanged="CredentialChanged" AutomationProperties.Name="Secret Access Key"/>
+                            <Button x:Name="CopySecretKey" Style="{StaticResource CredentialIconButton}" Click="CopySecret"><local:Icon Glyph="copy"/></Button>
+                            <Button x:Name="PasteSecretKey" Style="{StaticResource CredentialIconButton}" Click="PasteSecret"><local:Icon Glyph="clipboard-paste"/></Button>
+                        </StackPanel>
+                        <Label x:Name="SecretLabel" Content="Secret Access Key" Target="{Binding ElementName=SecretKey}"/>
                     </DockPanel>
                     <Border Style="{StaticResource Divider}"/>
                     <DockPanel Margin="0,10">
@@ -217,6 +232,31 @@
                                    FontSize="12" TextWrapping="Wrap"/>
                     </DockPanel>
                 </StackPanel>
+            </Border>
+
+            <TextBlock Text="系统权限" Style="{StaticResource Section}"/>
+            <Border Style="{StaticResource Group}">
+                <StackPanel>
+                    <DockPanel Style="{StaticResource Row}">
+                        <CheckBox x:Name="LaunchAtStartup" Style="{StaticResource RoundedCheckBox}" DockPanel.Dock="Right"
+                                  Checked="StartupChanged" Unchecked="StartupChanged" AutomationProperties.Name="开机自启"/>
+                        <Button Content="系统管理…" DockPanel.Dock="Right" Style="{StaticResource InlineButton}"
+                                Margin="0,0,8,0" Click="OpenStartupSettings" AutomationProperties.Name="管理 Windows 启动应用"/>
+                        <Label Content="开机自启" Target="{Binding ElementName=LaunchAtStartup}"/>
+                    </DockPanel>
+                    <TextBlock x:Name="StartupStatus" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"
+                               FontSize="12" Margin="0,0,0,6" Visibility="Collapsed"/>
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="运行模式" Style="{StaticResource Section}"/>
+            <Border Style="{StaticResource Group}">
+                <DockPanel Style="{StaticResource Row}">
+                    <CheckBox x:Name="LightweightMode" Style="{StaticResource RoundedCheckBox}" DockPanel.Dock="Right"
+                              Checked="LightweightModeChanged" Unchecked="LightweightModeChanged"
+                              AutomationProperties.Name="轻量模式"/>
+                    <Label Content="轻量模式" Target="{Binding ElementName=LightweightMode}"/>
+                </DockPanel>
             </Border>
 
         </StackPanel>

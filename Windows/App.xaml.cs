@@ -1,86 +1,65 @@
-using System.Net.Http;
 using System.Windows;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Drawing = System.Drawing;
-using Forms = System.Windows.Forms;
 
 namespace Luqri;
 
 public partial class App : Application
 {
-    private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(20) };
-    private readonly UsageCache usage = new();
-    private readonly CancellationTokenSource usageTracking = new();
-    private readonly SelectionReader selection = new();
+    private readonly WindowSession session;
     private readonly ScreenCapture capture = new();
-    private readonly Dictionary<Command, Forms.ToolStripMenuItem> trayCommands = new();
+    private readonly DispatcherTimer idle = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(500) };
     private Preferences preferences = null!;
-    private GlobalShortcuts? shortcuts;
-    private CloudServices cloud = null!;
-    private Forms.NotifyIcon? tray;
-    private Forms.ContextMenuStrip? menu;
-    private Drawing.Icon? trayIcon;
-    private readonly Dictionary<string, Drawing.Bitmap> menuIcons = new();
-    private Mutex? instance;
-    private EventWaitHandle? requestSettings;
-    private RegisteredWaitHandle? settingsListener;
     private SettingsWindow? settings;
     private TranslationWindow? translation;
     private Window? feedback;
     private CancellationTokenSource? work;
-    private nint trayForeground;
+    private Command[] unavailable = [];
+    private int sequence;
+
+    internal App(WindowSession session)
+    {
+        this.session = session;
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        const string instanceName = @"Local\Luqri.Windows";
-        instance = new Mutex(false, instanceName, out var first);
-        requestSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
-        if (!first)
-        {
-            requestSettings.Set();
-            Shutdown();
-            return;
-        }
-        settingsListener = ThreadPool.RegisterWaitForSingleObject(requestSettings, (_, _) =>
-            Dispatcher.BeginInvoke(DispatcherPriority.Normal, ShowSettings), null, Timeout.Infinite, false);
-
         ApplyTheme();
         preferences = Preferences.Load();
-        cloud = new CloudServices(http);
-        shortcuts = new GlobalShortcuts(preferences);
-        shortcuts.Invoked += command =>
+        idle.Tick += (_, _) =>
         {
-            if (settings?.HandleRegisteredShortcut(command) != true)
-                _ = RunAsync(command, Native.GetForegroundWindow());
+            idle.Stop();
+            if (IsIdle) _ = session.TrySendAsync(new(WindowAction.Idle) { Sequence = sequence });
         };
-        BuildTray();
-        var trackingToken = usageTracking.Token;
-        _ = Task.Run(() => TrackVolcengineOcrUsageAsync(trackingToken), trackingToken);
-        if (e.Args.Contains("--settings")) ShowSettings();
+        _ = session.ListenAsync(message => Dispatcher.BeginInvoke(() => Receive(message)),
+            () => Dispatcher.BeginInvoke(ShutdownFrontend));
     }
 
-    private async Task TrackVolcengineOcrUsageAsync(CancellationToken token)
+    private void Receive(WindowMessage message)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromHours(1));
-        try
+        if (message.Unavailable is { } shortcuts)
         {
-            do
-            {
-                try
-                {
-                    if (Preferences.ReadCredentials(CloudProvider.Volcengine) is { } credentials)
-                        await cloud[CloudProvider.Volcengine].ReadOcrUsageAsync(credentials, DateTimeOffset.UtcNow, token)
-                            .ConfigureAwait(false);
-                }
-                catch (Exception error)
-                {
-                    if (!token.IsCancellationRequested) System.Diagnostics.Debug.WriteLine(error.Message);
-                }
-            } while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
+            unavailable = shortcuts;
+            settings?.UpdateShortcuts();
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        if (message.Action is not (WindowAction.Settings or WindowAction.Command)) return;
+        sequence = message.Sequence;
+        idle.Stop();
+        var anchor = new Drawing.Point(message.X, message.Y);
+        if (message.Action == WindowAction.Settings) ShowSettings(anchor);
+        else if (settings?.HandleRegisteredShortcut(message.Command) != true)
+            _ = RunAsync(message.Command, message.Text, anchor);
+    }
+
+    private bool IsIdle => settings is null && translation is null && feedback is null && work is null;
+
+    private void ScheduleIdle()
+    {
+        if (IsIdle && !Dispatcher.HasShutdownStarted) idle.Start();
     }
 
     private void ApplyTheme()
@@ -101,95 +80,15 @@ public partial class App : Application
                 System.Windows.Media.ColorConverter.ConvertFromString(hex));
     }
 
-    private void BuildTray()
-    {
-        using var stream = typeof(App).Assembly.GetManifestResourceStream("Luqri.Luqri.ico")!;
-        using var icon = new Drawing.Icon(stream);
-        trayIcon = (Drawing.Icon)icon.Clone();
-        menu = new Forms.ContextMenuStrip();
-        menu.Opening += (_, _) => LoadTrayImages();
-        foreach (var command in CommandInfo.All)
-        {
-            var item = new Forms.ToolStripMenuItem(command.Title);
-            item.Click += (_, _) =>
-            {
-                if (trayForeground != 0) Native.SetForegroundWindow(trayForeground);
-                _ = RunAsync(command.Id, trayForeground);
-            };
-            menu.Items.Add(item);
-            trayCommands.Add(command.Id, item);
-        }
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("设置…", null, (_, _) => ShowSettings());
-        menu.Items.Add("退出 Luqri", null, (_, _) => Shutdown());
-        RefreshTray();
-        tray = new Forms.NotifyIcon { Icon = trayIcon, ContextMenuStrip = menu, Text = "Luqri", Visible = true };
-        tray.MouseDown += (_, e) =>
-        {
-            if (e.Button == Forms.MouseButtons.Right) trayForeground = Native.GetForegroundWindow();
-        };
-        tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowSettings(); };
-    }
-
-    private void LoadTrayImages()
-    {
-        foreach (var command in CommandInfo.All)
-        {
-            var item = trayCommands[command.Id];
-            if (item.Image is not null) continue;
-            if (!menuIcons.TryGetValue(command.Icon, out var image))
-            {
-                if (command.Icon == "languages" && trayIcon is not null)
-                {
-                    using var smallIcon = new Drawing.Icon(trayIcon, 16, 16);
-                    image = smallIcon.ToBitmap();
-                }
-                else image = IconBitmap(command.Icon);
-                menuIcons.Add(command.Icon, image);
-            }
-            item.Image = image;
-        }
-    }
-
-    private static Drawing.Bitmap IconBitmap(string glyph)
-    {
-        var visual = new System.Windows.Media.DrawingVisual();
-        using (var context = visual.RenderOpen())
-        {
-            context.PushTransform(new System.Windows.Media.ScaleTransform(0.65, 0.65));
-            var pen = new System.Windows.Media.Pen(System.Windows.Media.Brushes.DimGray, 1.8);
-            context.DrawGeometry(null, pen, Icon.DrawingFor(glyph));
-        }
-        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(16, 16, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-        bitmap.Render(visual);
-        const Drawing.Imaging.PixelFormat format = Drawing.Imaging.PixelFormat.Format32bppPArgb;
-        var image = new Drawing.Bitmap(16, 16, format);
-        try
-        {
-            var bits = image.LockBits(new Drawing.Rectangle(0, 0, 16, 16), Drawing.Imaging.ImageLockMode.WriteOnly, format);
-            try { bitmap.CopyPixels(Int32Rect.Empty, bits.Scan0, bits.Stride * 16, bits.Stride); }
-            finally { image.UnlockBits(bits); }
-            return image;
-        }
-        catch { image.Dispose(); throw; }
-    }
-
-    private void RefreshTray()
-    {
-        foreach (var command in CommandInfo.All)
-            trayCommands[command.Id].ShortcutKeyDisplayString = shortcuts?.IsUnavailable(command.Id) == false
-                ? preferences.Binding(command).ToString() : "";
-    }
-
-    private void ShowSettings()
+    private void ShowSettings(Drawing.Point anchor)
     {
         if (settings is null)
         {
-            var window = new SettingsWindow(preferences, shortcuts!, cloud, usage,
-                () => translation?.PreferencesChanged(), RefreshTray);
+            var window = new SettingsWindow(preferences, session, command => unavailable.Contains(command),
+                () => translation?.PreferencesChanged(), ApplyLightweightMode);
             settings = window;
-            window.Closed += (_, _) => settings = null;
-            Native.ShowPositioned(window, Forms.Cursor.Position);
+            window.Closed += (_, _) => { settings = null; ScheduleIdle(); };
+            Native.ShowPositioned(window, anchor);
         }
         else
         {
@@ -201,42 +100,54 @@ public partial class App : Application
 
     internal void HideWindows()
     {
+        work?.Cancel();
         capture.Cancel();
         feedback?.Close();
-        translation?.Close();
-        settings?.Hide();
+        translation?.Dismiss();
+        settings?.Close();
+        ScheduleIdle();
     }
 
-    private async Task RunAsync(Command command, nint foreground)
+    internal void Quit() => _ = session.TrySendAsync(new(WindowAction.Quit));
+
+    private void ApplyLightweightMode()
+    {
+        if (preferences.LightweightMode && translation is { IsVisible: false } cached) cached.Destroy();
+    }
+
+    private void ShutdownFrontend()
+    {
+        translation?.Destroy();
+        Shutdown();
+    }
+
+    private async Task RunAsync(Command command, string? input, Drawing.Point anchor)
     {
         work?.Cancel();
         capture.Cancel();
         feedback?.Close();
         var current = work = new CancellationTokenSource();
-        var anchor = Forms.Cursor.Position;
         var ocrProvider = preferences.OcrProvider;
         try
         {
             if (command == Command.Translate)
             {
-                var text = await selection.ReadAsync(foreground, current.Token);
-                current.Token.ThrowIfCancellationRequested();
-                if (Native.GetForegroundWindow() != foreground) text = null;
-                await ShowTranslationAsync(anchor, text);
+                await ShowTranslationAsync(anchor, input);
                 return;
             }
 
-            translation?.Close();
-            var region = await capture.SelectAsync();
+            translation?.Dismiss();
+            var translate = command == Command.ScreenshotTranslate;
+            var region = await capture.SelectAsync(restoreFocus: !translate);
             current.Token.ThrowIfCancellationRequested();
             if (region is null) return;
             anchor = region.Anchor;
-            var pixels = ScreenCapture.Capture(region);
-            if (command == Command.ScreenshotTranslate) await ShowTranslationAsync(anchor, image: pixels, ocrProvider: ocrProvider);
+            var pixels = await Task.Run(() => ScreenCapture.Capture(region), current.Token);
+            current.Token.ThrowIfCancellationRequested();
+            if (translate) await ShowTranslationAsync(anchor, image: pixels, ocrProvider: ocrProvider);
             else
             {
-                var credentials = Preferences.RequireCredentials(ocrProvider);
-                var text = await cloud[ocrProvider].RecognizeAsync(pixels, credentials, current.Token);
+                var text = await FrontendOcr.RecognizeAsync(session, ocrProvider, pixels, current.Token);
                 current.Token.ThrowIfCancellationRequested();
                 Clipboard.SetText(text);
             }
@@ -254,28 +165,38 @@ public partial class App : Application
         {
             if (work == current) work = null;
             current.Dispose();
+            ScheduleIdle();
         }
     }
 
     private Task ShowTranslationAsync(Drawing.Point anchor, string? text = null,
-        System.Windows.Media.Imaging.BitmapSource? image = null, CloudProvider ocrProvider = CloudProvider.Volcengine)
+        BitmapSource? image = null, CloudProvider ocrProvider = CloudProvider.Volcengine)
     {
-        translation?.Close();
-        var window = new TranslationWindow(preferences, cloud, ShowSettings);
+        translation?.Dismiss();
+        var window = translation ?? CreateTranslationWindow();
+        window.PrepareToShow();
+        Native.ShowPositioned(window, anchor, aboveCenter: true);
+        window.FocusEditor();
+        return window.LoadAsync(text, image, ocrProvider);
+    }
+
+    private TranslationWindow CreateTranslationWindow()
+    {
+        var window = new TranslationWindow(preferences, session, () => ShowSettings(System.Windows.Forms.Cursor.Position));
         translation = window;
-        window.Closed += (_, _) => translation = null;
+        window.Closed += (_, _) => { translation = null; ScheduleIdle(); };
         DispatcherOperation? positionUpdate = null;
-        window.SizeChanged += (_, _) =>
+        void SchedulePositionUpdate()
         {
             if (positionUpdate is { Status: DispatcherOperationStatus.Pending }) return;
             positionUpdate = window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
                 if (window.IsVisible) Native.KeepOnScreen(window);
             });
-        };
-        Native.ShowPositioned(window, anchor, aboveCenter: true);
-        window.Activate();
-        return window.LoadAsync(text, image, ocrProvider);
+        }
+        window.SizeChanged += (_, _) => SchedulePositionUpdate();
+        window.LocationChanged += (_, _) => SchedulePositionUpdate();
+        return window;
     }
 
     private void ShowOcrError(string text, Drawing.Point anchor)
@@ -299,7 +220,7 @@ public partial class App : Application
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         timer.Tick += (_, _) => window.Close();
         window.MouseLeftButtonDown += (_, _) => window.Close();
-        window.Closed += (_, _) => { timer.Stop(); feedback = null; };
+        window.Closed += (_, _) => { timer.Stop(); feedback = null; ScheduleIdle(); };
         feedback = window;
         Native.ShowPositioned(window, anchor, byCursor: true);
         timer.Start();
@@ -307,19 +228,31 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        idle.Stop();
         work?.Cancel();
-        usageTracking.Cancel();
-        usageTracking.Dispose();
         capture.Cancel();
-        settingsListener?.Unregister(null);
-        requestSettings?.Dispose();
-        instance?.Dispose();
-        shortcuts?.Dispose();
-        tray?.Dispose();
-        menu?.Dispose();
-        foreach (var image in menuIcons.Values) image.Dispose();
-        trayIcon?.Dispose();
-        http.Dispose();
+        session.Dispose();
         base.OnExit(e);
+    }
+}
+
+internal static class FrontendOcr
+{
+    private static readonly SemaphoreSlim encoding = new(1, 1);
+
+    public static async Task<string> RecognizeAsync(WindowSession session, CloudProvider provider, BitmapSource image,
+        CancellationToken token)
+    {
+        await encoding.WaitAsync(token).ConfigureAwait(false);
+        byte[] payload;
+        try
+        {
+            payload = await Task.Run(() => provider == CloudProvider.Aliyun
+                ? OcrImage.EncodeAliyun(image, token) : OcrImage.Encode(image, token), token).ConfigureAwait(false);
+        }
+        finally { encoding.Release(); }
+        var result = await session.RequestAsync(new(WindowAction.Recognize) { Provider = provider, Payload = payload }, token)
+            .ConfigureAwait(false);
+        return result.Text ?? throw new InvalidOperationException("OCR 未返回文字。");
     }
 }

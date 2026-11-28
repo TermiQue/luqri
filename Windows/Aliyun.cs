@@ -4,7 +4,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
-using System.Windows.Media.Imaging;
 using static Luqri.CloudJson;
 
 namespace Luqri;
@@ -82,8 +81,9 @@ internal sealed class Aliyun(HttpClient client) : ICloudService
         }, token).ConfigureAwait(false);
     }
 
-    public Task<decimal> ReadTranslationUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token) =>
-        translationQuota.ReadAsync(credentials, now, QueryUsageAsync, token);
+    public Task<UsageSnapshot?> ReadUsageAsync(bool ocr, bool cached, Credentials credentials, CancellationToken token) => ocr
+        ? ocrQuota.ReadAsync(credentials, DateTimeOffset.UtcNow, cached, QueryOcrUsageAsync, token)
+        : translationQuota.ReadAsync(credentials, DateTimeOffset.UtcNow, cached, QueryUsageAsync, token);
 
     private async Task<decimal> QueryUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token)
     {
@@ -109,9 +109,6 @@ internal sealed class Aliyun(HttpClient client) : ICloudService
         }
         return total;
     }
-
-    public Task<decimal> ReadOcrUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token) =>
-        ocrQuota.ReadAsync(credentials, now, QueryOcrUsageAsync, token);
 
     private async Task<decimal> QueryOcrUsageAsync(Credentials credentials, DateTimeOffset now, CancellationToken token)
     {
@@ -164,9 +161,8 @@ internal sealed class Aliyun(HttpClient client) : ICloudService
         }
     }
 
-    public async Task<string> RecognizeAsync(BitmapSource image, Credentials credentials, CancellationToken token)
+    public async Task<string> RecognizeAsync(byte[] body, Credentials credentials, CancellationToken token)
     {
-        var body = await Task.Run(() => OcrImage.EncodeAliyun(image, token), token).ConfigureAwait(false);
         var parameters = new Dictionary<string, string>
         {
             ["Type"] = "MultiLang",

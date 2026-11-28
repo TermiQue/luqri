@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
-using System.Windows;
 using System.Windows.Automation;
 using DataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
+using Clipboard = System.Windows.Forms.Clipboard;
 
 namespace Luqri;
 

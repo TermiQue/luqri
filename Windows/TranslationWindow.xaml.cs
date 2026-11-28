@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Speech.Synthesis;
 using System.Windows;
@@ -10,26 +11,30 @@ namespace Luqri;
 public partial class TranslationWindow : Window
 {
     private readonly Preferences preferences;
-    private readonly CloudServices cloud;
+    private readonly WindowSession session;
     private readonly Action openSettings;
     private readonly Dictionary<CloudProvider, TranslationResultCard> results = new();
     private CancellationTokenSource? work;
     private SpeechSynthesizer? speech;
     private TranslationResultCard? speakingResult;
     private bool pinned;
+    private bool tookFocus;
+    private bool destroying;
+    private int presentation;
     private bool loadingInput;
     private bool initialized;
     private TranslationLanguage? resultLanguage;
     private string? inputError;
 
-    internal TranslationWindow(Preferences preferences, CloudServices cloud, Action openSettings)
+    internal TranslationWindow(Preferences preferences, WindowSession session, Action openSettings)
     {
         this.preferences = preferences;
-        this.cloud = cloud;
+        this.session = session;
         this.openSettings = openSettings;
         InitializeComponent();
         initialized = true;
         Loaded += (_, _) => Editor.Focus();
+        Activated += (_, _) => tookFocus = true;
         UpdateControls();
     }
 
@@ -41,6 +46,34 @@ public partial class TranslationWindow : Window
         UpdateControls();
     }
 
+    internal void PrepareToShow() => presentation++;
+
+    internal void FocusEditor() => Editor.Focus();
+
+    internal void Dismiss()
+    {
+        if (!IsVisible) return;
+        if (preferences.LightweightMode) { Destroy(); return; }
+        Hide();
+        tookFocus = false;
+        SetPinned(false);
+        CancelWork();
+        StopSpeech();
+        ClearResult();
+        inputError = null;
+        Editor.Clear();
+        SourceCopyIcon.Glyph = "copy";
+        SetNotice(null);
+        WindowScroll.ScrollToTop();
+        UpdateControls();
+    }
+
+    internal void Destroy()
+    {
+        destroying = true;
+        Close();
+    }
+
     internal async Task LoadAsync(string? text, BitmapSource? image, CloudProvider ocrProvider)
     {
         if (image is not null)
@@ -50,7 +83,7 @@ public partial class TranslationWindow : Window
             loadingInput = true;
             inputError = null;
             UpdateControls();
-            try { text = await cloud[ocrProvider].RecognizeAsync(image, Preferences.RequireCredentials(ocrProvider), current.Token); }
+            try { text = await FrontendOcr.RecognizeAsync(session, ocrProvider, image, current.Token); }
             catch (OperationCanceledException) when (current.IsCancellationRequested) { return; }
             catch (Exception error)
             {
@@ -110,8 +143,11 @@ public partial class TranslationWindow : Window
             var card = results[provider];
             try
             {
-                var translated = await cloud[provider].TranslateAsync(input, source, target, Preferences.RequireCredentials(provider), current.Token);
-                if (!current.IsCancellationRequested) card.Result.Text = translated;
+                var result = await session.RequestAsync(new(WindowAction.Translate)
+                {
+                    Provider = provider, Text = input, Source = source?.Code, Target = target.Code
+                }, current.Token);
+                if (!current.IsCancellationRequested) card.Result.Text = result.Text ?? "";
             }
             catch (OperationCanceledException) when (current.IsCancellationRequested) { }
             catch (Exception error)
@@ -191,7 +227,7 @@ public partial class TranslationWindow : Window
         if (e.Key == Key.Escape || (modifiers == ModifierKeys.Control && e.Key == Key.W))
         {
             e.Handled = true;
-            Close();
+            Dismiss();
         }
         else if ((modifiers == ModifierKeys.Control && e.Key == Key.OemComma))
         {
@@ -206,7 +242,7 @@ public partial class TranslationWindow : Window
         else if (modifiers == ModifierKeys.Control && e.Key == Key.Q)
         {
             e.Handled = true;
-            Application.Current.Shutdown();
+            ((App)Application.Current).Quit();
         }
         else if (e.Key == Key.Enter && (modifiers == ModifierKeys.Control ||
             (modifiers == ModifierKeys.None && Editor.IsKeyboardFocused && !string.IsNullOrWhiteSpace(Editor.Text))))
@@ -217,21 +253,34 @@ public partial class TranslationWindow : Window
     }
 
     private void TogglePin(object sender, RoutedEventArgs e)
+        => SetPinned(!pinned);
+
+    private void SetPinned(bool enabled)
     {
-        pinned = !pinned;
-        var label = pinned ? "取消置顶" : "置顶浮窗";
+        pinned = enabled;
+        Topmost = enabled;
+        var label = enabled ? "取消置顶" : "置顶浮窗";
         PinButton.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(PinButton, label);
-        PinIcon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, pinned ? "Accent" : "Ink");
+        PinIcon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, enabled ? "Accent" : "Ink");
     }
 
     private void OnDeactivated(object? sender, EventArgs e)
     {
-        if (pinned) return;
+        if (pinned || !tookFocus) return;
+        var current = presentation;
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
         {
-            if (IsVisible && !IsActive && !pinned) Close();
+            if (current == presentation && IsVisible && !IsActive && !pinned) Dismiss();
         });
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (destroying || preferences.LightweightMode) return;
+        e.Cancel = true;
+        var current = presentation;
+        Dispatcher.BeginInvoke(() => { if (current == presentation) Dismiss(); });
     }
 
     private void OnClosed(object? sender, EventArgs e)
@@ -246,7 +295,7 @@ public partial class TranslationWindow : Window
     }
 
     private void OpenSettings(object sender, RoutedEventArgs e) => openSettings();
-    private void CloseWindow(object sender, RoutedEventArgs e) => Close();
+    private void CloseWindow(object sender, RoutedEventArgs e) => Dismiss();
     private async void OnTranslate(object sender, RoutedEventArgs e) => await TranslateAsync();
 
     private async void PasteAndTranslate(object sender, RoutedEventArgs e)

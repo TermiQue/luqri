@@ -14,6 +14,7 @@ internal static class Native
     [DllImport("user32")] internal static extern bool UnregisterHotKey(nint window, int id);
     [DllImport("user32")] internal static extern nint GetForegroundWindow();
     [DllImport("user32")] internal static extern bool SetForegroundWindow(nint window);
+    [DllImport("user32")] internal static extern bool AllowSetForegroundWindow(int processId);
     [DllImport("user32")] internal static extern uint GetWindowThreadProcessId(nint window, out uint processId);
     [DllImport("user32")] internal static extern uint GetClipboardSequenceNumber();
     [DllImport("user32")] internal static extern nint GetClipboardOwner();
@@ -130,7 +131,16 @@ internal static class Native
 
 internal sealed class GlobalShortcuts : IDisposable
 {
-    private readonly HwndSource source;
+    private sealed class ShortcutWindow(Action<Command> invoked) : Forms.NativeWindow
+    {
+        protected override void WndProc(ref Forms.Message message)
+        {
+            if (message.Msg == 0x0312) invoked((Command)message.WParam);
+            else base.WndProc(ref message);
+        }
+    }
+
+    private readonly ShortcutWindow source;
     private readonly Preferences preferences;
     private readonly HashSet<Command> unavailable = new();
     public event Action<Command>? Invoked;
@@ -138,12 +148,13 @@ internal sealed class GlobalShortcuts : IDisposable
     public GlobalShortcuts(Preferences preferences)
     {
         this.preferences = preferences;
-        source = new HwndSource(new HwndSourceParameters("Luqri hotkeys") { ParentWindow = new nint(-3) });
-        source.AddHook(ProcessMessage);
+        source = new ShortcutWindow(command => Invoked?.Invoke(command));
+        source.CreateHandle(new Forms.CreateParams { Caption = "Luqri hotkeys", Parent = new nint(-3) });
         RegisterAll();
     }
 
     public bool IsUnavailable(Command command) => unavailable.Contains(command);
+    public Command[] Unavailable => unavailable.ToArray();
 
     public string? Change(CommandInfo command, Shortcut shortcut)
     {
@@ -162,7 +173,7 @@ internal sealed class GlobalShortcuts : IDisposable
 
         var hadBinding = preferences.Bindings.TryGetValue(command.Id, out var oldBinding);
         preferences.Bindings[command.Id] = shortcut;
-        try { preferences.Save(); }
+        try { SaveBindings(); }
         catch (Exception error)
         {
             if (hadBinding) preferences.Bindings[command.Id] = oldBinding!;
@@ -178,7 +189,7 @@ internal sealed class GlobalShortcuts : IDisposable
     {
         var previous = preferences.Bindings.ToArray();
         preferences.Bindings.Clear();
-        try { preferences.Save(); }
+        try { SaveBindings(); }
         catch
         {
             foreach (var (command, shortcut) in previous) preferences.Bindings.Add(command, shortcut);
@@ -203,12 +214,12 @@ internal sealed class GlobalShortcuts : IDisposable
         return success;
     }
 
-    private nint ProcessMessage(nint window, int message, nint wParam, nint lParam, ref bool handled)
+    private void SaveBindings()
     {
-        if (message != 0x0312) return 0;
-        handled = true;
-        Invoked?.Invoke((Command)wParam);
-        return 0;
+        var latest = Preferences.Load();
+        latest.Bindings.Clear();
+        foreach (var (command, shortcut) in preferences.Bindings) latest.Bindings.Add(command, shortcut);
+        latest.Save();
     }
 
     private void UnregisterAll()
@@ -219,6 +230,6 @@ internal sealed class GlobalShortcuts : IDisposable
     public void Dispose()
     {
         UnregisterAll();
-        source.Dispose();
+        source.DestroyHandle();
     }
 }

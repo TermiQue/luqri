@@ -9,11 +9,6 @@ using System.Windows.Navigation;
 
 namespace Luqri;
 
-internal sealed class UsageCache
-{
-    public Dictionary<(CloudProvider Provider, bool Ocr), (Credentials Credentials, string Month, decimal Total)> Entries { get; } = new();
-}
-
 public partial class SettingsWindow : Window
 {
     private sealed record ProviderChoice(CloudProvider Value, string Title)
@@ -21,34 +16,34 @@ public partial class SettingsWindow : Window
         public override string ToString() => Title;
     }
 
-    private static readonly ProviderChoice[] Providers =
-    [
-        new(CloudProvider.Volcengine, CloudServices.Name(CloudProvider.Volcengine)),
-        new(CloudProvider.Aliyun, CloudServices.Name(CloudProvider.Aliyun))
-    ];
+    private static readonly ProviderChoice[] Providers = CloudServices.Providers
+        .Select(provider => new ProviderChoice(provider, CloudServices.Name(provider))).ToArray();
 
     private readonly Preferences preferences;
-    private readonly GlobalShortcuts shortcuts;
-    private readonly CloudServices cloud;
-    private readonly UsageCache usageCache;
+    private readonly WindowSession session;
+    private readonly Func<Command, bool> isUnavailable;
     private readonly Action preferencesChanged;
-    private readonly Action bindingsChanged;
+    private readonly Action lightweightChanged;
     private readonly Dictionary<Command, (Button Button, TextBlock Warning)> shortcutWidgets = new();
     private readonly Dictionary<CloudProvider, Credentials> credentialDrafts = new();
     private CommandInfo? recording;
+    private bool changingShortcuts;
+    private bool updatingStartup;
     private readonly Dictionary<ContentControl, (CloudProvider Provider, CancellationTokenSource Cancellation)> usageRequests = new();
+    private readonly Dictionary<(CloudProvider, bool), (decimal? Used, string Tooltip)> usageCache = new();
+    private readonly HashSet<(CloudProvider, bool)> usageAttempted = new();
+    private string billingMonth = "";
     private CloudProvider editingProvider;
     private bool initialized;
 
-    internal SettingsWindow(Preferences preferences, GlobalShortcuts shortcuts, CloudServices cloud,
-        UsageCache usageCache, Action preferencesChanged, Action bindingsChanged)
+    internal SettingsWindow(Preferences preferences, WindowSession session, Func<Command, bool> isUnavailable,
+        Action preferencesChanged, Action lightweightChanged)
     {
         this.preferences = preferences;
-        this.shortcuts = shortcuts;
-        this.cloud = cloud;
-        this.usageCache = usageCache;
+        this.session = session;
+        this.isUnavailable = isUnavailable;
         this.preferencesChanged = preferencesChanged;
-        this.bindingsChanged = bindingsChanged;
+        this.lightweightChanged = lightweightChanged;
         InitializeComponent();
         using (var icon = typeof(App).Assembly.GetManifestResourceStream("Luqri.Luqri.ico"))
             if (icon is not null) Icon = System.Windows.Media.Imaging.BitmapFrame.Create(
@@ -57,8 +52,9 @@ public partial class SettingsWindow : Window
         PopulateLanguage(SourceLanguage, "自动检测", preferences.Source);
         PopulateLanguage(TargetLanguage, "自动选择", preferences.Target);
         PopulateProvider(OcrProvider, preferences.OcrProvider);
-        editingProvider = preferences.UsesTranslation(CloudProvider.Aliyun) ? CloudProvider.Aliyun : preferences.OcrProvider;
-        PopulateProvider(CredentialProvider, editingProvider);
+        VolcengineCredentials.IsChecked = true;
+        LightweightMode.IsChecked = preferences.LightweightMode;
+        ReadStartupSetting();
         UpdateBillingLinks();
         EnableVolcengine.IsChecked = preferences.UsesTranslation(CloudProvider.Volcengine);
         EnableAliyun.IsChecked = preferences.UsesTranslation(CloudProvider.Aliyun);
@@ -67,11 +63,70 @@ public partial class SettingsWindow : Window
         initialized = true;
         UpdateCredentialControls();
         UpdateShortcuts();
-        Activated += (_, _) =>
+        void LoadUsage()
         {
             foreach (var provider in CloudServices.Providers) _ = RefreshUsageAsync(provider);
             _ = RefreshUsageAsync(preferences.OcrProvider, ocr: true);
+        }
+        Loaded += (_, _) => LoadUsage();
+        Activated += (_, _) =>
+        {
+            ReadStartupSetting();
+            LoadUsage();
         };
+    }
+
+    private void ReadStartupSetting()
+    {
+        updatingStartup = true;
+        try { LaunchAtStartup.IsChecked = StartupRegistration.IsConfigured(); }
+        catch (Exception error) { SetStartupStatus($"无法读取开机自启设置。{error.Message}"); }
+        finally { updatingStartup = false; }
+    }
+
+    private void StartupChanged(object sender, RoutedEventArgs e)
+    {
+        if (!initialized || updatingStartup) return;
+        var enabled = LaunchAtStartup.IsChecked == true;
+        try
+        {
+            StartupRegistration.SetConfigured(enabled);
+            SetStartupStatus(null);
+        }
+        catch (Exception error)
+        {
+            updatingStartup = true;
+            LaunchAtStartup.IsChecked = !enabled;
+            updatingStartup = false;
+            SetStartupStatus($"无法更新开机自启设置。{error.Message}");
+        }
+    }
+
+    private void OpenStartupSettings(object sender, RoutedEventArgs e)
+    {
+        try { Process.Start(new ProcessStartInfo("ms-settings:startupapps") { UseShellExecute = true }); }
+        catch (Exception error) { SetStartupStatus($"无法打开 Windows 启动应用设置。{error.Message}"); }
+    }
+
+    private void SetStartupStatus(string? message)
+    {
+        StartupStatus.Text = message ?? "";
+        StartupStatus.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void LightweightModeChanged(object sender, RoutedEventArgs e)
+    {
+        if (!initialized) return;
+        var previous = preferences.LightweightMode;
+        preferences.LightweightMode = LightweightMode.IsChecked == true;
+        if (SavePreferences(notifyTranslation: false)) lightweightChanged();
+        else
+        {
+            preferences.LightweightMode = previous;
+            initialized = false;
+            LightweightMode.IsChecked = previous;
+            initialized = true;
+        }
     }
 
     private static void PopulateProvider(ComboBox box, CloudProvider value)
@@ -85,8 +140,11 @@ public partial class SettingsWindow : Window
 
     private void UpdateBillingLinks()
     {
+        OcrActivation.NavigateUri = new(preferences.OcrProvider == CloudProvider.Aliyun
+            ? "https://ocr.console.aliyun.com/overview"
+            : "https://console.volcengine.com/ai/ability/info/78");
         OcrBilling.NavigateUri = new(preferences.OcrProvider == CloudProvider.Aliyun
-            ? "https://help.aliyun.com/zh/ocr/developer-reference/api-ocr-api-2021-07-07-recognizealltext"
+            ? "https://help.aliyun.com/zh/ocr/product-overview/pay-as-you-go"
             : "https://docs.volcengine.com/docs/large-model-of-image-generation/ability-to-introduce-1");
     }
 
@@ -128,36 +186,44 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void UpdateShortcuts()
+    internal void UpdateShortcuts()
     {
         foreach (var command in CommandInfo.All)
         {
             var (button, warning) = shortcutWidgets[command.Id];
             button.Content = recording?.Id == command.Id ? "请按键…" : preferences.Binding(command).ToString();
             AutomationProperties.SetName(button, $"{command.Title} {button.Content}");
-            warning.Visibility = shortcuts.IsUnavailable(command.Id) ? Visibility.Visible : Visibility.Collapsed;
+            warning.Visibility = isUnavailable(command.Id) ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 
     internal bool HandleRegisteredShortcut(Command id)
     {
+        if (changingShortcuts) return true;
         if (recording is null) return false;
         var binding = preferences.Binding(CommandInfo.All.Single(command => command.Id == id));
-        RecordShortcut(binding);
+        _ = RecordShortcutAsync(binding);
         return true;
     }
 
-    private void RecordShortcut(Shortcut binding)
+    private async Task RecordShortcutAsync(Shortcut binding)
     {
-        if (recording is not { } command) return;
-        var error = shortcuts.Change(command, binding);
-        if (error is null)
+        if (recording is not { } command || changingShortcuts) return;
+        changingShortcuts = true;
+        IsEnabled = false;
+        try
         {
+            await session.RequestAsync(new(WindowAction.ChangeShortcut) { Command = command.Id, Binding = binding }, CancellationToken.None);
+            preferences.Bindings[command.Id] = binding;
             StopRecording();
-            bindingsChanged();
         }
-        else ShortcutStatus.Text = error;
-        UpdateShortcuts();
+        catch (Exception error) { ShortcutStatus.Text = error.Message; }
+        finally
+        {
+            IsEnabled = true;
+            changingShortcuts = false;
+            UpdateShortcuts();
+        }
     }
 
     private void OnKeyDown(object sender, KeyEventArgs e)
@@ -170,7 +236,7 @@ public partial class SettingsWindow : Window
             if (e.IsRepeat || key is Key.None or Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or
                 Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
             if (key == Key.Escape) StopRecording();
-            else RecordShortcut(new(modifiers, key));
+            else _ = RecordShortcutAsync(new(modifiers, key));
             return;
         }
 
@@ -192,7 +258,7 @@ public partial class SettingsWindow : Window
         else if (modifiers == ModifierKeys.Control && key == Key.Q)
         {
             e.Handled = true;
-            Application.Current.Shutdown();
+            ((App)Application.Current).Quit();
         }
     }
 
@@ -206,16 +272,20 @@ public partial class SettingsWindow : Window
 
     private void OnDeactivated(object? sender, EventArgs e) => StopRecording();
 
-    private void RestoreDefaults(object sender, RoutedEventArgs e)
+    private async void RestoreDefaults(object sender, RoutedEventArgs e)
     {
+        if (changingShortcuts) return;
         StopRecording();
+        changingShortcuts = true;
+        IsEnabled = false;
         try
         {
-            shortcuts.RestoreDefaults();
+            await session.RequestAsync(new(WindowAction.RestoreShortcuts), CancellationToken.None);
+            preferences.Bindings.Clear();
             UpdateShortcuts();
-            bindingsChanged();
         }
         catch (Exception error) { ShortcutStatus.Text = error.Message; }
+        finally { IsEnabled = true; changingShortcuts = false; }
     }
 
     private void LanguageChanged(object sender, SelectionChangedEventArgs e)
@@ -269,7 +339,7 @@ public partial class SettingsWindow : Window
         initialized = true;
     }
 
-    private bool SavePreferences()
+    private bool SavePreferences(bool notifyTranslation = true)
     {
         try { preferences.Save(); }
         catch (Exception error)
@@ -277,12 +347,19 @@ public partial class SettingsWindow : Window
             MessageBox.Show(this, $"无法保存设置。{error.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
-        preferencesChanged();
+        if (notifyTranslation) preferencesChanged();
         return true;
     }
 
     private void LoadCredentials()
     {
+        var secretTitle = editingProvider == CloudProvider.Aliyun ? "AccessKey Secret" : "Secret Access Key";
+        SecretLabel.Content = secretTitle;
+        AutomationProperties.SetName(SecretKey, secretTitle);
+        CopySecretKey.ToolTip = $"复制 {secretTitle}";
+        PasteSecretKey.ToolTip = $"粘贴 {secretTitle}";
+        AutomationProperties.SetName(CopySecretKey, $"复制 {secretTitle}");
+        AutomationProperties.SetName(PasteSecretKey, $"粘贴 {secretTitle}");
         CredentialStatus.Text = "";
         try
         {
@@ -301,11 +378,13 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void CredentialProviderChanged(object sender, SelectionChangedEventArgs e)
+    private void CredentialProviderChanged(object sender, RoutedEventArgs e)
     {
-        if (!initialized || CredentialProvider.SelectedItem is not ProviderChoice choice) return;
+        if (!initialized) return;
+        var provider = sender == AliyunCredentials ? CloudProvider.Aliyun : CloudProvider.Volcengine;
+        if (provider == editingProvider) return;
         credentialDrafts[editingProvider] = new(AccessKey.Password, SecretKey.Password);
-        editingProvider = choice.Value;
+        editingProvider = provider;
         LoadCredentials();
     }
 
@@ -338,7 +417,17 @@ public partial class SettingsWindow : Window
 
     private void PasteKey(PasswordBox field)
     {
-        try { field.Password = Clipboard.GetText().Trim(); }
+        try
+        {
+            var value = Clipboard.GetText().Trim();
+            if (value.Length == 0)
+            {
+                CredentialStatus.Text = "剪贴板中没有可粘贴的文字。";
+                return;
+            }
+            field.Password = value;
+            CredentialStatus.Text = "";
+        }
         catch (ExternalException) { CredentialStatus.Text = "无法读取剪贴板，请重试。"; }
     }
 
@@ -346,7 +435,11 @@ public partial class SettingsWindow : Window
     {
         try
         {
-            Preferences.SaveCredentials(editingProvider, new(AccessKey.Password.Trim(), SecretKey.Password.Trim()));
+            var credentials = new Credentials(AccessKey.Password.Trim(), SecretKey.Password.Trim());
+            if (credentials.AccessKey.Length == 0 || credentials.SecretKey.Length == 0) return;
+            Preferences.SaveCredentials(editingProvider, credentials);
+            AccessKey.Password = credentials.AccessKey;
+            SecretKey.Password = credentials.SecretKey;
             RemoveKeys.Visibility = Visibility.Visible;
             CredentialStatus.Text = "密钥已保存";
             CredentialsChanged();
@@ -371,14 +464,27 @@ public partial class SettingsWindow : Window
     private void CredentialsChanged()
     {
         credentialDrafts.Remove(editingProvider);
-        usageCache.Entries.Remove((editingProvider, false));
-        usageCache.Entries.Remove((editingProvider, true));
+        foreach (var key in new[] { (editingProvider, false), (editingProvider, true) })
+        {
+            usageCache.Remove(key);
+            usageAttempted.Remove(key);
+        }
         preferencesChanged();
         if (preferences.UsesTranslation(editingProvider)) _ = RefreshUsageAsync(editingProvider, restart: true);
         if (editingProvider == preferences.OcrProvider) _ = RefreshUsageAsync(editingProvider, ocr: true, restart: true);
     }
 
-    private async Task RefreshUsageAsync(CloudProvider provider, bool ocr = false, bool restart = false)
+    private void UsageHovered(object sender, System.Windows.Input.MouseEventArgs e) => RequestUsage(sender);
+    private void UsageClicked(object sender, RoutedEventArgs e) => RequestUsage(sender);
+
+    private void RequestUsage(object sender)
+    {
+        var ocr = sender == OcrUsageRing;
+        var provider = ocr ? preferences.OcrProvider : sender == AliyunUsageRing ? CloudProvider.Aliyun : CloudProvider.Volcengine;
+        _ = RefreshUsageAsync(provider, ocr, requested: true);
+    }
+
+    private async Task RefreshUsageAsync(CloudProvider provider, bool ocr = false, bool restart = false, bool requested = false)
     {
         var ring = ocr ? OcrUsageRing : provider == CloudProvider.Aliyun ? AliyunUsageRing : VolcengineUsageRing;
         var enabled = ocr || preferences.UsesTranslation(provider);
@@ -390,48 +496,68 @@ public partial class SettingsWindow : Window
             previous.Cancellation.Cancel();
         }
         if (!enabled) return;
-
-        using var current = new CancellationTokenSource();
-        usageRequests[ring] = (provider, current);
         var key = (provider, ocr);
         var quota = ocr
             ? (provider == CloudProvider.Volcengine ? VolcengineOcrUsage.Limit : Aliyun.FreeOcrCalls)
             : (provider == CloudProvider.Aliyun ? Aliyun.FreeCharacters : Volcengine.FreeCharacters);
-        var service = ocr ? "OCR" : "机器翻译";
-        var period = ocr && provider == CloudProvider.Volcengine ? "累计" : "本月";
-        decimal? cached = null;
+        var now = DateTimeOffset.UtcNow;
+        var month = CloudServices.BillingMonth(now);
+        if (month != billingMonth)
+        {
+            foreach (var old in usageCache.Keys.Where(item => item != (CloudProvider.Volcengine, true)).ToArray())
+            {
+                usageCache.Remove(old);
+                usageAttempted.Remove(old);
+            }
+            billingMonth = month;
+        }
+
+        var loaded = usageCache.TryGetValue(key, out var view);
+        if (loaded && (!requested || usageAttempted.Contains(key)))
+        {
+            DisplayUsage(ring, view.Used, quota, view.Tooltip);
+            return;
+        }
+
+        using var current = new CancellationTokenSource();
+        usageRequests[ring] = (provider, current);
+        var cached = view.Used;
+        DisplayUsage(ring, null, quota, "正在查询用量...");
         try
         {
-            var credentials = Preferences.ReadCredentials(provider);
-            if (credentials is null)
+            if (!loaded)
             {
-                DisplayUsage(ring, null, quota, $"保存{CloudServices.Name(provider)}密钥后可查询{period}{service}用量。");
-                return;
+                var snapshot = await session.RequestAsync(new(WindowAction.ReadUsage) { Provider = provider, Ocr = ocr, Cached = true }, current.Token);
+                cached = snapshot.Used;
+                if (!requested && snapshot.CheckedAt is { } checkedAt && now >= checkedAt && now - checkedAt < TimeSpan.FromHours(12))
+                {
+                    SetUsage(cached, snapshot.Note);
+                    return;
+                }
             }
-
-            var now = DateTimeOffset.UtcNow;
-            var month = CloudServices.BillingMonth(now);
-            if (usageCache.Entries.TryGetValue(key, out var entry) && entry.Credentials == credentials && entry.Month == month)
-                cached = entry.Total;
-            DisplayUsage(ring, cached, quota, $"正在查询{period}{service}用量…");
-            var backend = cloud[provider];
-            var used = await (ocr ? backend.ReadOcrUsageAsync(credentials, now, current.Token)
-                : backend.ReadTranslationUsageAsync(credentials, now, current.Token));
-            if (current.IsCancellationRequested) return;
-            usageCache.Entries[key] = (credentials, month, used);
-            var tooltip = ocr
-                ? FormattableString.Invariant($"{used:0}/{quota:0}次")
-                : FormattableString.Invariant($"{used / 10000:0.00}/{quota / 10000:0.00}万字符");
-            DisplayUsage(ring, used, quota, tooltip);
+            usageAttempted.Add(key);
+            var result = await session.RequestAsync(new(WindowAction.ReadUsage) { Provider = provider, Ocr = ocr }, current.Token);
+            SetUsage(result.Used ?? cached, result.Note);
         }
         catch (Exception error)
         {
-            if (!current.IsCancellationRequested)
-                DisplayUsage(ring, cached, quota, $"无法查询{period}{service}用量。\n{CloudServices.DescribeError(provider, error)}");
+            SetUsage(cached, CloudServices.DescribeError(provider, error));
         }
         finally
         {
             if (usageRequests.GetValueOrDefault(ring).Cancellation == current) usageRequests.Remove(ring);
+        }
+
+        void SetUsage(decimal? used, string? status)
+        {
+            if (current.IsCancellationRequested) return;
+            var count = used is not { } total ? null : ocr
+                ? FormattableString.Invariant($"{total:0}/{quota:0}次")
+                : FormattableString.Invariant($"{total / 10000:0.00}/{quota / 10000:0.00}万字符");
+            var tooltip = count is not null && status is not null ? count + "\n" + status
+                : count ?? status ?? "悬停或按下以查询用量。";
+            usageCache[key] = (used, tooltip);
+            DisplayUsage(ring, used, quota, tooltip);
         }
     }
 
