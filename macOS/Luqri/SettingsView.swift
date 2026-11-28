@@ -18,8 +18,10 @@ struct SettingsView: View {
     let permissions: SettingsPermissions
     let refreshPermissions: () -> Void
     let requestPermission: (AppPermission) -> Void
+    let lightweightModeChanged: (Bool) -> Void
     let readUsage: (CloudMeter, Bool) async throws -> (used: Decimal, note: String?)
     @AppStorage(OCRProvider.preferenceKey) private var ocrProvider = OCRProvider.appleVision
+    @AppStorage(TranslationPresentation.lightweightModeKey) private var lightweightMode = false
     @State private var account = CloudAccount.volcengine
     @State private var accessKey = ""
     @State private var secretKey = ""
@@ -141,6 +143,20 @@ struct SettingsView: View {
                     .help(permission.purpose)
                 }
             }
+
+            Section("运行模式") {
+                centeredRow("轻量模式") {
+                    Toggle("轻量模式", isOn: Binding(
+                        get: { lightweightMode },
+                        set: {
+                            lightweightMode = $0
+                            lightweightModeChanged($0)
+                        }
+                    ))
+                    .labelsHidden()
+                }
+                .help("关闭翻译窗口时释放界面资源。")
+            }
         }
         .formStyle(.grouped)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -203,6 +219,21 @@ struct SettingsView: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel("\(service)\(title)")
+    }
+
+    private func centeredRow<Value: View>(_ title: String, @ViewBuilder content: () -> Value) -> some View {
+        centeredRow(content: content) { Text(title) }
+    }
+
+    private func centeredRow<Label: View, Value: View>(
+        @ViewBuilder content: () -> Value, @ViewBuilder label: () -> Label
+    ) -> some View {
+        LabeledContent {
+            HStack(alignment: .center, content: content)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+        } label: {
+            label().alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+        }
     }
 
     private func credentialField(_ title: String, text: Binding<String>) -> some View {

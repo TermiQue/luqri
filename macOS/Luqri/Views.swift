@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import Translation
 
@@ -56,6 +57,14 @@ final class UtilityPanel: NSPanel {
     override func becomeKey() {
         super.becomeKey()
         focusEditorOnOpen()
+    }
+
+    func prepareEditorForOpening() {
+        didFocusEditor = false
+        let start = NSRange(location: 0, length: 0)
+        sourceEditor?.setSelectedRange(start)
+        sourceEditor?.scrollRangeToVisible(start)
+        _ = focusSourceEditor()
     }
 
     @discardableResult
@@ -139,6 +148,30 @@ private struct PanelButtonStyle: ButtonStyle {
     }
 }
 
+@MainActor
+@Observable
+final class TranslationPresentation {
+    static let lightweightModeKey = "lightweightMode"
+
+    var availableHeight = CGFloat.greatestFiniteMagnitude
+    var pinned = false
+    var collapsedProviders = Set<Provider>()
+    var copiedSource = false
+    var copiedResult: Provider?
+    var speech: SpeechPlayback?
+    var showEmptyClipboardHint = false
+
+    func reset() {
+        pinned = false
+        collapsedProviders.removeAll()
+        copiedSource = false
+        copiedResult = nil
+        speech?.stop()
+        speech = nil
+        showEmptyClipboardHint = false
+    }
+}
+
 struct TranslationView: View {
     static let preferredWidth: CGFloat = 420
     static let cornerRadius: CGFloat = 13
@@ -147,15 +180,9 @@ struct TranslationView: View {
 
     @State private var editorFocused = false
     @State private var editorMeasurements = TranslationEditor.HeightCache()
-    @State private var pinned = false
-    @State private var collapsedProviders = Set<Provider>()
-    @State private var copiedSource = false
-    @State private var copiedResult: Provider?
-    @State private var speech: SpeechPlayback?
-    @State private var showEmptyClipboardHint = false
 
     @Bindable var model: TranslationModel
-    let availableHeight: CGFloat
+    @Bindable var presentation: TranslationPresentation
     let focusEditor: () -> Void
     let close: () -> Void
     let openSettings: () -> Void
@@ -173,12 +200,13 @@ struct TranslationView: View {
     }
 
     var body: some View {
+        let availableHeight = presentation.availableHeight
         let providers = model.enabledProviders
-        let expanded = hasText ? providers.filter { !collapsedProviders.contains($0) }.count : 0
+        let expanded = hasText ? providers.filter { !presentation.collapsedProviders.contains($0) }.count : 0
         let visibleResults = CGFloat(max(1, expanded))
         // Reserve room for the service cards and their controls on short displays.
         let controlsHeight = 110 + 42 * CGFloat(providers.count) + 50 * visibleResults
-        let speechErrorHeight: CGFloat = speech?.error == nil ? 0 : 32
+        let speechErrorHeight: CGFloat = presentation.speech?.error == nil ? 0 : 32
         let contentHeight = availableHeight - controlsHeight - speechErrorHeight
         let editorLimit = max(TranslationEditor.minimumHeight, contentHeight - 48 * visibleResults)
         let editorHeight = editorMeasurements.height(
@@ -190,51 +218,52 @@ struct TranslationView: View {
         TranslationPanelLayout {
             panelContent(providers: providers, editorHeight: editorHeight, resultHeight: resultHeight)
         }
-        .onDisappear { speech?.stop() }
+        .onDisappear { presentation.speech?.stop() }
         .onChange(of: model.text) {
-            copiedSource = false
-            if hasText { showEmptyClipboardHint = false }
-            speech?.stop()
+            presentation.copiedSource = false
+            if hasText { presentation.showEmptyClipboardHint = false }
+            presentation.speech?.stop()
         }
         .onChange(of: model.isTranslating) {
-            if model.isTranslating { collapsedProviders.removeAll() }
+            if model.isTranslating { presentation.collapsedProviders.removeAll() }
         }
         .onChange(of: model.enabledProviders) {
-            collapsedProviders.formIntersection(model.enabledProviders)
-            if case .translation(let provider) = speech?.playing, !model.enabledProviders.contains(provider) {
-                speech?.stop()
+            presentation.collapsedProviders.formIntersection(model.enabledProviders)
+            if case .translation(let provider) = presentation.speech?.playing, !model.enabledProviders.contains(provider) {
+                presentation.speech?.stop()
             }
         }
         .onExitCommand(perform: close)
         .background { AppleTranslationTask(model: model) }
+        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
     }
 
     private func panelContent(providers: [Provider], editorHeight: CGFloat, resultHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             editor(height: editorHeight)
-            if let error = speech?.error {
+            if let error = presentation.speech?.error {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !hasText && showEmptyClipboardHint {
+            if !hasText && presentation.showEmptyClipboardHint {
                 clipboardHint
             }
             if providers.isEmpty {
                 notice("请先开启翻译服务", action: "打开设置", perform: openSettings)
             } else {
                 ForEach(providers) { provider in
-                    let expanded = !collapsedProviders.contains(provider) && hasText
+                    let expanded = !presentation.collapsedProviders.contains(provider) && hasText
                     TranslationServiceRow(
                         model: model, provider: provider, expanded: expanded,
                         resultWidth: Self.preferredWidth - 2 * (Self.windowPadding + TranslationServiceRow.resultPadding),
                         resultHeight: resultHeight,
-                        copiedResult: $copiedResult, speech: $speech
+                        copiedResult: $presentation.copiedResult, speech: $presentation.speech
                     ) {
-                        if expanded { collapsedProviders.insert(provider) }
-                        else { collapsedProviders.remove(provider) }
+                        if expanded { presentation.collapsedProviders.insert(provider) }
+                        else { presentation.collapsedProviders.remove(provider) }
                     }
                 }
             }
@@ -273,15 +302,16 @@ struct TranslationView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 4) {
+        let pinned = presentation.pinned
+        return HStack(spacing: 4) {
             Text("翻译")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                 .overlay { TranslationWindowDragArea().accessibilityHidden(true) }
             iconButton("pin", label: pinned ? "取消置顶" : "置顶浮窗", selected: pinned) {
-                pinned.toggle()
-                setPinned(pinned)
+                presentation.pinned.toggle()
+                setPinned(presentation.pinned)
             }
             .accessibilityAddTraits(pinned ? .isSelected : [])
 
@@ -308,11 +338,11 @@ struct TranslationView: View {
             .frame(height: height)
 
             HStack(spacing: 3) {
-                SpeechButton(item: .source, text: model.text, language: model.source, speech: $speech)
+                SpeechButton(item: .source, text: model.text, language: model.source, speech: $presentation.speech)
                     .disabled(!hasText)
-                iconButton(copiedSource ? "check" : "copy", label: copiedSource ? "已复制" : "复制原文") {
+                iconButton(presentation.copiedSource ? "check" : "copy", label: presentation.copiedSource ? "已复制" : "复制原文") {
                     Clipboard.write(model.text)
-                    copiedSource = true
+                    presentation.copiedSource = true
                 }
                 .disabled(!hasText)
                 iconButton("clipboard-paste", label: "翻译剪贴板", action: pasteAndTranslate)
@@ -355,18 +385,18 @@ struct TranslationView: View {
             pasteAndTranslate()
             return
         }
-        collapsedProviders.removeAll()
+        presentation.collapsedProviders.removeAll()
         model.translate()
     }
 
     private func pasteAndTranslate() {
         let input = Clipboard.text
         guard input.hasNonWhitespace else {
-            if !hasText { showEmptyClipboardHint = true }
+            if !hasText { presentation.showEmptyClipboardHint = true }
             focusEditor()
             return
         }
-        collapsedProviders.removeAll()
+        presentation.collapsedProviders.removeAll()
         model.begin(with: input)
     }
 }
