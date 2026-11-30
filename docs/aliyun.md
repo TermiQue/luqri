@@ -18,7 +18,7 @@
 
    ![填写阿里云 RAM 用户信息并选择 AccessKey 访问](aliyun.assets/aliyun-ram-programmatic-access.png)
 
-4. 授予权限：
+4. 授予权限：AliyunMTFullAccess 机器翻译、AliyunOCRFullAccess 文字识别、AliyunActionTrailReadOnlyAccess 操作审计
 
    ![阿里云 RAM 用户的机器翻译、文字识别和操作审计权限策略](aliyun.assets/aliyun-ram-permissions.png)
 
