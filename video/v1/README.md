@@ -35,7 +35,7 @@
 
 ## 免费额度来源
 
-片尾额度沿用项目的[供应商说明](../../README.md#服务供应商)。开通云服务需根据供应商要求完成实名认证。
+片尾额度沿用项目的[供应商说明](../../README.md#服务供应商-api-获取)。开通云服务需根据供应商要求完成实名认证。
 
 - 阿里云 [机器翻译](https://help.aliyun.com/zh/machine-translation/product-overview/pricing-of-machine-translation) · [OCR](https://help.aliyun.com/zh/ocr/product-overview/free-quota)
 - 火山引擎 [机器翻译](https://docs.volcengine.com/docs/machine-translation/product-billing?lang=zh) · [多语种 OCR](https://docs.volcengine.com/docs/large-model-of-image-generation/ability-to-introduce-1?lang=zh)
