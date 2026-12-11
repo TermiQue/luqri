@@ -838,7 +838,7 @@ std::optional<Credentials> Preferences::ReadCredentials(CloudProvider provider) 
 Credentials Preferences::RequireCredentials(CloudProvider provider) {
     auto c = ReadCredentials(provider);
     if (!c || c->accessKey.empty() || c->secretKey.empty()) {
-        throw AppError("请在设置「供应商」中填写" + CloudProviderName(provider) + "访问密钥。");
+        throw AppError("请在设置中填写" + CloudProviderName(provider) + "访问密钥。");
     }
     return std::move(*c);
 }

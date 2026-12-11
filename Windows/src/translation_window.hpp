@@ -21,7 +21,10 @@ public:
     TranslationWindow(const TranslationWindow&) = delete;
     TranslationWindow& operator=(const TranslationWindow&) = delete;
 
-    void PresentText(std::string_view initialText, bool autoTranslate, bool checkClipboardFallback,
+    // Show floating window near cursor/anchor (preserving user-dragged position & pin when already visible or pinned).
+    // - If initialText has non-whitespace text: populate source editor; if autoTranslate is true, start translating.
+    // - If initialText is empty: open clean empty editor (unless checkClipboardFallback is explicitly requested).
+    void PresentText(std::string_view initialText, bool autoTranslate, bool checkClipboardFallback = false,
                      std::optional<POINT> anchorPt = std::nullopt);
 
     // Show floating window in "正在识别文字" sweep state while async OCR runs.
@@ -36,13 +39,21 @@ public:
     void RefreshPreferences();
 
     [[nodiscard]] bool IsVisible() const noexcept;
+    [[nodiscard]] bool IsPinned() const noexcept { return pinned_; }
     [[nodiscard]] HWND Handle() const noexcept { return hwnd_; }
 
 private:
+    enum class CardStatus : int {
+        Idle = 0,
+        Translating = 1,
+        Translated = 2,
+        Failed = 3
+    };
+
     struct ResultCard {
         SupplierConfig supplier;
         bool expanded = true;
-        bool loading = false;
+        CardStatus status = CardStatus::Idle;
         bool copied = false;
         std::wstring translatedText;
         std::wstring errorText;
@@ -60,10 +71,6 @@ private:
         uint64_t innerScrollbarUntilTick = 0;
         size_t selAnchor = 0;
         size_t selCaret = 0;
-
-        [[nodiscard]] const std::wstring& SelectableText() const noexcept {
-            return !translatedText.empty() ? translatedText : errorText;
-        }
     };
 
     struct AsyncResultPayload {
@@ -79,29 +86,29 @@ private:
     void ApplyThemeAndFonts();
     void SyncTargetMonitorDpi(std::optional<POINT> anchorPt);
     void UpdateRichEditBounds();
+    void SyncCardsWithPreferences(bool restoreExpansion = false);
+    void ClearCardResults();
     void RecalculateLayoutAndResize(bool allowShrink = true);
     void PositionForShow(std::optional<POINT> anchorPt);
     void KeepOnScreen();
 
     std::wstring GetSourceWideText() const;
     void SetSourceWideText(std::wstring_view text, bool selectAll = false);
-    void RequestRichEditResize();
-    void SyncSupplierCards(bool resetExpansion);
-    void ClearCardResults(bool resetExpansion);
-    void OnSourceEdited();
-    void OpenSettingsAndDismiss();
+    void MeasureRichEditIntrinsicHeight();
+    void OnSourceTextEdited();
 
     void CancelActiveRequests();
-    void OnTranslateTriggered();
     void SubmitTranslation();
-    void PasteAndTranslate();
+    void TranslateClipboard();
+    void OpenSettingsAndDismiss();
     void SetPinned(bool pinned);
     void SetNotice(std::wstring message);
 
     // Offline SAPI5 TTS
     void SpeakText(std::string_view slotId, std::wstring_view text, std::string_view langHint);
     void StopSpeech() noexcept;
-    bool EnsureVoiceForLanguage(const TranslationLanguage& lang);
+    bool EnsureVoiceForLanguage(bool chinese, std::wstring_view preferredLocale);
+    void UpdateSpeechPollTimer() noexcept;
     void OnSpeechEvent() noexcept;
 
     // Rendering & interaction
@@ -114,6 +121,7 @@ private:
     bool OnMouseWheel(int delta, float dipX, float dipY);
     bool HandleKeyShortcut(UINT vk, bool ctrl, bool shift, bool alt);
 
+    const std::wstring& CardDisplayText(const ResultCard& card) const noexcept;
     size_t HitTestCardText(const ResultCard& card, float dipX, float dipY) const;
     bool CopySelectedResultText() const;
 
@@ -134,28 +142,30 @@ private:
     D2DRenderer renderer_;
     NativeTooltip tooltip_;
     ThemePalette palette_;
+    bool hasDwmBorder_ = false;
 
     bool pinned_ = false;
     bool tookFocus_ = false;
+    bool hasPlacedOnce_ = false;
     uint64_t presentSeq_ = 0;
     bool richEditFocused_ = false;
     bool suppressRichNotify_ = false;
     bool swallowNextReturnChar_ = false;
     bool imeComposing_ = false;
     bool loadingInput_ = false;
-    bool isTranslating_ = false;
     int inputSequence_ = 0;
 
-    std::wstring inputError_;
-    bool emptyClipboardHint_ = false;
-    bool missingSuppliersHint_ = false;
-    std::wstring inlineNotice_;
-
+    bool hasSourceText_ = false;
+    bool hasCharacters_ = false;
     bool sourceCopied_ = false;
-    float richContentHeightDip_ = 72.0f;
-    float currentTotalHeightDip_ = 200.0f;
+    bool emptyClipboardHint_ = false;
+    std::wstring inputError_;
+    std::wstring noticeText_;
+
+    float richIntrinsicHeightDip_ = 72.0f;
 
     uint64_t requestGeneration_ = 0;
+    size_t pendingProviderCount_ = 0;
     std::shared_ptr<CancellationSource> activeCancel_;
     std::vector<ResultCard> cards_;
 
@@ -176,6 +186,7 @@ private:
     D2D1_RECT_F clipboardHintBounds_{};
     D2D1_RECT_F disabledCardBounds_{};
     D2D1_RECT_F openSettingsBtnBounds_{};
+
     D2D1_RECT_F resultsViewport_{};
     float resultsContentHeight_ = 0.0f;
     float resultsScrollY_ = 0.0f;

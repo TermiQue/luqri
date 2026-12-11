@@ -14,8 +14,9 @@ public:
         Suppliers   = 2,
         Shortcuts   = 3,
         Permissions = 4,
-        About       = 5,
-        Count       = 6
+        RunningMode = 5,
+        About       = 6,
+        Count       = 7
     };
 
     SettingsWindow(std::shared_ptr<WindowSession> session,
@@ -72,6 +73,7 @@ private:
         ControlKind kind = ControlKind::None;
         D2D1_RECT_F rect{};
         bool scrollable = true;
+        bool enabled = true;
         int index = 0;
         std::string strId;
         std::wstring url;
@@ -84,34 +86,29 @@ private:
     };
 
     struct UsageSlotState {
-        uint64_t version = 0;
-        bool loading = false;
-        bool loaded = false;
+        bool querying = false;
         bool liveAttempted = false;
-        std::optional<double> used;
+        uint64_t version = 0;
         double limit = 1.0;
-        std::optional<int64_t> checkedAt;
-        std::string note;
-        std::string error;
+        std::optional<double> used;
+        std::wstring status;
     };
 
     struct AsyncUsagePayload {
         int slotIndex = 0;
         uint64_t version = 0;
-        bool liveAttempted = false;
+        bool liveAttempt = false;
         std::optional<double> used;
-        std::optional<int64_t> checkedAt;
-        std::string note;
-        std::string error;
+        std::wstring status;
     };
 
     struct AsyncShortcutPayload {
         uint64_t seq = 0;
         bool isRestore = false;
         Command command = Command::Translate;
-        Shortcut binding{};
-        std::vector<Command> unavailable;
+        Shortcut shortcut{};
         std::string error;
+        std::vector<Command> unavailable;
     };
 
     bool EnsureWindow();
@@ -134,6 +131,7 @@ private:
     void SyncCurrentDraft();
     void ToggleExpandSupplier(const std::string& supplierId);
     void LoadEditorForSupplier(const SupplierConfig& sup);
+    bool CanSaveExpandedSupplier(const SupplierConfig& sup) const;
     void SaveExpandedSupplier();
     void ClearExpandedSupplierSecrets();
     void DeleteSupplier(const std::string& supplierId);
@@ -146,12 +144,11 @@ private:
 
     // Async cloud quota querying
     static int UsageSlotIndex(CloudProvider provider, bool ocr) noexcept;
-    static std::pair<CloudProvider, bool> UsageSlotProvider(int slot) noexcept;
-    bool IsUsageSlotVisible(CloudProvider provider, bool ocr) const noexcept;
-    void InvalidateUsageSlot(CloudProvider provider, bool ocr) noexcept;
+    static std::pair<CloudProvider, bool> SlotToProviderAndMode(int slot) noexcept;
     void RefreshVisibleUsageRings();
-    void StartUsageQuery(CloudProvider provider, bool ocr, bool restart, bool requested);
-    std::wstring FormatUsageTooltip(CloudProvider provider, bool ocr) const;
+    void RequestUsage(CloudProvider provider, bool ocr, bool requested);
+    void InvalidateProviderUsage(CloudProvider provider);
+    std::wstring FormatUsagePopoverText(int slot) const;
 
     // Shortcut recorder
     void BeginShortcutRecording(Command cmd);
@@ -189,8 +186,6 @@ private:
 
     float winWidthDip_ = 780.0f;
     float winHeightDip_ = 590.0f;
-    float lastMouseDipX_ = -1.0f;
-    float lastMouseDipY_ = -1.0f;
 
     // Scroll & section spy state
     Section activeSection_ = Section::Translation;
@@ -217,16 +212,15 @@ private:
     std::unordered_map<std::string, SupplierDraft> drafts_;
     std::wstring editorFeedback_;
     bool editorFeedbackIsError_ = false;
-    uint64_t editorFeedbackUntilTick_ = 0;
     uint64_t caretBlinkResetTick_ = 0;
 
     // Quota usage slots: 0=VolcTrans, 1=AliTrans, 2=VolcOcr, 3=AliOcr
-    std::array<UsageSlotState, 4> usageSlots_{};
     std::string billingMonth_;
+    std::array<UsageSlotState, 4> usageSlots_{};
 
     // Shortcut recorder state
     std::optional<Command> recordingCommand_;
-    bool changingShortcut_ = false;
+    bool changingShortcuts_ = false;
     uint32_t recPeakMods_ = 0;
     bool recSawNonModifier_ = false;
     std::optional<Shortcut> recPendingShortcut_;

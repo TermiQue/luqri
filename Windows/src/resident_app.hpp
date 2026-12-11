@@ -39,6 +39,8 @@ private:
     void AddTrayIcon() noexcept;
     void RemoveTrayIcon() noexcept;
     void ShowTrayBalloon(const wchar_t* title, const wchar_t* info) noexcept;
+    void EnsureTrayMenuBitmaps(bool darkTheme) noexcept;
+    void DestroyTrayMenuBitmaps() noexcept;
     void ShowTrayContextMenu() noexcept;
     void CaptureExternalForeground() noexcept;
     bool IsExternalWindow(HWND wnd) const noexcept;
@@ -83,6 +85,10 @@ private:
     bool ownsTrayIcon_ = false;
     UINT wmTaskbarCreated_ = 0;
     bool trayAdded_ = false;
+    HBITMAP textMenuBmp_ = nullptr;
+    HBITMAP ocrMenuBmp_ = nullptr;
+    int menuBmpPx_ = 0;
+    bool menuBmpDark_ = false;
 
     std::shared_ptr<WindowSession> frontendSession_;
     UniqueHandle frontendProcess_;
