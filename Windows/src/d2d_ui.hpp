@@ -219,13 +219,17 @@ private:
     void EnsureCaretVisible(D2DRenderer& r);
 };
 
-// Floating DWM-rounded Direct2D popup menu for ComboBoxes and "+ 添加供应商" menu.
+// Floating DWM-rounded Direct2D popup menu for ComboBoxes, "+ 添加供应商" menu, and system tray menu.
 struct PopupMenuItem {
     int id = 0;
     std::wstring title;
     std::wstring subtitle;
     std::wstring rightBadge;
     int iconResId = 0;
+    bool useAppIcon = false;
+    bool accentIcon = true;
+    bool monospaceBadge = false;
+    bool isSeparator = false;
     bool selected = false;
     bool enabled = true;
 };
@@ -240,7 +244,8 @@ public:
                      std::function<void(int selectedId)> onChosen,
                      std::function<void()> onDismissed = nullptr,
                      bool rightAlignAnchor = false,
-                     int controlTag = 0);
+                     int controlTag = 0,
+                     bool preferAboveAnchor = false);
     static void DismissActive() noexcept;
     static bool IsOpen() noexcept;
     static bool WasJustDismissedFor(HWND owner, int controlTag) noexcept;

@@ -125,8 +125,14 @@ struct SupplierConfig {
     [[nodiscard]] bool IsOpenAiLike() const noexcept {
         return kind == SupplierKind::Bilibili || kind == SupplierKind::OpenAiCompatible;
     }
+    [[nodiscard]] bool SupportsTextTranslation() const noexcept {
+        return true;
+    }
     [[nodiscard]] bool SupportsOcr() const noexcept {
         return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;
+    }
+    [[nodiscard]] bool SupportsImageTranslation() const noexcept {
+        return false; // Reserved for upcoming image translation capability
     }
     [[nodiscard]] bool HasQuota() const noexcept {
         return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;

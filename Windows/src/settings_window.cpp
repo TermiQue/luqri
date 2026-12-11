@@ -33,7 +33,7 @@ constexpr float kMinWinWidthDip    = 680.0f;
 constexpr float kMinWinHeightDip   = 480.0f;
 constexpr float kContentPadXDip    = 32.0f;
 constexpr float kMaxContentWidth   = 520.0f;
-constexpr float kCardRadiusDip     = 12.0f;
+constexpr float kCardRadiusDip     = 6.0f;
 constexpr float kCardPadXDip       = 12.0f;
 constexpr float kRowHeightDip      = 38.0f;
 constexpr float kSectionSpacingDip = 28.0f;
@@ -405,7 +405,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
         float badgeLeft = brandLeft + brandWidth + 7.0f;
         D2D1_RECT_F badgeRc = D2D1::RectF(badgeLeft, 22.5f, badgeLeft + 36.0f, 40.0f);
-        renderer_.FillRounded(badgeRc, 4.5f, palette_.badgeFill);
+        renderer_.FillRounded(badgeRc, 4.0f, palette_.badgeFill);
         renderer_.DrawTextStr(L"设置", badgeRc, 11.0f, palette_.muted,
                               DWRITE_FONT_WEIGHT_SEMI_BOLD,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -420,9 +420,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
         if (paint) {
             if (active) {
-                renderer_.FillRounded(pillRc, 8.0f, palette_.navActive);
+                renderer_.FillRounded(pillRc, 6.0f, palette_.navActive);
             } else if (hov) {
-                renderer_.FillRounded(pillRc, 8.0f, palette_.navHover);
+                renderer_.FillRounded(pillRc, 6.0f, palette_.navHover);
             }
 
             D2D1_COLOR_F fg = active ? palette_.ink : (hov ? palette_.ink : palette_.muted);
@@ -517,7 +517,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         if (!paint) return;
         D2D1_RECT_F rc = toScreenY(contentRc);
         if (fb.hovered) {
-            renderer_.FillRounded(rc, 6.0f, fb.pressed ? WithAlpha(palette_.hover, 0.78f) : palette_.hover);
+            renderer_.FillRounded(rc, 4.5f, fb.pressed ? WithAlpha(palette_.hover, 0.78f) : palette_.hover);
         }
         float midY = (rc.top + rc.bottom) * 0.5f;
         D2D1_RECT_F circleRc = D2D1::RectF(rc.right - 21.0f, midY - 9.5f, rc.right - 2.0f, midY + 9.5f);
@@ -539,9 +539,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         if (!paint) return;
         D2D1_RECT_F rc = toScreenY(contentRc);
         float alpha = !enabled ? 0.45f : (fb.pressed ? 0.75f : 1.0f);
-        renderer_.FillRounded(rc, 6.0f, WithAlpha(palette_.buttonFill, alpha));
+        renderer_.FillRounded(rc, 4.5f, WithAlpha(palette_.buttonFill, alpha));
         if (fb.hovered && enabled) {
-            renderer_.StrokeRounded(rc, 6.0f, palette_.focusRing, 1.0f);
+            renderer_.StrokeRounded(rc, 4.5f, palette_.focusRing, 1.0f);
         }
         D2D1_COLOR_F fg = WithAlpha(danger ? palette_.danger : palette_.ink, alpha);
         if (leadSvg != 0) {
@@ -568,7 +568,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         if (!paint) return;
         D2D1_RECT_F rc = toScreenY(contentRc);
         if (fb.hovered && enabled) {
-            renderer_.FillRounded(rc, 6.0f, fb.pressed ? WithAlpha(palette_.hover, 0.75f) : palette_.hover);
+            renderer_.FillRounded(rc, 4.5f, fb.pressed ? WithAlpha(palette_.hover, 0.75f) : palette_.hover);
         }
         float alpha = !enabled ? 0.45f : (fb.pressed ? 0.75f : 1.0f);
         float cx = (rc.left + rc.right) * 0.5f;
@@ -847,12 +847,52 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             D2D1_RECT_F hdrRc = D2D1::RectF(colLeft, rowCursor, colRight, rowCursor + kRowHeightDip);
             auto hdrFb = registerHit(ControlKind::SupplierRowHeader, hdrRc, true, true, 0, sup.id);
 
+            std::wstring title = ToWide(sup.DisplayName());
+            DWRITE_FONT_WEIGHT titleWeight = expanded ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+            D2D1_SIZE_F tsz = renderer_.MeasureText(title, 240.0f, 13.5f, titleWeight, false);
+
+            struct CapBadgeDraw {
+                D2D1_RECT_F rc{};
+                int iconId = 0;
+                HitFeedback fb{};
+            };
+            std::array<CapBadgeDraw, 3> capBadges{};
+            int capCount = 0;
+            bool anyCapHovered = false;
+            bool anyCapPressed = false;
+
+            float rowMidContentY = rowCursor + kRowHeightDip * 0.5f;
+            float capX = colLeft + kCardPadXDip + 14.0f + 8.0f + std::ceil(tsz.width) + 8.0f;
+
+            struct CapSpec {
+                bool supported;
+                int iconId;
+                const wchar_t* tip;
+            };
+            const std::array<CapSpec, 3> capSpecs{{
+                {sup.SupportsTextTranslation(),  IDR_SVG_TYPE,      L"支持文本翻译"},
+                {sup.SupportsOcr(),              IDR_SVG_SCAN_TEXT, L"支持 OCR 识别"},
+                {sup.SupportsImageTranslation(), IDR_SVG_IMAGE,     L"支持图片翻译"},
+            }};
+
+            for (const auto& cs : capSpecs) {
+                if (!cs.supported) continue;
+                D2D1_RECT_F capRc = D2D1::RectF(capX, rowMidContentY - 9.0f, capX + 20.0f, rowMidContentY + 9.0f);
+                auto capFb = registerHit(ControlKind::SupplierCapIcon, capRc, true, true, 0, sup.id, {}, cs.tip);
+                anyCapHovered = anyCapHovered || capFb.hovered;
+                anyCapPressed = anyCapPressed || capFb.pressed;
+                capBadges[static_cast<size_t>(capCount++)] = {capRc, cs.iconId, capFb};
+                capX += 24.0f;
+            }
+
             if (paint) {
                 D2D1_RECT_F sh = toScreenY(hdrRc);
-                if (hdrFb.hovered) {
+                bool rowHovered = hdrFb.hovered || anyCapHovered;
+                bool rowPressed = hdrFb.pressed || anyCapPressed;
+                if (rowHovered) {
                     renderer_.FillRounded(D2D1::RectF(sh.left + 3.0f, sh.top + 3.0f,
                                                       sh.right - 3.0f, sh.bottom - 3.0f),
-                                          8.0f, WithAlpha(palette_.hover, hdrFb.pressed ? 0.8f : 0.55f));
+                                          4.5f, WithAlpha(palette_.hover, rowPressed ? 0.8f : 0.55f));
                 }
 
                 float midY = (sh.top + sh.bottom) * 0.5f;
@@ -860,29 +900,41 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                                sh.left + kCardPadXDip + 14.0f, midY + 7.0f);
                 renderer_.DrawSvg(sup.IconResourceId(), icRc, palette_.accent, 1.25f);
 
-                std::wstring title = ToWide(sup.DisplayName());
-                D2D1_SIZE_F tsz = renderer_.MeasureText(title, 240.0f, 13.5f, DWRITE_FONT_WEIGHT_NORMAL, false);
                 renderer_.DrawTextStr(title,
                                       D2D1::RectF(icRc.right + 8.0f, sh.top,
-                                                  icRc.right + 12.0f + tsz.width, sh.bottom),
-                                      13.5f, palette_.ink,
-                                      expanded ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+                                                  icRc.right + 12.0f + std::ceil(tsz.width), sh.bottom),
+                                      13.5f, palette_.ink, titleWeight);
+
+                for (int ci = 0; ci < capCount; ++ci) {
+                    const auto& cb = capBadges[static_cast<size_t>(ci)];
+                    D2D1_RECT_F sCap = toScreenY(cb.rc);
+                    renderer_.FillRounded(sCap, 4.0f,
+                                          cb.fb.hovered ? palette_.hover : WithAlpha(palette_.buttonFill, 0.72f));
+                    if (cb.fb.hovered) {
+                        renderer_.StrokeRounded(sCap, 4.0f, palette_.line, 1.0f);
+                    }
+                    float cx = (sCap.left + sCap.right) * 0.5f;
+                    float cy = (sCap.top + sCap.bottom) * 0.5f;
+                    renderer_.DrawSvg(cb.iconId,
+                                      D2D1::RectF(cx - 6.0f, cy - 6.0f, cx + 6.0f, cy + 6.0f),
+                                      cb.fb.hovered ? palette_.ink : palette_.muted, 1.35f);
+                }
 
                 std::wstring tag;
                 if (sup.kind == SupplierKind::Bilibili) {
-                    tag = L"默认 · 免 Key";
+                    tag = L"默认";
                 } else if (sup.kind == SupplierKind::Google || sup.kind == SupplierKind::Edge) {
-                    tag = L"免 Key";
+                    tag = L"免费";
                 } else if (sup.kind == SupplierKind::OpenAiCompatible) {
                     bool hasKey = Preferences::ReadSupplierApiKey(sup.id).has_value();
-                    tag = hasKey ? L"已配置密钥" : (sup.allowKeyless ? L"免 Key" : L"未配置密钥");
+                    tag = hasKey ? L"已配置密钥" : (sup.allowKeyless ? L"免费" : L"未配置密钥");
                 } else if (auto mp = sup.MeteredProvider()) {
                     tag = Preferences::HasStoredCredentials(*mp) ? L"已配置密钥" : L"未配置密钥";
                 }
 
+                float tagLeft = std::min(sh.right - 32.0f, capX + 6.0f);
                 renderer_.DrawTextStr(tag,
-                                      D2D1::RectF(icRc.right + 18.0f + tsz.width, sh.top,
-                                                  sh.right - 32.0f, sh.bottom),
+                                      D2D1::RectF(tagLeft, sh.top, sh.right - 32.0f, sh.bottom),
                                       12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
                                       DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
@@ -1033,10 +1085,10 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                     // Built-in keyless channels: bilibili / Google / Edge
                     if (paint) {
                         const wchar_t* desc = (sup.kind == SupplierKind::Bilibili)
-                            ? L"bilibili Index-Translate 免 Key 翻译通道，无需填写访问密钥。"
+                            ? L"bilibili 默认翻译通道，无需填写访问密钥。"
                             : ((sup.kind == SupplierKind::Google)
-                                   ? L"Google 免 Key 翻译通道，无需填写访问密钥。"
-                                   : L"Microsoft Edge 免 Key 翻译通道，无需填写访问密钥。");
+                                   ? L"Google 免费翻译通道，无需填写访问密钥。"
+                                   : L"Microsoft Edge 免费翻译通道，无需填写访问密钥。");
                         renderer_.DrawTextStr(desc,
                                               toScreenY(D2D1::RectF(edLeft, ey, edRight, ey + 24.0f)),
                                               12.5f, palette_.muted);
@@ -1196,8 +1248,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         if (paint) {
             D2D1_RECT_F sRc = toScreenY(sysBtn);
             if (sysFb.hovered) {
-                renderer_.FillRounded(sRc, 6.0f, sysFb.pressed ? WithAlpha(palette_.hover, 0.75f) : palette_.hover);
-                renderer_.StrokeRounded(sRc, 6.0f, palette_.focusRing, 1.0f);
+                renderer_.FillRounded(sRc, 4.5f, sysFb.pressed ? WithAlpha(palette_.hover, 0.75f) : palette_.hover);
+                renderer_.StrokeRounded(sRc, 4.5f, palette_.focusRing, 1.0f);
             }
             renderer_.DrawTextStr(L"系统管理…", sRc, 12.0f, palette_.accent,
                                   DWRITE_FONT_WEIGHT_NORMAL,
@@ -1740,30 +1792,23 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
     };
 
     std::vector<PopupMenuItem> items;
-    auto pushCatalog = [&](SupplierKind kind, const wchar_t* title, const wchar_t* sub, int icon, bool singleton) {
+    auto pushCatalog = [&](SupplierKind kind, const wchar_t* title, int icon, bool singleton) {
         bool exists = singleton && hasKind(kind);
         PopupMenuItem item;
         item.id = static_cast<int>(kind) + 1;
         item.title = title;
-        item.subtitle = sub;
         item.iconResId = icon;
         item.enabled = !exists;
         if (exists) item.rightBadge = L"已添加";
         items.push_back(std::move(item));
     };
 
-    pushCatalog(SupplierKind::OpenAiCompatible, L"OpenAI 兼容",
-                L"自定义接口地址、模型、免 Key 请求与 User-Agent", IDR_SVG_SPARKLES, false);
-    pushCatalog(SupplierKind::Bilibili, L"bilibili",
-                L"bilibili Index-Translate 免 Key 翻译通道", IDR_SVG_TV, true);
-    pushCatalog(SupplierKind::Google, L"Google 翻译",
-                L"Google 免 Key 翻译通道", IDR_SVG_GLOBE, true);
-    pushCatalog(SupplierKind::Edge, L"Edge 翻译",
-                L"Microsoft Edge 免 Key 翻译通道", IDR_SVG_COMPASS, true);
-    pushCatalog(SupplierKind::Volcengine, L"火山引擎",
-                L"机器翻译 (200 万字符/月) + 多语种 OCR", IDR_SVG_FLAME, true);
-    pushCatalog(SupplierKind::Aliyun, L"阿里云",
-                L"机器翻译 (100 万字符/月) + 全文识别 OCR", IDR_SVG_LANGUAGES, true);
+    pushCatalog(SupplierKind::OpenAiCompatible, L"OpenAI 兼容", IDR_SVG_SPARKLES,  false);
+    pushCatalog(SupplierKind::Bilibili,         L"bilibili",    IDR_SVG_TV,        true);
+    pushCatalog(SupplierKind::Google,           L"Google 翻译", IDR_SVG_GLOBE,     true);
+    pushCatalog(SupplierKind::Edge,             L"Edge 翻译",   IDR_SVG_COMPASS,   true);
+    pushCatalog(SupplierKind::Volcengine,       L"火山引擎",    IDR_SVG_FLAME,     true);
+    pushCatalog(SupplierKind::Aliyun,           L"阿里云",      IDR_SVG_LANGUAGES, true);
 
     float scale = GetWindowDpiScale(hwnd_);
     POINT clientPt{
@@ -1772,7 +1817,7 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
     };
     ClientToScreen(hwnd_, &clientPt);
 
-    PopupMenu::Show(hwnd_, clientPt, 296.0f, std::move(items), palette_,
+    PopupMenu::Show(hwnd_, clientPt, 184.0f, std::move(items), palette_,
         [this](int chosenId) {
             SupplierKind kind = static_cast<SupplierKind>(chosenId - 1);
             std::string customName;
@@ -2656,6 +2701,7 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             break;
 
         case ControlKind::SupplierRowHeader:
+        case ControlKind::SupplierCapIcon:
             ToggleExpandSupplier(hr.strId);
             break;
 

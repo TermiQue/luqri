@@ -30,6 +30,9 @@ IDR_SVG_TV              RT_SVG_DATA "Icons/tv.svg"
 IDR_SVG_VOLUME_2        RT_SVG_DATA "Icons/volume-2.svg"
 IDR_SVG_X               RT_SVG_DATA "Icons/x.svg"
 IDR_SVG_SETTINGS_2      RT_SVG_DATA "Icons/settings-2.svg"
+IDR_SVG_TYPE            RT_SVG_DATA "Icons/type.svg"
+IDR_SVG_IMAGE           RT_SVG_DATA "Icons/image.svg"
+IDR_SVG_LOG_OUT         RT_SVG_DATA "Icons/log-out.svg"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     1,0,2,0

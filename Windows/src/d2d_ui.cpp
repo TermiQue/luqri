@@ -456,21 +456,12 @@ bool D2DRenderer::BeginDrawDC(HDC hdc, const RECT& subRect, float dpi, bool prem
         dpi, dpi);
 
     ComPtr<ID2D1DCRenderTarget> dcRt;
-    if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt) {
+    if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt ||
+        FAILED(dcRt->BindDC(hdc, &subRect))) {
+        dcRt.Reset();
         rtProps.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-        if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt) {
-            return false;
-        }
-    }
-    if (FAILED(dcRt->BindDC(hdc, &subRect))) {
-        if (rtProps.type != D2D1_RENDER_TARGET_TYPE_SOFTWARE) {
-            dcRt.Reset();
-            rtProps.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-            if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt ||
-                FAILED(dcRt->BindDC(hdc, &subRect))) {
-                return false;
-            }
-        } else {
+        if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt ||
+            FAILED(dcRt->BindDC(hdc, &subRect))) {
             return false;
         }
     }
@@ -827,9 +818,9 @@ void D2DRenderer::DrawCheckbox(const D2D1_RECT_F& boxRc, bool checked, bool hove
     float cy = (boxRc.top + boxRc.bottom) * 0.5f;
     D2D1_RECT_F plate{cx - 9.5f, cy - 9.5f, cx + 9.5f, cy + 9.5f};
 
-    FillRounded(plate, 5.0f, checked ? palette.accent : palette.buttonFill);
+    FillRounded(plate, 4.5f, checked ? palette.accent : palette.buttonFill);
     if (hovered || focused) {
-        StrokeRounded(plate, 5.0f, palette.focusRing, 1.0f);
+        StrokeRounded(plate, 4.5f, palette.focusRing, 1.0f);
     }
     if (checked) {
         D2D1_RECT_F mark{cx - 6.0f, cy - 6.0f, cx + 6.0f, cy + 6.0f};
@@ -925,8 +916,8 @@ void D2DTextField::Draw(D2DRenderer& r, const ThemePalette& palette, bool focuse
         border = WithAlpha(border, 0.5f);
     }
 
-    r.FillRounded(bounds, 6.0f, bg);
-    r.StrokeRounded(bounds, 6.0f, border, 1.0f);
+    r.FillRounded(bounds, 4.5f, bg);
+    r.StrokeRounded(bounds, 4.5f, border, 1.0f);
 
     EnsureCaretVisible(r);
 
@@ -1172,6 +1163,7 @@ struct PopupState {
     float contentHeight = 0.0f;
     float widthDip = 160.0f;
     float heightDip = 100.0f;
+    float maxBadgeWidthDip = 0.0f;
     float scrollY = 0.0f;
     int hoveredIndex = -1;
     std::function<void(int)> onChosen;
@@ -1225,20 +1217,33 @@ void PaintPopup(PopupState* st) {
         float h = st->itemHeights[i];
         if (top + h < 0.0f || top > st->heightDip) continue;
 
-        D2D1_RECT_F rowRc{5.0f, top, st->widthDip - 5.0f, top + h};
+        if (item.isSeparator) {
+            float sy = std::round(top + h * 0.5f) + 0.5f;
+            r.DrawLine(10.0f, sy, st->widthDip - 10.0f, sy, WithAlpha(p.line, 0.65f), 1.0f);
+            continue;
+        }
+
+        D2D1_RECT_F rowRc{4.5f, top, st->widthDip - 4.5f, top + h};
         if (static_cast<int>(i) == st->hoveredIndex && item.enabled) {
-            r.FillRounded(rowRc, 6.0f, p.hover);
+            r.FillRounded(rowRc, 4.5f, p.hover);
         } else if (item.selected) {
-            r.FillRounded(rowRc, 6.0f, p.settingsCard);
+            r.FillRounded(rowRc, 4.5f, p.settingsCard);
         }
 
         float alpha = item.enabled ? 1.0f : 0.48f;
         float leftX = rowRc.left + 9.0f;
 
-        if (item.iconResId != 0) {
-            float iconY = top + (h - 14.0f) * 0.5f;
-            r.DrawSvg(item.iconResId, D2D1::RectF(leftX, iconY, leftX + 14.0f, iconY + 14.0f),
-                      WithAlpha(p.accent, alpha), 1.25f);
+        if (item.useAppIcon) {
+            float iconY = top + (h - 15.0f) * 0.5f;
+            r.DrawAppIcon(D2D1::RectF(leftX, iconY, leftX + 15.0f, iconY + 15.0f));
+            leftX += 24.0f;
+        } else if (item.iconResId != 0) {
+            float iconY = top + (h - 14.5f) * 0.5f;
+            D2D1_COLOR_F iconCol = item.accentIcon
+                ? WithAlpha(p.accent, alpha)
+                : WithAlpha(p.ink, 0.78f * alpha);
+            r.DrawSvg(item.iconResId, D2D1::RectF(leftX, iconY, leftX + 14.5f, iconY + 14.5f),
+                      iconCol, 1.3f);
             leftX += 24.0f;
         } else {
             if (item.selected) {
@@ -1249,13 +1254,14 @@ void PaintPopup(PopupState* st) {
             leftX += 20.0f;
         }
 
-        float rightLimit = rowRc.right - 9.0f;
+        float rightLimit = rowRc.right - 10.0f;
         if (!item.rightBadge.empty()) {
-            D2D1_RECT_F badgeRc{rightLimit - 54.0f, top, rightLimit, top + h};
-            r.DrawTextStr(item.rightBadge, badgeRc, 11.5f, WithAlpha(p.muted, alpha),
+            float bw = std::max(54.0f, st->maxBadgeWidthDip + 6.0f);
+            D2D1_RECT_F badgeRc{rightLimit - bw, top, rightLimit, top + h};
+            r.DrawTextStr(item.rightBadge, badgeRc, 12.0f, WithAlpha(p.muted, alpha),
                           DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
-                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            rightLimit -= 58.0f;
+                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, item.monospaceBadge);
+            rightLimit -= (st->maxBadgeWidthDip + 18.0f);
         }
 
         if (item.subtitle.empty()) {
@@ -1317,7 +1323,9 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             int hit = -1;
             for (size_t i = 0; i < st->items.size(); ++i) {
                 if (y >= st->itemTops[i] && y < st->itemTops[i] + st->itemHeights[i]) {
-                    hit = static_cast<int>(i);
+                    if (!st->items[i].isSeparator && st->items[i].enabled) {
+                        hit = static_cast<int>(i);
+                    }
                     break;
                 }
             }
@@ -1437,7 +1445,8 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
                      std::function<void(int selectedId)> onChosen,
                      std::function<void()> onDismissed,
                      bool rightAlignAnchor,
-                     int controlTag) {
+                     int controlTag,
+                     bool preferAboveAnchor) {
     DismissActive();
     if (items.empty()) return;
 
@@ -1459,29 +1468,56 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
     st->onDismissed = std::move(onDismissed);
 
     float scale = GetWindowDpiScale(owner);
+    HMONITOR mon = MonitorFromPoint(screenAnchor, MONITOR_DEFAULTTONEAREST);
+    if (mon) {
+        UINT dpiX = 96, dpiY = 96;
+        using FnGetDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        static auto getDpi = shcore ? reinterpret_cast<FnGetDpi>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+        if (getDpi && SUCCEEDED(getDpi(mon, 0, &dpiX, &dpiY)) && dpiX > 0) {
+            scale = static_cast<float>(dpiX) / 96.0f;
+        }
+    }
+
+    for (const auto& it : st->items) {
+        if (!it.isSeparator && !it.rightBadge.empty()) {
+            D2D1_SIZE_F bsz = st->renderer.MeasureText(
+                it.rightBadge, 240.0f, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, false, it.monospaceBadge);
+            st->maxBadgeWidthDip = std::max(st->maxBadgeWidthDip, std::ceil(bsz.width));
+        }
+    }
+
     float maxTitleW = std::max(148.0f, minWidthDip);
     float y = 0.0f;
     for (size_t idx = 0; idx < st->items.size(); ++idx) {
-        const auto& it = st->items[idx];
+        auto& it = st->items[idx];
+        if (it.isSeparator) {
+            it.enabled = false;
+            float rowH = 9.0f;
+            st->itemTops.push_back(y);
+            st->itemHeights.push_back(rowH);
+            y += rowH;
+            continue;
+        }
         if (it.selected && it.enabled && st->hoveredIndex < 0) {
             st->hoveredIndex = static_cast<int>(idx);
         }
-        float rowH = it.subtitle.empty() ? 27.0f : 46.0f;
+        float rowH = it.subtitle.empty() ? 28.0f : 46.0f;
         st->itemTops.push_back(y);
         st->itemHeights.push_back(rowH);
         y += rowH;
 
-        float leadW = (it.iconResId != 0) ? 24.0f : 20.0f;
-        float badgeW = it.rightBadge.empty() ? 0.0f : 58.0f;
+        float leadW = (it.useAppIcon || it.iconResId != 0) ? 24.0f : 20.0f;
+        float badgeW = it.rightBadge.empty() ? 0.0f : (st->maxBadgeWidthDip + 20.0f);
         D2D1_SIZE_F tsz = st->renderer.MeasureText(
             it.title, 400.0f, 13.0f,
             it.subtitle.empty() ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_MEDIUM,
             false);
-        float measuredW = tsz.width + leadW + badgeW + 30.0f;
+        float measuredW = tsz.width + leadW + badgeW + 28.0f;
         if (!it.subtitle.empty()) {
             D2D1_SIZE_F ssz = st->renderer.MeasureText(it.subtitle, 400.0f, 11.5f,
                                                        DWRITE_FONT_WEIGHT_NORMAL, false);
-            measuredW = std::max(measuredW, ssz.width + leadW + badgeW + 30.0f);
+            measuredW = std::max(measuredW, ssz.width + leadW + badgeW + 28.0f);
         }
         maxTitleW = std::max(maxTitleW, std::min(420.0f, std::ceil(measuredW)));
     }
@@ -1496,9 +1532,23 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
 
     int rawX = rightAlignAnchor ? (screenAnchor.x - pxW) : screenAnchor.x;
     int posX = std::clamp<int>(rawX, work.left + 6, std::max<int>(work.left + 6, work.right - pxW - 6));
-    int posY = screenAnchor.y + static_cast<int>(3 * scale);
-    if (posY + pxH > work.bottom - 6) {
-        posY = std::max<int>(work.top + 6, screenAnchor.y - pxH - static_cast<int>(28 * scale));
+    int posY = 0;
+    if (preferAboveAnchor) {
+        int midWorkY = (work.top + work.bottom) / 2;
+        if (screenAnchor.y >= midWorkY) {
+            int bottomAnchor = std::min<int>(screenAnchor.y - static_cast<int>(4 * scale),
+                                             work.bottom - static_cast<int>(6 * scale));
+            posY = std::max<int>(work.top + 6, bottomAnchor - pxH);
+        } else {
+            int topAnchor = std::max<int>(screenAnchor.y + static_cast<int>(4 * scale),
+                                          work.top + static_cast<int>(6 * scale));
+            posY = std::min<int>(std::max<int>(work.top + 6, work.bottom - pxH - 6), topAnchor);
+        }
+    } else {
+        posY = screenAnchor.y + static_cast<int>(3 * scale);
+        if (posY + pxH > work.bottom - 6) {
+            posY = std::max<int>(work.top + 6, screenAnchor.y - pxH - static_cast<int>(28 * scale));
+        }
     }
 
     HWND hwnd = CreateWindowExW(
@@ -1745,6 +1795,7 @@ void NativeTooltip::UpdateText(HWND owner, std::wstring_view tipText) {
         registered_ = true;
     } else {
         SendMessageW(tipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(tipHwnd_, TTM_UPDATE, 0, 0);
     }
     SendMessageW(tipHwnd_, TTM_ACTIVATE, currentText_.empty() ? FALSE : TRUE, 0);
 }

@@ -27,5 +27,8 @@
 #define IDR_SVG_VOLUME_2           223
 #define IDR_SVG_X                  224
 #define IDR_SVG_SETTINGS_2         225
+#define IDR_SVG_TYPE               226
+#define IDR_SVG_IMAGE              227
+#define IDR_SVG_LOG_OUT            228
 
 #define RT_SVG_DATA                256

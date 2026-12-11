@@ -54,6 +54,7 @@ private:
         JumpToSuppliers,
         OcrProviderCombo,
         SupplierRowHeader,
+        SupplierCapIcon,
         AddSupplierBtn,
         EditorTextField,
         EditorAllowKeyless,
