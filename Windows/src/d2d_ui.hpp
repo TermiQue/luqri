@@ -59,6 +59,7 @@ void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners = true) no
 bool SetDwmWindowBorderColor(HWND hwnd, const D2D1_COLOR_F& borderColor) noexcept;
 bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx = -1) noexcept;
 void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
+bool IsWindowCloaked(HWND hwnd) noexcept;
 bool IsWindows11OrGreater() noexcept;
 bool IsClientAnimationEnabled() noexcept;
 

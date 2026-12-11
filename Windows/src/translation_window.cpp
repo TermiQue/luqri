@@ -144,6 +144,7 @@ bool TranslationWindow::EnsureWindow() {
 
     if (!hwnd_) return false;
 
+    SetWindowCloaked(hwnd_, true);
     ApplyDwmWindowFrame(hwnd_, palette_.dark, true);
     renderer_.Attach(hwnd_, false);
     tooltip_.Init(hwnd_);
@@ -161,7 +162,7 @@ void TranslationWindow::EnsureRichEdit() {
         0,
         MSFTEDIT_CLASS,
         L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         23, 53, 374, 72,
         hwnd_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)),
@@ -300,11 +301,11 @@ void TranslationWindow::MeasureRichEditIntrinsicHeight() {
     richIntrinsicHeightDip_ = std::clamp(std::ceil(sz.height) + 4.0f, kEditorMinHeightDip, kEditorMaxHeightDip);
 }
 
-void TranslationWindow::UpdateRichEditBounds() {
-    if (!richEdit_ || !IsWindow(richEdit_) || !hwnd_) return;
+bool TranslationWindow::UpdateRichEditBounds() {
+    if (!richEdit_ || !IsWindow(richEdit_) || !hwnd_) return false;
     if (loadingInput_) {
         if (IsWindowVisible(richEdit_)) ShowWindow(richEdit_, SW_HIDE);
-        return;
+        return false;
     }
 
     float scale = GetWindowDpiScale(hwnd_);
@@ -313,16 +314,24 @@ void TranslationWindow::UpdateRichEditBounds() {
     int w = std::max(10, static_cast<int>(std::lround((editorBounds_.right - editorBounds_.left) * scale)));
     int h = std::max(10, static_cast<int>(std::lround((editorBounds_.bottom - editorBounds_.top) * scale)));
 
-    SetWindowPos(richEdit_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    bool wasRichVisible = IsWindowVisible(richEdit_) != FALSE;
+    RECT curRc{};
+    GetWindowRect(richEdit_, &curRc);
+    MapWindowPoints(HWND_DESKTOP, hwnd_, reinterpret_cast<LPPOINT>(&curRc), 2);
+    bool boundsChanged = (curRc.left != x) || (curRc.top != y) ||
+                         ((curRc.right - curRc.left) != w) || ((curRc.bottom - curRc.top) != h);
 
-    int padX = std::max(1, static_cast<int>(std::lround(3.0f * scale)));
-    int padY = std::max(1, static_cast<int>(std::lround(1.0f * scale)));
-    RECT fmtRc{padX, padY, std::max(padX + 4, w - padX), std::max(padY + 4, h - padY)};
-    SendMessageW(richEdit_, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&fmtRc));
+    if (boundsChanged || !wasRichVisible) {
+        SetWindowPos(richEdit_, nullptr, x, y, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | (wasRichVisible ? SWP_NOREDRAW : 0));
 
-    if (!IsWindowVisible(richEdit_)) {
-        ShowWindow(richEdit_, SW_SHOW);
+        int padX = std::max(1, static_cast<int>(std::lround(3.0f * scale)));
+        int padY = std::max(1, static_cast<int>(std::lround(1.0f * scale)));
+        RECT fmtRc{padX, padY, std::max(padX + 4, w - padX), std::max(padY + 4, h - padY)};
+        SendMessageW(richEdit_, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&fmtRc));
+        return true;
     }
+    return false;
 }
 
 void TranslationWindow::SyncCardsWithPreferences(bool restoreExpansion) {
@@ -579,9 +588,12 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
         targetPxH = curPxH;
     }
 
-    UpdateRichEditBounds();
+    // Update RichEdit geometry first (with SWP_NOREDRAW if already visible; kept hidden if not yet visible)
+    // so WS_CLIPCHILDREN matches the new editorBounds_ before parent Render() runs.
+    bool richGeometryChanged = UpdateRichEditBounds();
 
-    if (curPxW != targetPxW || curPxH != targetPxH) {
+    bool windowResized = (curPxW != targetPxW || curPxH != targetPxH);
+    if (windowResized) {
         int newX = curWndRc.left;
         int newY = curWndRc.top;
         int marginPx = static_cast<int>(std::lround(8.0f * scale));
@@ -589,10 +601,30 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
             newY = std::max<int>(work.top + marginPx, work.bottom - marginPx - targetPxH);
         }
         SetWindowPos(hwnd_, nullptr, newX, newY, targetPxW, targetPxH,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
     }
 
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    bool parentShownUncloaked = IsWindowVisible(hwnd_) && !IsWindowCloaked(hwnd_);
+    if (parentShownUncloaked) {
+        Render();
+        ValidateRect(hwnd_, nullptr);
+    } else {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    if (!loadingInput_ && richEdit_ && IsWindow(richEdit_)) {
+        bool newlyShown = !IsWindowVisible(richEdit_);
+        if (newlyShown) {
+            ShowWindow(richEdit_, SW_SHOWNOACTIVATE);
+        }
+        if (newlyShown || richGeometryChanged || windowResized) {
+            InvalidateRect(richEdit_, nullptr, TRUE);
+            if (parentShownUncloaked) {
+                UpdateWindow(richEdit_);
+            }
+        }
+    }
+
     UpdateAnimationTimer();
 }
 
@@ -648,9 +680,62 @@ void TranslationWindow::KeepOnScreen() {
     }
 }
 
+void TranslationWindow::RevealAndActivate(bool needsCloakReveal, bool focusEditor) {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+
+    if (needsCloakReveal || !IsVisible() || IsWindowCloaked(hwnd_)) {
+        SetWindowCloaked(hwnd_, true);
+        if (!IsVisible()) {
+            ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        }
+        UpdateRichEditBounds();
+        if (!loadingInput_ && richEdit_ && !IsWindowVisible(richEdit_)) {
+            ShowWindow(richEdit_, SW_SHOWNOACTIVATE);
+        }
+        // Pre-populate the Win32 DWM redirection bitmap via ID2D1DCRenderTarget while cloaked
+        // (ID2D1HwndRenderTarget treats cloaked windows as DXGI-occluded until uncloaked).
+        if (HDC hdc = GetDC(hwnd_)) {
+            RECT cli{};
+            GetClientRect(hwnd_, &cli);
+            float dpi = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd_)));
+            if (renderer_.BeginDrawDC(hdc, cli, dpi, false)) {
+                Render();
+                renderer_.EndDrawDC();
+            }
+            ReleaseDC(hwnd_, hdc);
+        }
+        ValidateRect(hwnd_, nullptr);
+        if (!loadingInput_ && richEdit_ && IsWindowVisible(richEdit_)) {
+            InvalidateRect(richEdit_, nullptr, TRUE);
+            UpdateWindow(richEdit_);
+        }
+        GdiFlush();
+        SetWindowCloaked(hwnd_, false);
+        Render();
+        if (!loadingInput_ && richEdit_ && IsWindowVisible(richEdit_)) {
+            UpdateWindow(richEdit_);
+        }
+    }
+
+    SetForegroundWindow(hwnd_);
+    if (GetForegroundWindow() == hwnd_) {
+        tookFocus_ = true;
+    }
+    if (focusEditor && !loadingInput_ && richEdit_ && IsWindow(richEdit_)) {
+        SetFocus(richEdit_);
+    }
+    UpdateAnimationTimer();
+}
+
 void TranslationWindow::PresentText(std::string_view initialText, bool autoTranslate,
                                     bool checkClipboardFallback, std::optional<POINT> anchorPt) {
+    bool wasVisible = IsVisible();
+    bool wasCloaked = hwnd_ && IsWindow(hwnd_) && IsWindowCloaked(hwnd_);
     if (!EnsureWindow()) return;
+    bool needsCloakReveal = !wasVisible || wasCloaked || IsWindowCloaked(hwnd_);
+    if (needsCloakReveal) {
+        SetWindowCloaked(hwnd_, true);
+    }
 
     ++presentSeq_;
     tookFocus_ = false;
@@ -690,31 +775,71 @@ void TranslationWindow::PresentText(std::string_view initialText, bool autoTrans
         }
     }
 
-    if (!hasPlacedOnce_ || (!IsVisible() && !pinned_)) {
+    if (!hasPlacedOnce_ || (!wasVisible && !pinned_)) {
         hasPlacedOnce_ = false;
         SyncTargetMonitorDpi(anchorPt);
     }
 
     SetSourceWideText(wideText, false);
-    RecalculateLayoutAndResize();
-    PositionForShow(anchorPt);
-
-    ShowWindow(hwnd_, SW_SHOW);
-    SetForegroundWindow(hwnd_);
-    if (GetForegroundWindow() == hwnd_) {
-        tookFocus_ = true;
-    }
-    if (richEdit_ && IsWindow(richEdit_)) {
-        SetFocus(richEdit_);
-    }
-
     if (shouldTranslate) {
         SubmitTranslation();
+    } else {
+        RecalculateLayoutAndResize();
     }
+    PositionForShow(anchorPt);
+    RevealAndActivate(needsCloakReveal, true);
+}
+
+void TranslationWindow::PresentError(std::string_view errorText, std::optional<POINT> anchorPt) {
+    bool wasVisible = IsVisible();
+    bool wasCloaked = hwnd_ && IsWindow(hwnd_) && IsWindowCloaked(hwnd_);
+    if (!EnsureWindow()) return;
+    bool needsCloakReveal = !wasVisible || wasCloaked || IsWindowCloaked(hwnd_);
+    if (needsCloakReveal) {
+        SetWindowCloaked(hwnd_, true);
+    }
+
+    ++presentSeq_;
+    ++inputSequence_;
+    tookFocus_ = false;
+
+    ThemePalette latestPalette = ThemePalette::Detect();
+    if (latestPalette.dark != palette_.dark) {
+        palette_ = latestPalette;
+        ApplyThemeAndFonts();
+    }
+
+    CancelActiveRequests();
+    StopSpeech();
+    loadingInput_ = false;
+    inputError_ = ToWide(errorText);
+    sourceCopied_ = false;
+    emptyClipboardHint_ = false;
+    noticeText_.clear();
+    resultsScrollY_ = 0.0f;
+
+    SyncCardsWithPreferences(true);
+    ClearCardResults();
+
+    if (!hasPlacedOnce_ || (!wasVisible && !pinned_)) {
+        hasPlacedOnce_ = false;
+        SyncTargetMonitorDpi(anchorPt);
+    }
+
+    SetSourceWideText(L"", false);
+    RecalculateLayoutAndResize();
+    PositionForShow(anchorPt);
+    RevealAndActivate(needsCloakReveal, true);
 }
 
 int TranslationWindow::BeginLoadingInput(std::optional<POINT> anchorPt) {
+    bool wasVisible = IsVisible();
+    bool wasCloaked = hwnd_ && IsWindow(hwnd_) && IsWindowCloaked(hwnd_);
     if (!EnsureWindow()) return 0;
+    bool needsCloakReveal = !wasVisible || wasCloaked || IsWindowCloaked(hwnd_);
+    if (needsCloakReveal) {
+        SetWindowCloaked(hwnd_, true);
+    }
 
     ++presentSeq_;
     tookFocus_ = false;
@@ -740,20 +865,14 @@ int TranslationWindow::BeginLoadingInput(std::optional<POINT> anchorPt) {
     ClearCardResults();
     SetSourceWideText(L"", false);
 
-    if (!hasPlacedOnce_ || (!IsVisible() && !pinned_)) {
+    if (!hasPlacedOnce_ || (!wasVisible && !pinned_)) {
         hasPlacedOnce_ = false;
         SyncTargetMonitorDpi(anchorPt);
     }
 
     RecalculateLayoutAndResize();
     PositionForShow(anchorPt);
-
-    ShowWindow(hwnd_, SW_SHOW);
-    SetForegroundWindow(hwnd_);
-    if (GetForegroundWindow() == hwnd_) {
-        tookFocus_ = true;
-    }
-    UpdateAnimationTimer();
+    RevealAndActivate(needsCloakReveal, false);
     return seq;
 }
 
@@ -776,12 +895,13 @@ void TranslationWindow::CompleteLoadingInput(int sequence, std::string_view reco
     inputError_.clear();
     std::wstring wide = TrimWide(ToWide(recognizedText));
     SetSourceWideText(wide, false);
-    RecalculateLayoutAndResize();
-    if (richEdit_ && IsWindow(richEdit_)) {
-        SetFocus(richEdit_);
-    }
     if (autoTranslate && !wide.empty()) {
         SubmitTranslation();
+    } else {
+        RecalculateLayoutAndResize();
+    }
+    if (richEdit_ && IsWindow(richEdit_)) {
+        SetFocus(richEdit_);
     }
 }
 
@@ -821,6 +941,10 @@ void TranslationWindow::Dismiss() {
         if (timerRunning_) {
             KillTimer(hwnd_, kTimerAnimId);
             timerRunning_ = false;
+        }
+        SetWindowCloaked(hwnd_, true);
+        if (richEdit_ && IsWindow(richEdit_)) {
+            ShowWindow(richEdit_, SW_HIDE);
         }
         ShowWindow(hwnd_, SW_HIDE);
         hasPlacedOnce_ = false;
@@ -2033,8 +2157,17 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            if (hdc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH br = CreateSolidBrush(ToColorRef(self->palette_.translationSurface));
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+            }
             return 1;
+        }
 
         case WM_SIZE: {
             float dpi = static_cast<float>(GetDpiForWindow(hwnd));

@@ -146,6 +146,9 @@ struct ScreenCapture::OverlayWindow {
 
     ~OverlayWindow() {
         if (hwnd) {
+            BOOL cloak = TRUE;
+            DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &cloak, sizeof(cloak));
+            ShowWindow(hwnd, SW_HIDE);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
             hwnd = nullptr;
@@ -410,6 +413,13 @@ std::optional<CapturedSelection> ScreenCapture::SelectRegion(bool restoreFocus, 
             nullptr, nullptr, hInst, ov.get());
 
         if (!ov->hwnd) continue;
+
+        BOOL disableTransitions = TRUE;
+        DwmSetWindowAttribute(ov->hwnd, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */,
+                              &disableTransitions, sizeof(disableTransitions));
+        int noRound = 1; // DWMWCP_DONOTROUND
+        DwmSetWindowAttribute(ov->hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                              &noRound, sizeof(noRound));
 
         POINT localCursor{cursor.x - mon.bounds.left, cursor.y - mon.bounds.top};
         ov->Render(ov->ClampClient(localCursor));

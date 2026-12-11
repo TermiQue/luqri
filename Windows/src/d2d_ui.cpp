@@ -311,6 +311,15 @@ void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept {
     DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &val, sizeof(val));
 }
 
+bool IsWindowCloaked(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked)))) {
+        return false;
+    }
+    return cloaked != 0;
+}
+
 bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept {
     outText.clear();
     if (!OpenClipboard(owner)) return false;
@@ -1289,8 +1298,17 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            if (hdc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH br = CreateSolidBrush(ToColorRef(st->palette.surface));
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+            }
             return 1;
+        }
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
@@ -1495,11 +1513,26 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
 
     st->hwnd = hwnd;
     g_activePopup = st;
+    SetWindowCloaked(hwnd, true);
     ApplyDwmWindowFrame(hwnd, palette.dark, true);
     st->hasDwmBorder = SetDwmWindowBorderColor(hwnd, palette.line);
     st->renderer.Attach(hwnd, false);
 
-    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (HDC hdc = GetDC(hwnd)) {
+        RECT cli{};
+        GetClientRect(hwnd, &cli);
+        float dpi = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
+        if (st->renderer.BeginDrawDC(hdc, cli, dpi, false)) {
+            PaintPopup(st);
+            st->renderer.EndDrawDC();
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+    ValidateRect(hwnd, nullptr);
+    GdiFlush();
+    SetWindowCloaked(hwnd, false);
+    PaintPopup(st);
     SetForegroundWindow(hwnd);
 }
 
@@ -1522,6 +1555,24 @@ struct ToastState {
 
 ToastState* g_activeToast = nullptr;
 
+void PaintToast(ToastState* st) {
+    if (!st || !st->hwnd || !st->renderer.BeginDraw()) return;
+    D2D1_RECT_F full{0, 0, st->widthDip, st->heightDip};
+    st->renderer.Clear(st->palette.surface);
+    if (!st->hasDwmBorder) {
+        st->renderer.StrokeRounded(full, 0.0f, st->palette.line, 1.0f);
+    }
+    st->renderer.DrawTextStr(st->text,
+                             D2D1::RectF(12.0f, 9.0f, st->widthDip - 12.0f, st->heightDip - 9.0f),
+                             13.0f, st->palette.ink, DWRITE_FONT_WEIGHT_NORMAL,
+                             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                             false, true, false);
+    if (!st->renderer.EndDraw()) {
+        st->renderer.Attach(st->hwnd, false);
+        InvalidateRect(st->hwnd, nullptr, FALSE);
+    }
+}
+
 LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -1535,27 +1586,21 @@ LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             BeginPaint(hwnd, &ps);
-            if (st->renderer.BeginDraw()) {
-                D2D1_RECT_F full{0, 0, st->widthDip, st->heightDip};
-                st->renderer.Clear(st->palette.surface);
-                if (!st->hasDwmBorder) {
-                    st->renderer.StrokeRounded(full, 0.0f, st->palette.line, 1.0f);
-                }
-                st->renderer.DrawTextStr(st->text,
-                                         D2D1::RectF(12.0f, 9.0f, st->widthDip - 12.0f, st->heightDip - 9.0f),
-                                         13.0f, st->palette.ink, DWRITE_FONT_WEIGHT_NORMAL,
-                                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                                         false, true, false);
-                if (!st->renderer.EndDraw()) {
-                    st->renderer.Attach(hwnd, false);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
+            PaintToast(st);
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            if (hdc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH br = CreateSolidBrush(ToColorRef(st->palette.surface));
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
+            }
             return 1;
+        }
         case WM_LBUTTONDOWN:
         case WM_TIMER:
             DestroyWindow(hwnd);
@@ -1634,11 +1679,26 @@ void ToastOverlay::Show(std::wstring_view message, POINT screenAnchor,
 
     st->hwnd = hwnd;
     g_activeToast = st;
+    SetWindowCloaked(hwnd, true);
     ApplyDwmWindowFrame(hwnd, palette.dark, true);
     st->hasDwmBorder = SetDwmWindowBorderColor(hwnd, palette.line);
     st->renderer.Attach(hwnd, false);
     SetTimer(hwnd, kToastTimerId, durationMs, nullptr);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (HDC hdc = GetDC(hwnd)) {
+        RECT cli{};
+        GetClientRect(hwnd, &cli);
+        float dpi = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
+        if (st->renderer.BeginDrawDC(hdc, cli, dpi, false)) {
+            PaintToast(st);
+            st->renderer.EndDrawDC();
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+    ValidateRect(hwnd, nullptr);
+    GdiFlush();
+    SetWindowCloaked(hwnd, false);
+    PaintToast(st);
 }
 
 // ======================== NativeTooltip ========================

@@ -261,13 +261,16 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     bool isTranslate = (cmd == Command::ScreenshotTranslate);
     auto captured = screenCapture_.SelectRegion(!isTranslate);
 
-    if (cloakedPinnedTranslation && translationWindow_ && translationWindow_->Handle()) {
-        SetWindowCloaked(translationWindow_->Handle(), false);
-    }
-
     if (!captured.has_value() || workToken.IsCancelled()) {
+        if (cloakedPinnedTranslation && translationWindow_ && translationWindow_->Handle()) {
+            SetWindowCloaked(translationWindow_->Handle(), false);
+        }
         busyGraceUntilTick_ = TickMs() + 600;
         return;
+    }
+
+    if (!isTranslate && cloakedPinnedTranslation && translationWindow_ && translationWindow_->Handle()) {
+        SetWindowCloaked(translationWindow_->Handle(), false);
     }
 
     RawBitmap bitmap = std::move(captured->frozenImage);
@@ -275,8 +278,7 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     if (bitmap.Empty()) {
         const char* err = "无法截取选区，请重新框选。";
         if (isTranslate) {
-            int seq = EnsureTranslationWindow().BeginLoadingInput(resultAnchor);
-            EnsureTranslationWindow().CompleteLoadingInput(seq, "", false, err);
+            EnsureTranslationWindow().PresentError(err, resultAnchor);
         } else {
             ToastOverlay::Show(ToWide(err), resultAnchor, ThemePalette::Detect(), 4000);
             busyGraceUntilTick_ = TickMs() + 4300;
@@ -288,8 +290,7 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     if (!activeOcr.has_value()) {
         const char* err = "请先在设置中添加火山引擎或阿里云以使用 OCR。";
         if (isTranslate) {
-            int seq = EnsureTranslationWindow().BeginLoadingInput(resultAnchor);
-            EnsureTranslationWindow().CompleteLoadingInput(seq, "", false, err);
+            EnsureTranslationWindow().PresentError(err, resultAnchor);
         } else {
             ToastOverlay::Show(ToWide(err), resultAnchor, ThemePalette::Detect(), 4000);
             busyGraceUntilTick_ = TickMs() + 4300;

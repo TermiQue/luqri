@@ -27,6 +27,9 @@ public:
     void PresentText(std::string_view initialText, bool autoTranslate, bool checkClipboardFallback = false,
                      std::optional<POINT> anchorPt = std::nullopt);
 
+    // Show floating window directly in an input-error placeholder state without flashing a loading state first.
+    void PresentError(std::string_view errorText, std::optional<POINT> anchorPt = std::nullopt);
+
     // Show floating window in "正在识别文字" sweep state while async OCR runs.
     int BeginLoadingInput(std::optional<POINT> anchorPt = std::nullopt);
 
@@ -85,11 +88,12 @@ private:
     void EnsureRichEdit();
     void ApplyThemeAndFonts();
     void SyncTargetMonitorDpi(std::optional<POINT> anchorPt);
-    void UpdateRichEditBounds();
+    bool UpdateRichEditBounds();
     void SyncCardsWithPreferences(bool restoreExpansion = false);
     void ClearCardResults();
     void RecalculateLayoutAndResize(bool allowShrink = true);
     void PositionForShow(std::optional<POINT> anchorPt);
+    void RevealAndActivate(bool needsCloakReveal, bool focusEditor);
     void KeepOnScreen();
 
     std::wstring GetSourceWideText() const;

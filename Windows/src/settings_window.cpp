@@ -195,6 +195,7 @@ bool SettingsWindow::EnsureWindow() {
 
     if (!hwnd_) return false;
 
+    SetWindowCloaked(hwnd_, true);
     ApplyThemeAndBackdrop();
 
     // Apply custom WM_NCCALCSIZE borderless frame first, then size exact client DIP dimensions
@@ -261,6 +262,15 @@ void SettingsWindow::Present(std::optional<Section> jumpTo) {
 
     if (IsIconic(hwnd_)) {
         ShowWindow(hwnd_, SW_RESTORE);
+        SetWindowCloaked(hwnd_, false);
+    } else if (!wasVisible || IsWindowCloaked(hwnd_)) {
+        SetWindowCloaked(hwnd_, true);
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        Render();
+        ValidateRect(hwnd_, nullptr);
+        GdiFlush();
+        SetWindowCloaked(hwnd_, false);
+        Render();
     } else {
         ShowWindow(hwnd_, SW_SHOW);
     }
