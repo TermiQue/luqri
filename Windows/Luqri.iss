@@ -19,7 +19,7 @@ PrivilegesRequired=lowest
 SetupArchitecture={#SetupBinary}
 ArchitecturesAllowed={#WinArchitecture}
 ArchitecturesInstallIn64BitMode={#WinArchitecture}
-MinVersion=10.0.14393
+MinVersion=10.0.15063
 SetupIconFile=Luqri.ico
 UninstallDisplayName=Luqri
 UninstallDisplayIcon={app}\Luqri.exe
@@ -28,7 +28,8 @@ VersionInfoProductName=Luqri
 VersionInfoDescription=Luqri Setup
 WizardStyle=modern
 OutputBaseFilename=Luqri-Setup-{#Architecture}
-Compression=none
+Compression=lzma2/ultra64
+SolidCompression=yes
 
 [Languages]
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
