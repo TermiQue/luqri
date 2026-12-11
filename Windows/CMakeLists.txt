@@ -63,5 +63,6 @@ target_link_libraries(Luqri PRIVATE
     uxtheme
     comctl32
     shcore
+    shlwapi
     imm32
 )

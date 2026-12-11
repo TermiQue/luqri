@@ -1,0 +1,1415 @@
+#include "d2d_ui.hpp"
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <imm.h>
+#include <shlwapi.h>
+#include <windowsx.h>
+
+#pragma comment(lib, "shlwapi.lib")
+
+namespace luqri {
+
+D2D1_COLOR_F ColorFromHex(uint32_t rgb, float alpha) noexcept {
+    float r = static_cast<float>((rgb >> 16) & 0xFF) / 255.0f;
+    float g = static_cast<float>((rgb >> 8) & 0xFF) / 255.0f;
+    float b = static_cast<float>(rgb & 0xFF) / 255.0f;
+    return D2D1::ColorF(r, g, b, alpha);
+}
+
+D2D1_COLOR_F WithAlpha(const D2D1_COLOR_F& c, float alpha) noexcept {
+    return D2D1::ColorF(c.r, c.g, c.b, alpha);
+}
+
+COLORREF ToColorRef(const D2D1_COLOR_F& c) noexcept {
+    BYTE r = static_cast<BYTE>(std::clamp(c.r * 255.0f, 0.0f, 255.0f));
+    BYTE g = static_cast<BYTE>(std::clamp(c.g * 255.0f, 0.0f, 255.0f));
+    BYTE b = static_cast<BYTE>(std::clamp(c.b * 255.0f, 0.0f, 255.0f));
+    return RGB(r, g, b);
+}
+
+ThemePalette ThemePalette::Detect() {
+    bool isDark = false;
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                        ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
+    if (!highContrast) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                          0, KEY_READ, &key) == ERROR_SUCCESS) {
+            DWORD light = 1;
+            DWORD size = sizeof(light);
+            if (RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr,
+                                 reinterpret_cast<LPBYTE>(&light), &size) == ERROR_SUCCESS) {
+                isDark = (light == 0);
+            }
+            RegCloseKey(key);
+        }
+    }
+
+    ThemePalette p;
+    p.dark = isDark;
+    if (!isDark) {
+        p.surface            = ColorFromHex(0xFFFFFF);
+        p.settingsCard       = ColorFromHex(0xF5F6F8);
+        p.sidebarTint        = ColorFromHex(0xEEF0F4, 0.43f);
+        p.sidebarFallback    = ColorFromHex(0xECEEF2, 0.96f);
+        p.sidebarBorder      = ColorFromHex(0x000000, 0.09f);
+        p.navActive          = ColorFromHex(0x000000, 0.085f);
+        p.navHover           = ColorFromHex(0x000000, 0.045f);
+        p.badgeFill          = ColorFromHex(0x000000, 0.07f);
+        p.ink                = ColorFromHex(0x252525);
+        p.muted              = ColorFromHex(0x626262);
+        p.line               = ColorFromHex(0xDADADA);
+        p.hover              = ColorFromHex(0xE5E5E5);
+        p.buttonFill         = ColorFromHex(0xE2E2E2);
+        p.accent             = ColorFromHex(0x087DFF);
+        p.focusRing          = ColorFromHex(0x88B9FF);
+        p.danger             = ColorFromHex(0xB83D35);
+
+        p.translationSurface = ColorFromHex(0xFFFFFF);
+        p.translationCard    = ColorFromHex(0xF3F3F3);
+        p.translationOutline = ColorFromHex(0xDCDCDC);
+        p.translationAccent  = ColorFromHex(0x007AFF);
+        p.translationFocus   = ColorFromHex(0x007AFF, 0.50f);
+    } else {
+        p.surface            = ColorFromHex(0x202020);
+        p.settingsCard       = ColorFromHex(0x292929);
+        p.sidebarTint        = ColorFromHex(0x1A1A1D, 0.48f);
+        p.sidebarFallback    = ColorFromHex(0x1A1A1D, 0.96f);
+        p.sidebarBorder      = ColorFromHex(0xFFFFFF, 0.14f);
+        p.navActive          = ColorFromHex(0xFFFFFF, 0.135f);
+        p.navHover           = ColorFromHex(0xFFFFFF, 0.07f);
+        p.badgeFill          = ColorFromHex(0xFFFFFF, 0.12f);
+        p.ink                = ColorFromHex(0xF4F4F4);
+        p.muted              = ColorFromHex(0xB8B8B8);
+        p.line               = ColorFromHex(0x494949);
+        p.hover              = ColorFromHex(0x454545);
+        p.buttonFill         = ColorFromHex(0x434343);
+        p.accent             = ColorFromHex(0x087DFF);
+        p.focusRing          = ColorFromHex(0x659DFC);
+        p.danger             = ColorFromHex(0xFF9D97);
+
+        p.translationSurface = ColorFromHex(0x1E1E1E);
+        p.translationCard    = ColorFromHex(0x2A2A2A);
+        p.translationOutline = ColorFromHex(0x454545);
+        p.translationAccent  = ColorFromHex(0x0A84FF);
+        p.translationFocus   = ColorFromHex(0x0A84FF, 0.50f);
+    }
+
+    p.translationCardRef = ToColorRef(p.translationCard);
+    p.inkRef = ToColorRef(p.ink);
+    p.mutedRef = ToColorRef(p.muted);
+    return p;
+}
+
+float GetWindowDpiScale(HWND hwnd) noexcept {
+    if (hwnd) {
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi > 0) return static_cast<float>(dpi) / 96.0f;
+    }
+    HDC dc = GetDC(nullptr);
+    int dpiX = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(nullptr, dc);
+    return std::max(96, dpiX) / 96.0f;
+}
+
+RECT GetMonitorWorkArea(POINT screenPt) noexcept {
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    RECT rc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    return rc;
+}
+
+RECT GetMonitorBounds(POINT screenPt) noexcept {
+    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcMonitor;
+    return GetMonitorWorkArea(screenPt);
+}
+
+void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners) noexcept {
+    if (!hwnd) return;
+    BOOL dark = darkTheme ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    if (roundCorners) {
+        int corner = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+    }
+}
+
+bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx) noexcept {
+    if (!hwnd) return false;
+    ApplyDwmWindowFrame(hwnd, darkTheme, true);
+
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+        ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0)) {
+        return false;
+    }
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &key) == ERROR_SUCCESS) {
+        DWORD trans = 1;
+        DWORD sz = sizeof(trans);
+        if (RegQueryValueExW(key, L"EnableTransparency", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(&trans), &sz) == ERROR_SUCCESS && trans == 0) {
+            RegCloseKey(key);
+            return false;
+        }
+        RegCloseKey(key);
+    }
+
+    MARGINS margins = (leftGlassPx > 0)
+        ? MARGINS{leftGlassPx, 0, 0, 0}
+        : MARGINS{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+    // Windows 11 22H2+ Desktop Acrylic (DWMSBT_TRANSIENTWINDOW = 3)
+    int backdrop = 3;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)))) {
+        return true;
+    }
+
+    // Fallback for Windows 10 / older Win11 builds via SetWindowCompositionAttribute
+    struct AccentPolicy {
+        int state;
+        int flags;
+        uint32_t gradient;
+        int animId;
+    };
+    struct WinCompData {
+        int attrib;
+        void* data;
+        int size;
+    };
+    using FnSetComp = BOOL(WINAPI*)(HWND, WinCompData*);
+    static HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    static auto setComp = user32
+        ? reinterpret_cast<FnSetComp>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
+        : nullptr;
+    if (!setComp) return false;
+
+    // When composition fallback blurs the whole window, ensure full sheet of glass is extended.
+    MARGINS fullGlass{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(hwnd, &fullGlass);
+
+    AccentPolicy policy{};
+    policy.state = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+    policy.flags = 2;
+    policy.gradient = darkTheme ? 0x661C1C1Eu : 0x66F2F0EEu;
+    WinCompData data{19, &policy, sizeof(policy)};
+    if (setComp(hwnd, &data)) return true;
+
+    policy.state = 3; // ACCENT_ENABLE_BLURBEHIND
+    policy.gradient = 0;
+    return setComp(hwnd, &data) != FALSE;
+}
+
+void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept {
+    if (!hwnd) return;
+    BOOL val = cloaked ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &val, sizeof(val));
+}
+
+bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept {
+    outText.clear();
+    if (!OpenClipboard(owner)) return false;
+    bool ok = false;
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+        const auto* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
+        if (ptr) {
+            outText.assign(ptr);
+            GlobalUnlock(hData);
+            ok = true;
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept {
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) {
+        CloseClipboard();
+        return false;
+    }
+    auto* dst = static_cast<wchar_t*>(GlobalLock(mem));
+    if (dst) {
+        if (!text.empty()) std::memcpy(dst, text.data(), text.size() * sizeof(wchar_t));
+        dst[text.size()] = L'\0';
+        GlobalUnlock(mem);
+    }
+    bool ok = (SetClipboardData(CF_UNICODETEXT, mem) != nullptr);
+    if (!ok) GlobalFree(mem);
+    CloseClipboard();
+    return ok;
+}
+
+// ======================== D2DRenderer ========================
+
+D2DRenderer::D2DRenderer() {
+    D2D1_FACTORY_OPTIONS opts{};
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
+                      reinterpret_cast<void**>(d2dFactory_.GetAddressOf()));
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_));
+}
+
+void D2DRenderer::Detach() noexcept {
+    svgCache_.clear();
+    appIconBitmap_.Reset();
+    solidBrush_.Reset();
+    dc5_.Reset();
+    target_.Reset();
+}
+
+bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
+    if (!d2dFactory_ || !hwnd) return false;
+    if (target_ && hwnd_ == hwnd && premultiplied_ == premultipliedAlpha) return true;
+
+    Detach();
+    hwnd_ = hwnd;
+    premultiplied_ = premultipliedAlpha;
+    dpi_ = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
+
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    UINT w = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
+    UINT h = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
+
+    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          premultipliedAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        dpi_, dpi_);
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
+        hwnd, D2D1::SizeU(w, h), D2D1_PRESENT_OPTIONS_NONE);
+
+    if (FAILED(d2dFactory_->CreateHwndRenderTarget(rtProps, hwndProps, &target_)) || !target_) {
+        return false;
+    }
+    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    target_->SetTextAntialiasMode(premultipliedAlpha
+        ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+        : D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    target_.As(&dc5_);
+    target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &solidBrush_);
+    return true;
+}
+
+void D2DRenderer::Resize(UINT pixelWidth, UINT pixelHeight, float dpi) {
+    if (dpi > 0.0f) dpi_ = dpi;
+    if (!target_) return;
+    target_->SetDpi(dpi_, dpi_);
+    target_->Resize(D2D1::SizeU(std::max(1u, pixelWidth), std::max(1u, pixelHeight)));
+}
+
+bool D2DRenderer::BeginDraw() {
+    if (!target_ && hwnd_) Attach(hwnd_, premultiplied_);
+    if (!target_) return false;
+    target_->BeginDraw();
+    target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    return true;
+}
+
+bool D2DRenderer::EndDraw() {
+    if (!target_) return false;
+    HRESULT hr = target_->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        Detach();
+        return false;
+    }
+    return SUCCEEDED(hr);
+}
+
+ID2D1SolidColorBrush* D2DRenderer::Brush(const D2D1_COLOR_F& color) {
+    if (!solidBrush_ && target_) {
+        target_->CreateSolidColorBrush(color, &solidBrush_);
+    }
+    if (solidBrush_) solidBrush_->SetColor(color);
+    return solidBrush_.Get();
+}
+
+void D2DRenderer::Clear(const D2D1_COLOR_F& color) {
+    if (target_) target_->Clear(color);
+}
+
+void D2DRenderer::PushAxisAlignedClip(const D2D1_RECT_F& rect) {
+    if (target_) target_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+}
+
+void D2DRenderer::PopAxisAlignedClip() {
+    if (target_) target_->PopAxisAlignedClip();
+}
+
+void D2DRenderer::FillRect(const D2D1_RECT_F& rc, const D2D1_COLOR_F& color) {
+    if (auto* b = Brush(color)) target_->FillRectangle(rc, b);
+}
+
+void D2DRenderer::FillRounded(const D2D1_RECT_F& rc, float radius, const D2D1_COLOR_F& color) {
+    if (auto* b = Brush(color)) {
+        target_->FillRoundedRectangle(D2D1::RoundedRect(rc, radius, radius), b);
+    }
+}
+
+void D2DRenderer::StrokeRounded(const D2D1_RECT_F& rc, float radius, const D2D1_COLOR_F& color, float width) {
+    if (auto* b = Brush(color)) {
+        float half = width * 0.5f;
+        D2D1_RECT_F inset{rc.left + half, rc.top + half, rc.right - half, rc.bottom - half};
+        target_->DrawRoundedRectangle(D2D1::RoundedRect(inset, radius, radius), b, width);
+    }
+}
+
+void D2DRenderer::DrawLine(float x1, float y1, float x2, float y2, const D2D1_COLOR_F& color, float width) {
+    if (auto* b = Brush(color)) {
+        target_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), b, width);
+    }
+}
+
+ID2D1SvgDocument* D2DRenderer::GetSvgDoc(int resourceId) {
+    if (!dc5_) return nullptr;
+    auto it = svgCache_.find(resourceId);
+    if (it != svgCache_.end()) return it->second.Get();
+
+    auto raw = LoadEmbeddedResource(resourceId, RT_SVG_DATA);
+    if (raw.empty()) return nullptr;
+
+    // Normalize stroke="currentColor" to explicit color attribute so ID2D1SvgPaint can recolor dynamically.
+    std::string xml(reinterpret_cast<const char*>(raw.data()), raw.size());
+    size_t pos = xml.find("currentColor");
+    while (pos != std::string::npos) {
+        xml.replace(pos, 12, "#000000");
+        pos = xml.find("currentColor", pos + 7);
+    }
+
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(xml.data()),
+                                    static_cast<UINT>(xml.size())));
+    if (!stream) return nullptr;
+
+    ComPtr<ID2D1SvgDocument> doc;
+    if (FAILED(dc5_->CreateSvgDocument(stream.Get(), D2D1::SizeF(24.0f, 24.0f), &doc)) || !doc) {
+        return nullptr;
+    }
+    svgCache_[resourceId] = doc;
+    return doc.Get();
+}
+
+void D2DRenderer::DrawSvg(int resourceId, const D2D1_RECT_F& rc, const D2D1_COLOR_F& strokeColor, float strokeWidth) {
+    if (!dc5_) return;
+    ID2D1SvgDocument* doc = GetSvgDoc(resourceId);
+    if (!doc) return;
+
+    float w = rc.right - rc.left;
+    float h = rc.bottom - rc.top;
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    ComPtr<ID2D1SvgElement> root;
+    doc->GetRoot(&root);
+    if (root) {
+        ComPtr<ID2D1SvgPaint> paint;
+        if (SUCCEEDED(root->GetAttributeValue(L"stroke", &paint)) && paint) {
+            paint->SetPaintType(D2D1_SVG_PAINT_TYPE_COLOR);
+            paint->SetColor(WithAlpha(strokeColor, 1.0f));
+        }
+        root->SetAttributeValue(L"stroke-opacity", strokeColor.a);
+        root->SetAttributeValue(L"stroke-width", strokeWidth);
+    }
+
+    D2D1_MATRIX_3X2_F prev{};
+    dc5_->GetTransform(&prev);
+    float scaleX = w / 24.0f;
+    float scaleY = h / 24.0f;
+    float scale = std::min(scaleX, scaleY);
+    float offX = rc.left + (w - 24.0f * scale) * 0.5f;
+    float offY = rc.top  + (h - 24.0f * scale) * 0.5f;
+    dc5_->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                       D2D1::Matrix3x2F::Translation(offX, offY) * prev);
+    dc5_->DrawSvgDocument(doc);
+    dc5_->SetTransform(prev);
+}
+
+ID2D1Bitmap* D2DRenderer::EnsureAppIconBitmap() {
+    if (appIconBitmap_) return appIconBitmap_.Get();
+    if (!wic_ || !target_) return nullptr;
+
+    HICON hIcon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_LUQRI_APP),
+        IMAGE_ICON, 128, 128, LR_DEFAULTCOLOR));
+    if (!hIcon) return nullptr;
+
+    ComPtr<IWICBitmap> wicBmp;
+    HRESULT hr = wic_->CreateBitmapFromHICON(hIcon, &wicBmp);
+    DestroyIcon(hIcon);
+    if (FAILED(hr) || !wicBmp) return nullptr;
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic_->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+    }
+
+    target_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &appIconBitmap_);
+    return appIconBitmap_.Get();
+}
+
+void D2DRenderer::DrawAppIcon(const D2D1_RECT_F& rc) {
+    if (ID2D1Bitmap* bmp = EnsureAppIconBitmap()) {
+        if (dc5_) {
+            dc5_->DrawBitmap(bmp, &rc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        } else if (target_) {
+            target_->DrawBitmap(bmp, rc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    }
+}
+
+ComPtr<IDWriteTextFormat> D2DRenderer::GetFormat(float fontSize, DWRITE_FONT_WEIGHT weight, bool monospace) {
+    if (!dwrite_) return nullptr;
+    uint32_t sizeKey = static_cast<uint32_t>(std::lround(fontSize * 100.0f));
+    uint64_t key = (static_cast<uint64_t>(sizeKey) << 16) |
+                   (static_cast<uint64_t>(weight) << 1) |
+                   (monospace ? 1ULL : 0ULL);
+
+    auto it = formatCache_.find(key);
+    if (it != formatCache_.end()) return it->second;
+
+    const wchar_t* family = monospace ? L"Consolas, Microsoft YaHei UI" : L"Segoe UI, Microsoft YaHei UI";
+    // DirectWrite CreateTextFormat expects a single primary family (with automatic system fallback for CJK!).
+    const wchar_t* primaryFamily = monospace ? L"Consolas" : L"Microsoft YaHei UI";
+    (void)family;
+
+    ComPtr<IDWriteTextFormat> fmt;
+    dwrite_->CreateTextFormat(primaryFamily, nullptr, weight,
+                              DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                              fontSize, L"zh-CN", &fmt);
+    if (fmt) formatCache_[key] = fmt;
+    return fmt;
+}
+
+ComPtr<IDWriteTextLayout> D2DRenderer::CreateLayout(std::wstring_view text, float maxWidth, float maxHeight,
+                                                    float fontSize, DWRITE_FONT_WEIGHT weight,
+                                                    bool wordWrap, bool monospace) {
+    if (!dwrite_) return nullptr;
+    auto fmt = GetFormat(fontSize, weight, monospace);
+    if (!fmt) return nullptr;
+
+    ComPtr<IDWriteTextLayout> layout;
+    dwrite_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
+                              fmt.Get(), std::max(1.0f, maxWidth), std::max(1.0f, maxHeight), &layout);
+    if (layout) {
+        layout->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    return layout;
+}
+
+D2D1_SIZE_F D2DRenderer::MeasureText(std::wstring_view text, float maxWidth, float fontSize,
+                                     DWRITE_FONT_WEIGHT weight, bool wordWrap, bool monospace) {
+    auto layout = CreateLayout(text, maxWidth, 10000.0f, fontSize, weight, wordWrap, monospace);
+    if (!layout) return D2D1::SizeF(0, 0);
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) return D2D1::SizeF(0, 0);
+    return D2D1::SizeF(metrics.widthIncludingTrailingWhitespace, metrics.height);
+}
+
+void D2DRenderer::DrawTextLayout(IDWriteTextLayout* layout, float x, float y, const D2D1_COLOR_F& color) {
+    if (!layout || !target_) return;
+    if (auto* b = Brush(color)) {
+        target_->DrawTextLayout(D2D1::Point2F(x, y), layout, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+}
+
+void D2DRenderer::DrawTextStr(std::wstring_view text, const D2D1_RECT_F& rc, float fontSize,
+                              const D2D1_COLOR_F& color, DWRITE_FONT_WEIGHT weight,
+                              DWRITE_TEXT_ALIGNMENT hAlign, DWRITE_PARAGRAPH_ALIGNMENT vAlign,
+                              bool ellipsis, bool wordWrap, bool monospace) {
+    if (text.empty() || !target_) return;
+    float w = std::max(1.0f, rc.right - rc.left);
+    float h = std::max(1.0f, rc.bottom - rc.top);
+    auto layout = CreateLayout(text, w, h, fontSize, weight, wordWrap, monospace);
+    if (!layout) return;
+
+    layout->SetTextAlignment(hAlign);
+    layout->SetParagraphAlignment(vAlign);
+    if (ellipsis && dwrite_) {
+        ComPtr<IDWriteInlineObject> sign;
+        if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(layout.Get(), &sign)) && sign) {
+            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            layout->SetTrimming(&trim, sign.Get());
+        }
+    }
+    DrawTextLayout(layout.Get(), rc.left, rc.top, color);
+}
+
+void D2DRenderer::DrawSweepText(std::wstring_view text, const D2D1_RECT_F& rc, float fontSize,
+                                const D2D1_COLOR_F& baseColor, const D2D1_COLOR_F& peakColor, float phase01) {
+    if (text.empty() || !target_) return;
+    auto layout = CreateLayout(text, std::max(1.0f, rc.right - rc.left),
+                               std::max(1.0f, rc.bottom - rc.top), fontSize,
+                               DWRITE_FONT_WEIGHT_NORMAL, true, false);
+    if (!layout) return;
+
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    float span = std::max(80.0f, m.width);
+    float band = span * 0.65f;
+    float startX = rc.left - band + phase01 * (span + band * 1.5f);
+
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, baseColor},
+        {0.5f, peakColor},
+        {1.0f, baseColor}
+    };
+    ComPtr<ID2D1GradientStopCollection> coll;
+    if (FAILED(target_->CreateGradientStopCollection(stops, 3, &coll)) || !coll) {
+        DrawTextLayout(layout.Get(), rc.left, rc.top, baseColor);
+        return;
+    }
+
+    ComPtr<ID2D1LinearGradientBrush> grad;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F(startX, rc.top), D2D1::Point2F(startX + band, rc.top));
+    if (SUCCEEDED(target_->CreateLinearGradientBrush(props, coll.Get(), &grad)) && grad) {
+        target_->DrawTextLayout(D2D1::Point2F(rc.left, rc.top), layout.Get(), grad.Get());
+    } else {
+        DrawTextLayout(layout.Get(), rc.left, rc.top, baseColor);
+    }
+}
+
+void D2DRenderer::DrawUsageRing(float centerX, float centerY, float radius, float strokeWidth,
+                                double fraction, const D2D1_COLOR_F& trackColor, const D2D1_COLOR_F& arcColor) {
+    if (!target_ || !d2dFactory_) return;
+    D2D1_ELLIPSE track = D2D1::Ellipse(D2D1::Point2F(centerX, centerY), radius, radius);
+    if (auto* tb = Brush(trackColor)) {
+        target_->DrawEllipse(track, tb, strokeWidth);
+    }
+
+    double clamped = std::clamp(fraction, 0.0, 1.0);
+    if (clamped <= 0.001) return;
+    if (clamped >= 0.999) {
+        if (auto* ab = Brush(arcColor)) target_->DrawEllipse(track, ab, strokeWidth);
+        return;
+    }
+
+    constexpr double kTwoPi = 6.28318530717958647692;
+    double angle = clamped * kTwoPi;
+    float startX = centerX;
+    float startY = centerY - radius;
+    float endX = centerX + static_cast<float>(radius * std::sin(angle));
+    float endY = centerY - static_cast<float>(radius * std::cos(angle));
+
+    ComPtr<ID2D1PathGeometry> path;
+    if (FAILED(d2dFactory_->CreatePathGeometry(&path)) || !path) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(path->Open(&sink)) || !sink) return;
+
+    sink->BeginFigure(D2D1::Point2F(startX, startY), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(endX, endY),
+        D2D1::SizeF(radius, radius),
+        0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        clamped > 0.5 ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+
+    D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
+    ComPtr<ID2D1StrokeStyle> style;
+    d2dFactory_->CreateStrokeStyle(strokeProps, nullptr, 0, &style);
+    if (auto* ab = Brush(arcColor)) {
+        target_->DrawGeometry(path.Get(), ab, strokeWidth, style.Get());
+    }
+}
+
+void D2DRenderer::DrawCheckbox(const D2D1_RECT_F& boxRc, bool checked, bool hovered, bool focused,
+                               const ThemePalette& palette) {
+    float cx = (boxRc.left + boxRc.right) * 0.5f;
+    float cy = (boxRc.top + boxRc.bottom) * 0.5f;
+    D2D1_RECT_F plate{cx - 9.5f, cy - 9.5f, cx + 9.5f, cy + 9.5f};
+
+    FillRounded(plate, 5.0f, checked ? palette.accent : palette.buttonFill);
+    if (hovered || focused) {
+        StrokeRounded(plate, 5.0f, palette.focusRing, 1.0f);
+    }
+    if (checked) {
+        D2D1_RECT_F mark{cx - 6.0f, cy - 6.0f, cx + 6.0f, cy + 6.0f};
+        DrawSvg(IDR_SVG_CHECK, mark, D2D1::ColorF(1, 1, 1, 1), 2.4f);
+    }
+}
+
+void D2DRenderer::DrawOverlayScrollbar(const D2D1_RECT_F& viewport, float contentHeight,
+                                       float scrollOffset, float alpha01, const ThemePalette& palette) {
+    float viewH = viewport.bottom - viewport.top;
+    if (alpha01 <= 0.01f || contentHeight <= viewH + 1.0f || viewH <= 12.0f) return;
+
+    float trackTop = viewport.top + 4.0f;
+    float trackH = viewH - 8.0f;
+    float thumbH = std::max(24.0f, trackH * (viewH / contentHeight));
+    float maxScroll = std::max(1.0f, contentHeight - viewH);
+    float ratio = std::clamp(scrollOffset / maxScroll, 0.0f, 1.0f);
+    float thumbY = trackTop + ratio * (trackH - thumbH);
+
+    D2D1_RECT_F thumb{viewport.right - 9.0f, thumbY, viewport.right - 3.0f, thumbY + thumbH};
+    FillRounded(thumb, 3.0f, WithAlpha(palette.muted, 0.55f * alpha01));
+}
+
+// ======================== D2DTextField ========================
+
+namespace {
+constexpr float kFieldPadX = 8.0f;
+constexpr float kFieldFontSize = 13.0f;
+}
+
+void D2DTextField::SetText(std::wstring newText) {
+    text = std::move(newText);
+    caret = std::min(caret, text.size());
+    anchor = caret;
+    scrollX = 0.0f;
+}
+
+std::wstring D2DTextField::DisplayString() const {
+    if (!isPassword) return text;
+    return std::wstring(text.size(), L'\u2022');
+}
+
+float D2DTextField::XForIndex(D2DRenderer& r, size_t index) const {
+    std::wstring disp = DisplayString();
+    if (disp.empty() || index == 0) return 0.0f;
+    auto layout = r.CreateLayout(disp, 20000.0f, 32.0f, kFieldFontSize, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+    if (!layout) return 0.0f;
+    FLOAT px = 0.0f, py = 0.0f;
+    DWRITE_HIT_TEST_METRICS m{};
+    layout->HitTestTextPosition(static_cast<UINT32>(std::min(index, disp.size())), FALSE, &px, &py, &m);
+    return px;
+}
+
+size_t D2DTextField::HitTestIndex(D2DRenderer& r, float localX) const {
+    std::wstring disp = DisplayString();
+    if (disp.empty() || localX <= 0.0f) return 0;
+    auto layout = r.CreateLayout(disp, 20000.0f, 32.0f, kFieldFontSize, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+    if (!layout) return 0;
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS m{};
+    layout->HitTestPoint(localX, 8.0f, &trailing, &inside, &m);
+    size_t idx = m.textPosition + (trailing ? m.length : 0);
+    return std::min(idx, disp.size());
+}
+
+void D2DTextField::EnsureCaretVisible(D2DRenderer& r) {
+    float innerW = std::max(10.0f, (bounds.right - bounds.left) - kFieldPadX * 2.0f);
+    float cx = XForIndex(r, caret);
+    if (cx - scrollX > innerW - 2.0f) {
+        scrollX = cx - innerW + 2.0f;
+    } else if (cx - scrollX < 0.0f) {
+        scrollX = std::max(0.0f, cx - 8.0f);
+    }
+    float totalW = XForIndex(r, text.size());
+    if (totalW <= innerW) scrollX = 0.0f;
+}
+
+void D2DTextField::ReplaceSelection(std::wstring_view inserted) {
+    undoSnapshot = text;
+    auto [selStart, selEnd] = SelectionRange();
+    text.replace(selStart, selEnd - selStart, inserted);
+    caret = anchor = selStart + inserted.size();
+    if (onChanged) onChanged();
+}
+
+void D2DTextField::Draw(D2DRenderer& r, const ThemePalette& palette, bool focused, bool caretVisible) {
+    D2D1_COLOR_F bg = palette.surface;
+    D2D1_COLOR_F border = focused ? palette.focusRing : palette.line;
+    if (!enabled) {
+        bg = WithAlpha(bg, 0.5f);
+        border = WithAlpha(border, 0.5f);
+    }
+
+    r.FillRounded(bounds, 6.0f, bg);
+    r.StrokeRounded(bounds, 6.0f, border, 1.0f);
+
+    EnsureCaretVisible(r);
+
+    D2D1_RECT_F inner{bounds.left + kFieldPadX, bounds.top + 1.0f,
+                      bounds.right - kFieldPadX, bounds.bottom - 1.0f};
+    r.PushAxisAlignedClip(inner);
+
+    float textHeight = kFieldFontSize * 1.35f;
+    float textTop = bounds.top + ((bounds.bottom - bounds.top) - textHeight) * 0.5f;
+
+    if (text.empty() && !placeholder.empty()) {
+        D2D1_RECT_F wmRc{inner.left + 1.0f, bounds.top, inner.right, bounds.bottom};
+        r.DrawTextStr(placeholder, wmRc, kFieldFontSize, WithAlpha(palette.muted, 0.68f),
+                      DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false, false);
+    } else if (!text.empty()) {
+        if (focused && HasSelection()) {
+            auto [s0, s1] = SelectionRange();
+            float x0 = inner.left - scrollX + XForIndex(r, s0);
+            float x1 = inner.left - scrollX + XForIndex(r, s1);
+            r.FillRect(D2D1::RectF(x0, bounds.top + 4.0f, x1, bounds.bottom - 4.0f),
+                       WithAlpha(palette.accent, 0.28f));
+        }
+
+        std::wstring disp = DisplayString();
+        auto layout = r.CreateLayout(disp, 20000.0f, bounds.bottom - bounds.top,
+                                     kFieldFontSize, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        if (layout) {
+            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            r.DrawTextLayout(layout.Get(), inner.left - scrollX, bounds.top,
+                             enabled ? palette.ink : WithAlpha(palette.ink, 0.5f));
+        }
+    }
+
+    if (focused && enabled && caretVisible) {
+        float cx = std::round(inner.left - scrollX + XForIndex(r, caret)) + 0.5f;
+        (void)textTop;
+        r.DrawLine(cx, bounds.top + 5.0f, cx, bounds.bottom - 5.0f, palette.ink, 1.0f);
+    }
+
+    r.PopAxisAlignedClip();
+}
+
+void D2DTextField::OnMouseDown(D2DRenderer& r, HWND hwnd, float dipX, float dipY, bool shiftHeld, bool doubleClick) {
+    (void)dipY;
+    if (!enabled) return;
+    if (doubleClick) {
+        SelectAll();
+        return;
+    }
+    float localX = (dipX - (bounds.left + kFieldPadX)) + scrollX;
+    size_t idx = HitTestIndex(r, localX);
+    caret = idx;
+    if (!shiftHeld) anchor = idx;
+    UpdateImeWindow(hwnd, r.DpiScale());
+}
+
+void D2DTextField::OnMouseMove(D2DRenderer& r, float dipX) {
+    if (!enabled) return;
+    float localX = (dipX - (bounds.left + kFieldPadX)) + scrollX;
+    caret = HitTestIndex(r, localX);
+}
+
+bool D2DTextField::OnKeyDown(HWND hwnd, UINT vk, bool ctrl, bool shift) {
+    if (!enabled) return false;
+    if (ctrl) {
+        switch (vk) {
+            case 'A':
+                SelectAll();
+                return true;
+            case 'C':
+                if (!isPassword && HasSelection()) {
+                    auto [s0, s1] = SelectionRange();
+                    WriteClipboardText(hwnd, std::wstring_view(text).substr(s0, s1 - s0));
+                }
+                return true;
+            case 'X':
+                if (!isPassword && HasSelection()) {
+                    auto [s0, s1] = SelectionRange();
+                    WriteClipboardText(hwnd, std::wstring_view(text).substr(s0, s1 - s0));
+                    ReplaceSelection(L"");
+                }
+                return true;
+            case 'V': {
+                std::wstring clip;
+                if (ReadClipboardText(hwnd, clip)) {
+                    // Single-line field: strip CR/LF
+                    std::wstring clean;
+                    clean.reserve(clip.size());
+                    for (wchar_t c : clip) {
+                        if (c != L'\r' && c != L'\n') clean.push_back(c);
+                    }
+                    ReplaceSelection(clean);
+                }
+                return true;
+            }
+            case 'Z': {
+                std::swap(text, undoSnapshot);
+                caret = anchor = text.size();
+                if (onChanged) onChanged();
+                return true;
+            }
+            case VK_BACK: {
+                if (HasSelection()) {
+                    ReplaceSelection(L"");
+                } else if (caret > 0) {
+                    undoSnapshot = text;
+                    text.erase(0, caret);
+                    caret = anchor = 0;
+                    if (onChanged) onChanged();
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    auto stepPrev = [&](size_t pos) noexcept -> size_t {
+        if (pos == 0) return 0;
+        --pos;
+        if (pos > 0 && text[pos] >= 0xDC00 && text[pos] <= 0xDFFF &&
+            text[pos - 1] >= 0xD800 && text[pos - 1] <= 0xDBFF) {
+            --pos;
+        }
+        return pos;
+    };
+    auto stepNext = [&](size_t pos) noexcept -> size_t {
+        if (pos >= text.size()) return text.size();
+        if (pos + 1 < text.size() && text[pos] >= 0xD800 && text[pos] <= 0xDBFF &&
+            text[pos + 1] >= 0xDC00 && text[pos + 1] <= 0xDFFF) {
+            return pos + 2;
+        }
+        return pos + 1;
+    };
+
+    switch (vk) {
+        case VK_LEFT:
+            if (!shift && HasSelection()) {
+                caret = anchor = SelectionRange().first;
+            } else {
+                caret = stepPrev(caret);
+                if (!shift) anchor = caret;
+            }
+            return true;
+        case VK_RIGHT:
+            if (!shift && HasSelection()) {
+                caret = anchor = SelectionRange().second;
+            } else {
+                caret = stepNext(caret);
+                if (!shift) anchor = caret;
+            }
+            return true;
+        case VK_HOME:
+            caret = 0;
+            if (!shift) anchor = 0;
+            return true;
+        case VK_END:
+            caret = text.size();
+            if (!shift) anchor = caret;
+            return true;
+        case VK_BACK:
+            if (HasSelection()) {
+                ReplaceSelection(L"");
+            } else if (caret > 0) {
+                undoSnapshot = text;
+                size_t prev = stepPrev(caret);
+                text.erase(prev, caret - prev);
+                caret = anchor = prev;
+                if (onChanged) onChanged();
+            }
+            return true;
+        case VK_DELETE:
+            if (HasSelection()) {
+                ReplaceSelection(L"");
+            } else if (caret < text.size()) {
+                undoSnapshot = text;
+                size_t next = stepNext(caret);
+                text.erase(caret, next - caret);
+                anchor = caret;
+                if (onChanged) onChanged();
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool D2DTextField::OnChar(wchar_t ch) {
+    if (!enabled) return false;
+    if (ch < 0x20 || ch == 0x7F) return false;
+    wchar_t buf[2] = {ch, L'\0'};
+    ReplaceSelection(std::wstring_view(buf, 1));
+    return true;
+}
+
+void D2DTextField::UpdateImeWindow(HWND hwnd, float dpiScale) const noexcept {
+    if (!hwnd) return;
+    HIMC imc = ImmGetContext(hwnd);
+    if (!imc) return;
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = static_cast<LONG>((bounds.left + kFieldPadX) * dpiScale);
+    cf.ptCurrentPos.y = static_cast<LONG>((bounds.bottom - 2.0f) * dpiScale);
+    ImmSetCompositionWindow(imc, &cf);
+    ImmReleaseContext(hwnd, imc);
+}
+
+// ======================== PopupMenu ========================
+
+namespace {
+
+constexpr const wchar_t* kPopupClass = L"Luqri.PopupMenuWindow";
+
+struct PopupState {
+    HWND hwnd = nullptr;
+    HWND owner = nullptr;
+    D2DRenderer renderer;
+    ThemePalette palette;
+    std::vector<PopupMenuItem> items;
+    std::vector<float> itemTops;
+    std::vector<float> itemHeights;
+    float contentHeight = 0.0f;
+    float widthDip = 160.0f;
+    float heightDip = 100.0f;
+    float scrollY = 0.0f;
+    int hoveredIndex = -1;
+    std::function<void(int)> onChosen;
+    std::function<void()> onDismissed;
+    bool closing = false;
+};
+
+PopupState* g_activePopup = nullptr;
+
+void ClosePopupInternal(PopupState* st, std::optional<int> chosenId) {
+    if (!st || st->closing) return;
+    st->closing = true;
+    if (g_activePopup == st) g_activePopup = nullptr;
+
+    auto chosenCb = std::move(st->onChosen);
+    auto dismissCb = std::move(st->onDismissed);
+    HWND h = st->hwnd;
+    st->hwnd = nullptr;
+    if (h) DestroyWindow(h);
+
+    if (chosenId && chosenCb) chosenCb(*chosenId);
+    else if (dismissCb) dismissCb();
+}
+
+void PaintPopup(PopupState* st) {
+    if (!st || !st->hwnd || !st->renderer.BeginDraw()) return;
+    auto& r = st->renderer;
+    const auto& p = st->palette;
+
+    D2D1_RECT_F full{0, 0, st->widthDip, st->heightDip};
+    r.Clear(p.surface);
+    r.StrokeRounded(full, 10.0f, p.line, 1.0f);
+
+    D2D1_RECT_F inner{4.0f, 4.0f, st->widthDip - 4.0f, st->heightDip - 4.0f};
+    r.PushAxisAlignedClip(inner);
+
+    for (size_t i = 0; i < st->items.size(); ++i) {
+        const auto& item = st->items[i];
+        float top = 4.0f + st->itemTops[i] - st->scrollY;
+        float h = st->itemHeights[i];
+        if (top + h < 0.0f || top > st->heightDip) continue;
+
+        D2D1_RECT_F rowRc{5.0f, top, st->widthDip - 5.0f, top + h};
+        if (static_cast<int>(i) == st->hoveredIndex && item.enabled) {
+            r.FillRounded(rowRc, 6.0f, p.hover);
+        } else if (item.selected) {
+            r.FillRounded(rowRc, 6.0f, p.settingsCard);
+        }
+
+        float alpha = item.enabled ? 1.0f : 0.48f;
+        float leftX = rowRc.left + 9.0f;
+
+        if (item.iconResId != 0) {
+            float iconY = top + (h - 15.0f) * 0.5f;
+            r.DrawSvg(item.iconResId, D2D1::RectF(leftX, iconY, leftX + 15.0f, iconY + 15.0f),
+                      WithAlpha(p.accent, alpha), 1.65f);
+            leftX += 25.0f;
+        } else {
+            if (item.selected) {
+                float cy = top + (h - 12.0f) * 0.5f;
+                r.DrawSvg(IDR_SVG_CHECK, D2D1::RectF(leftX, cy, leftX + 12.0f, cy + 12.0f),
+                          WithAlpha(p.accent, alpha), 2.1f);
+            }
+            leftX += 20.0f;
+        }
+
+        float rightLimit = rowRc.right - 9.0f;
+        if (!item.rightBadge.empty()) {
+            D2D1_RECT_F badgeRc{rightLimit - 54.0f, top, rightLimit, top + h};
+            r.DrawTextStr(item.rightBadge, badgeRc, 11.5f, WithAlpha(p.muted, alpha),
+                          DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            rightLimit -= 58.0f;
+        }
+
+        if (item.subtitle.empty()) {
+            r.DrawTextStr(item.title, D2D1::RectF(leftX, top, rightLimit, top + h),
+                          13.0f, WithAlpha(p.ink, alpha),
+                          item.selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        } else {
+            r.DrawTextStr(item.title, D2D1::RectF(leftX, top + 5.0f, rightLimit, top + 23.0f),
+                          13.0f, WithAlpha(p.ink, alpha), DWRITE_FONT_WEIGHT_MEDIUM,
+                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+            r.DrawTextStr(item.subtitle, D2D1::RectF(leftX, top + 23.0f, rightLimit, top + h - 4.0f),
+                          11.5f, WithAlpha(p.muted, alpha), DWRITE_FONT_WEIGHT_NORMAL,
+                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        }
+    }
+
+    r.PopAxisAlignedClip();
+    r.DrawOverlayScrollbar(inner, st->contentHeight, st->scrollY, 0.85f, p);
+    r.EndDraw();
+}
+
+LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* st = reinterpret_cast<PopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            PaintPopup(st);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            float scale = st->renderer.DpiScale();
+            float y = GET_Y_LPARAM(lParam) / scale - 4.0f + st->scrollY;
+            int hit = -1;
+            for (size_t i = 0; i < st->items.size(); ++i) {
+                if (y >= st->itemTops[i] && y < st->itemTops[i] + st->itemHeights[i]) {
+                    hit = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (hit != st->hoveredIndex) {
+                st->hoveredIndex = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (st->hoveredIndex != -1) {
+                st->hoveredIndex = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_MOUSEWHEEL: {
+            float viewH = st->heightDip - 8.0f;
+            float maxScroll = std::max(0.0f, st->contentHeight - viewH);
+            if (maxScroll > 0.0f) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                st->scrollY = std::clamp(st->scrollY - (delta / 120.0f) * 32.0f, 0.0f, maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDOWN: {
+            if (msg == WM_LBUTTONDOWN) return 0;
+            if (st->hoveredIndex >= 0 && st->hoveredIndex < static_cast<int>(st->items.size())) {
+                const auto& item = st->items[static_cast<size_t>(st->hoveredIndex)];
+                if (item.enabled) {
+                    int id = item.id;
+                    ClosePopupInternal(st, id);
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                ClosePopupInternal(st, std::nullopt);
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                ClosePopupInternal(st, std::nullopt);
+                return 0;
+            }
+            break;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (g_activePopup == st) g_activePopup = nullptr;
+            delete st;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+void PopupMenu::DismissActive() noexcept {
+    if (g_activePopup) {
+        ClosePopupInternal(g_activePopup, std::nullopt);
+    }
+}
+
+bool PopupMenu::IsOpen() noexcept {
+    return g_activePopup != nullptr;
+}
+
+void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
+                     std::vector<PopupMenuItem> items, const ThemePalette& palette,
+                     std::function<void(int selectedId)> onChosen,
+                     std::function<void()> onDismissed) {
+    DismissActive();
+    if (items.empty()) return;
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &PopupWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kPopupClass;
+    RegisterClassExW(&wc);
+
+    auto* st = new PopupState();
+    st->owner = owner;
+    st->palette = palette;
+    st->items = std::move(items);
+    st->onChosen = std::move(onChosen);
+    st->onDismissed = std::move(onDismissed);
+
+    float scale = GetWindowDpiScale(owner);
+    float maxTitleW = minWidthDip;
+    float y = 0.0f;
+    for (const auto& it : st->items) {
+        float rowH = it.subtitle.empty() ? 29.0f : 46.0f;
+        st->itemTops.push_back(y);
+        st->itemHeights.push_back(rowH);
+        y += rowH;
+
+        float estW = static_cast<float>(it.title.size()) * 13.5f + 56.0f +
+                     (it.rightBadge.empty() ? 0.0f : 60.0f);
+        if (!it.subtitle.empty()) {
+            estW = std::max(estW, static_cast<float>(it.subtitle.size()) * 12.0f + 56.0f);
+        }
+        maxTitleW = std::max(maxTitleW, std::min(340.0f, estW));
+    }
+
+    st->contentHeight = y;
+    st->widthDip = maxTitleW;
+    st->heightDip = std::min(320.0f, y + 8.0f);
+
+    int pxW = static_cast<int>(std::ceil(st->widthDip * scale));
+    int pxH = static_cast<int>(std::ceil(st->heightDip * scale));
+    RECT work = GetMonitorWorkArea(screenAnchor);
+
+    int posX = std::clamp<int>(screenAnchor.x, work.left + 6, std::max<int>(work.left + 6, work.right - pxW - 6));
+    int posY = screenAnchor.y + static_cast<int>(4 * scale);
+    if (posY + pxH > work.bottom - 6) {
+        posY = std::max<int>(work.top + 6, screenAnchor.y - pxH - static_cast<int>(30 * scale));
+    }
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kPopupClass, L"", WS_POPUP,
+        posX, posY, pxW, pxH,
+        owner, nullptr, hInst, st);
+    if (!hwnd) {
+        delete st;
+        return;
+    }
+
+    st->hwnd = hwnd;
+    g_activePopup = st;
+    ApplyDwmWindowFrame(hwnd, palette.dark, true);
+    st->renderer.Attach(hwnd, false);
+
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
+
+// ======================== ToastOverlay ========================
+
+namespace {
+
+constexpr const wchar_t* kToastClass = L"Luqri.ToastOverlay";
+constexpr UINT_PTR kToastTimerId = 1;
+
+struct ToastState {
+    HWND hwnd = nullptr;
+    D2DRenderer renderer;
+    ThemePalette palette;
+    std::wstring text;
+    float widthDip = 200.0f;
+    float heightDip = 44.0f;
+};
+
+ToastState* g_activeToast = nullptr;
+
+LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* st = reinterpret_cast<ToastState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            if (st->renderer.BeginDraw()) {
+                D2D1_RECT_F full{0, 0, st->widthDip, st->heightDip};
+                st->renderer.Clear(st->palette.surface);
+                st->renderer.StrokeRounded(full, 9.0f, st->palette.line, 1.0f);
+                st->renderer.DrawTextStr(st->text,
+                                         D2D1::RectF(12.0f, 9.0f, st->widthDip - 12.0f, st->heightDip - 9.0f),
+                                         13.0f, st->palette.ink, DWRITE_FONT_WEIGHT_NORMAL,
+                                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                         false, true, false);
+                st->renderer.EndDraw();
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_LBUTTONDOWN:
+        case WM_TIMER:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            KillTimer(hwnd, kToastTimerId);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (g_activeToast == st) g_activeToast = nullptr;
+            delete st;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+void ToastOverlay::CloseActive() noexcept {
+    if (g_activeToast && g_activeToast->hwnd) {
+        DestroyWindow(g_activeToast->hwnd);
+    }
+    g_activeToast = nullptr;
+}
+
+void ToastOverlay::Show(std::wstring_view message, POINT screenAnchor,
+                        const ThemePalette& palette, UINT durationMs) {
+    CloseActive();
+    if (message.empty()) return;
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &ToastWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kToastClass;
+    RegisterClassExW(&wc);
+
+    auto* st = new ToastState();
+    st->palette = palette;
+    st->text.assign(message);
+
+    D2D1_SIZE_F measured = st->renderer.MeasureText(st->text, 316.0f, 13.0f,
+                                                    DWRITE_FONT_WEIGHT_NORMAL, true, false);
+    st->widthDip = std::clamp(measured.width + 26.0f, 120.0f, 342.0f);
+    st->heightDip = std::max(36.0f, measured.height + 18.0f);
+
+    RECT work = GetMonitorWorkArea(screenAnchor);
+    HMONITOR mon = MonitorFromPoint(screenAnchor, MONITOR_DEFAULTTONEAREST);
+    UINT dpiX = 96, dpiY = 96;
+    if (mon) {
+        using FnGetDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        static auto getDpi = shcore ? reinterpret_cast<FnGetDpi>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+        if (getDpi) getDpi(mon, 0, &dpiX, &dpiY);
+    }
+    float scale = std::max(96u, dpiX) / 96.0f;
+
+    int pxW = static_cast<int>(std::ceil(st->widthDip * scale));
+    int pxH = static_cast<int>(std::ceil(st->heightDip * scale));
+    int x = std::clamp<int>(screenAnchor.x + 12, work.left + 6, std::max<int>(work.left + 6, work.right - pxW - 6));
+    int y = std::clamp<int>(screenAnchor.y + 12, work.top + 6, std::max<int>(work.top + 6, work.bottom - pxH - 6));
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kToastClass, L"OCR 提示", WS_POPUP,
+        x, y, pxW, pxH,
+        nullptr, nullptr, hInst, st);
+    if (!hwnd) {
+        delete st;
+        return;
+    }
+
+    st->hwnd = hwnd;
+    g_activeToast = st;
+    ApplyDwmWindowFrame(hwnd, palette.dark, true);
+    st->renderer.Attach(hwnd, false);
+    SetTimer(hwnd, kToastTimerId, durationMs, nullptr);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
+// ======================== NativeTooltip ========================
+
+NativeTooltip::~NativeTooltip() {
+    if (tipHwnd_) {
+        DestroyWindow(tipHwnd_);
+        tipHwnd_ = nullptr;
+    }
+}
+
+void NativeTooltip::Init(HWND owner) {
+    if (tipHwnd_ || !owner) return;
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    tipHwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!tipHwnd_) return;
+
+    SetWindowPos(tipHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SendMessageW(tipHwnd_, TTM_SETMAXTIPWIDTH, 0, 320);
+    SendMessageW(tipHwnd_, TTM_SETDELAYTIME, TTDT_INITIAL, 120);
+    SendMessageW(tipHwnd_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 12000);
+}
+
+void NativeTooltip::UpdateText(HWND owner, std::wstring_view tipText) {
+    if (!tipHwnd_ || !owner) return;
+    if (currentText_ == tipText) return;
+    currentText_.assign(tipText);
+
+    TOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V1_SIZE;
+    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+    ti.hwnd = owner;
+    ti.uId = reinterpret_cast<UINT_PTR>(owner);
+    ti.lpszText = currentText_.empty() ? nullptr : currentText_.data();
+
+    if (!registered_) {
+        SendMessageW(tipHwnd_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        registered_ = true;
+    } else {
+        SendMessageW(tipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    SendMessageW(tipHwnd_, TTM_ACTIVATE, currentText_.empty() ? FALSE : TRUE, 0);
+}
+
+void NativeTooltip::Hide() noexcept {
+    if (tipHwnd_) {
+        SendMessageW(tipHwnd_, TTM_POP, 0, 0);
+    }
+}
+
+} // namespace luqri
