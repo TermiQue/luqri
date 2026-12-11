@@ -113,6 +113,8 @@ struct ScreenCapture::OverlayWindow {
     ComPtr<IDWriteFactory> dwriteFactory;
     ComPtr<ID2D1DCRenderTarget> renderTarget;
     ComPtr<IDWriteTextFormat> hintFormat;
+    float hintPillW = 0.0f;
+    float hintPillH = 0.0f;
 
     ~OverlayWindow() {
         if (hwnd) {
@@ -156,15 +158,28 @@ struct ScreenCapture::OverlayWindow {
         if (FAILED(renderTarget->BindDC(memDc, &rc))) return false;
 
         if (hasHint && dwriteFactory) {
+            static constexpr wchar_t kHintText[] = L"拖动框选文字   ·   Esc 取消";
             float fontPx = static_cast<float>(13.0 * dpiScale);
             dwriteFactory->CreateTextFormat(
                 L"Microsoft YaHei UI", nullptr,
                 DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                 fontPx, L"zh-CN", &hintFormat);
             if (hintFormat) {
+                ComPtr<IDWriteTextLayout> layout;
+                if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                        kHintText, static_cast<UINT32>(std::wcslen(kHintText)),
+                        hintFormat.Get(), 1000.0f, 200.0f, &layout)) && layout) {
+                    DWRITE_TEXT_METRICS m{};
+                    if (SUCCEEDED(layout->GetMetrics(&m))) {
+                        hintPillW = std::ceil(m.widthIncludingTrailingWhitespace) + static_cast<float>(28.0 * dpiScale);
+                        hintPillH = std::ceil(m.height) + static_cast<float>(16.0 * dpiScale);
+                    }
+                }
                 hintFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 hintFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
+            if (hintPillW <= 0.0f) hintPillW = static_cast<float>(210.0 * dpiScale);
+            if (hintPillH <= 0.0f) hintPillH = static_cast<float>(34.0 * dpiScale);
         }
         return true;
     }
@@ -210,8 +225,8 @@ struct ScreenCapture::OverlayWindow {
             renderTarget->FillRectangle(D2D1::RectF(0, 0, fw, fh), shadeBrush.Get());
 
             if (hasHint && hintFormat) {
-                float pillW = static_cast<float>(196.0 * dpiScale);
-                float pillH = static_cast<float>(34.0 * dpiScale);
+                float pillW = hintPillW;
+                float pillH = hintPillH;
                 float pillX = (fw - pillW) * 0.5f;
                 float pillY = static_cast<float>(54.0 * dpiScale);
                 float inflate = static_cast<float>(10.0 * dpiScale);

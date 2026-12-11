@@ -1,7 +1,10 @@
 #include "resident_app.hpp"
+#include "d2d_ui.hpp"
 #include "resources.hpp"
 
+#include <d2d1.h>
 #include <shellapi.h>
+#include <wincodec.h>
 
 namespace luqri {
 
@@ -79,6 +82,7 @@ ResidentApp::~ResidentApp() {
     shortcuts_.reset();
     CloseFrontendSession(true);
     RemoveTrayIcon();
+    DestroyTrayMenuBitmaps();
 
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
@@ -139,9 +143,169 @@ void ResidentApp::RemoveTrayIcon() noexcept {
     trayAdded_ = false;
 }
 
+void ResidentApp::DestroyTrayMenuBitmaps() noexcept {
+    if (textMenuBmp_) {
+        DeleteObject(textMenuBmp_);
+        textMenuBmp_ = nullptr;
+    }
+    if (ocrMenuBmp_) {
+        DeleteObject(ocrMenuBmp_);
+        ocrMenuBmp_ = nullptr;
+    }
+    menuBmpPx_ = 0;
+}
+
+void ResidentApp::EnsureTrayMenuBitmaps(bool darkTheme) noexcept {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    UINT dpiX = 96, dpiY = 96;
+    if (mon) {
+        using FnGetDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        static auto getDpi = shcore ? reinterpret_cast<FnGetDpi>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+        if (getDpi) getDpi(mon, 0, &dpiX, &dpiY);
+    }
+    int px = std::max(16, static_cast<int>(std::lround(16.0 * std::max(96u, dpiX) / 96.0)));
+
+    if (textMenuBmp_ && ocrMenuBmp_ && menuBmpPx_ == px && menuBmpDark_ == darkTheme) {
+        return;
+    }
+    DestroyTrayMenuBitmaps();
+    menuBmpPx_ = px;
+    menuBmpDark_ = darkTheme;
+
+    auto createDib = [&](int size, void** outBits) -> HBITMAP {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        HDC screenDc = GetDC(nullptr);
+        HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, outBits, nullptr, 0);
+        if (screenDc) ReleaseDC(nullptr, screenDc);
+        return dib;
+    };
+
+    // 1. Luqri app icon bitmap (16x16 scaled) for Translate & ScreenshotTranslate
+    {
+        HICON hIcon = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_LUQRI_APP),
+            IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
+        if (hIcon) {
+            ComPtr<IWICImagingFactory> wic;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&wic))) && wic) {
+                ComPtr<IWICBitmap> wicBmp;
+                ComPtr<IWICFormatConverter> conv;
+                if (SUCCEEDED(wic->CreateBitmapFromHICON(hIcon, &wicBmp)) && wicBmp &&
+                    SUCCEEDED(wic->CreateFormatConverter(&conv)) && conv &&
+                    SUCCEEDED(conv->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                               WICBitmapDitherTypeNone, nullptr, 0.0,
+                                               WICBitmapPaletteTypeCustom))) {
+                    void* bits = nullptr;
+                    HBITMAP dib = createDib(px, &bits);
+                    if (dib && bits) {
+                        UINT stride = static_cast<UINT>(px * 4);
+                        if (SUCCEEDED(conv->CopyPixels(nullptr, stride, stride * static_cast<UINT>(px),
+                                                       static_cast<BYTE*>(bits)))) {
+                            textMenuBmp_ = dib;
+                        } else {
+                            DeleteObject(dib);
+                        }
+                    }
+                }
+            }
+            DestroyIcon(hIcon);
+        }
+    }
+
+    // 2. scan-text vector icon bitmap (16x16 scaled) for OCR Recognize (matching ResidentApp.cs)
+    {
+        void* bits = nullptr;
+        HBITMAP dib = createDib(px, &bits);
+        if (dib && bits) {
+            HDC screenDc = GetDC(nullptr);
+            HDC memDc = CreateCompatibleDC(screenDc);
+            if (screenDc) ReleaseDC(nullptr, screenDc);
+            if (memDc) {
+                HGDIOBJ old = SelectObject(memDc, dib);
+                ComPtr<ID2D1Factory> d2d;
+                if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&d2d))) && d2d) {
+                    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                        96.0f, 96.0f);
+                    ComPtr<ID2D1DCRenderTarget> rt;
+                    RECT rc{0, 0, px, px};
+                    if (SUCCEEDED(d2d->CreateDCRenderTarget(&props, &rt)) && rt &&
+                        SUCCEEDED(rt->BindDC(memDc, &rc))) {
+                        rt->BeginDraw();
+                        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+                        float s = static_cast<float>(px) / 24.0f;
+                        rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s));
+
+                        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                            D2D1_LINE_JOIN_ROUND);
+                        ComPtr<ID2D1StrokeStyle> st;
+                        d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+
+                        ComPtr<ID2D1SolidColorBrush> br;
+                        D2D1_COLOR_F col = darkTheme
+                            ? ColorFromHex(0xD0D0D0)
+                            : ColorFromHex(0x696969); // DimGray
+                        rt->CreateSolidColorBrush(col, &br);
+
+                        auto drawPoly = [&](std::initializer_list<D2D1_POINT_2F> pts) {
+                            if (pts.size() < 2 || !br) return;
+                            ComPtr<ID2D1PathGeometry> path;
+                            if (FAILED(d2d->CreatePathGeometry(&path)) || !path) return;
+                            ComPtr<ID2D1GeometrySink> sink;
+                            if (FAILED(path->Open(&sink)) || !sink) return;
+                            auto it = pts.begin();
+                            sink->BeginFigure(*it, D2D1_FIGURE_BEGIN_HOLLOW);
+                            for (++it; it != pts.end(); ++it) sink->AddLine(*it);
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->Close();
+                            rt->DrawGeometry(path.Get(), br.Get(), 1.85f, st.Get());
+                        };
+
+                        drawPoly({{3, 7}, {3, 4}, {4, 3}, {7, 3}});
+                        drawPoly({{17, 3}, {20, 3}, {21, 4}, {21, 7}});
+                        drawPoly({{21, 17}, {21, 20}, {20, 21}, {17, 21}});
+                        drawPoly({{7, 21}, {4, 21}, {3, 20}, {3, 17}});
+                        if (br) {
+                            rt->DrawLine({7, 8},  {15, 8},  br.Get(), 1.85f, st.Get());
+                            rt->DrawLine({7, 12}, {17, 12}, br.Get(), 1.85f, st.Get());
+                            rt->DrawLine({7, 16}, {13, 16}, br.Get(), 1.85f, st.Get());
+                        }
+                        if (SUCCEEDED(rt->EndDraw())) {
+                            ocrMenuBmp_ = dib;
+                            dib = nullptr;
+                        }
+                    }
+                }
+                SelectObject(memDc, old);
+                DeleteDC(memDc);
+            }
+            if (dib) DeleteObject(dib);
+        }
+    }
+}
+
 void ResidentApp::ShowTrayContextMenu() noexcept {
     if (!hwnd_) return;
+    HWND currentFg = GetForegroundWindow();
+    if (currentFg && currentFg != hwnd_) {
+        trayForeground_ = currentFg;
+    }
+
     preferences_ = Preferences::Load();
+    ThemePalette pal = ThemePalette::Detect();
+    EnsureTrayMenuBitmaps(pal.dark);
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -149,8 +313,21 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     auto appendCmdItem = [&](UINT menuId, Command cmdId) {
         const CommandInfo* info = CommandInfo::Find(cmdId);
         if (!info) return;
-        std::wstring text = ToWide(info->title) + L"\t" + preferences_.Binding(*info).ToWide();
+        bool unavail = shortcuts_ && shortcuts_->IsUnavailable(cmdId);
+        std::wstring text = ToWide(info->title);
+        if (!unavail) {
+            text += L"\t" + preferences_.Binding(*info).ToWide();
+        }
         AppendMenuW(menu, MF_STRING, menuId, text.c_str());
+
+        HBITMAP bmp = (cmdId == Command::Recognize) ? ocrMenuBmp_ : textMenuBmp_;
+        if (bmp) {
+            MENUITEMINFOW mii{};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_BITMAP;
+            mii.hbmpItem = bmp;
+            SetMenuItemInfoW(menu, menuId, FALSE, &mii);
+        }
     };
 
     appendCmdItem(kMenuIdTranslate, Command::Translate);
@@ -169,14 +346,26 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
+    auto restorePrevForeground = [&]() -> HWND {
+        if (trayForeground_ && IsWindow(trayForeground_)) {
+            SetForegroundWindow(trayForeground_);
+            return trayForeground_;
+        }
+        return nullptr;
+    };
+
     switch (chosen) {
-        case kMenuIdTranslate:
-            DispatchCommandToFrontend(Command::Translate, pt, std::nullopt);
+        case kMenuIdTranslate: {
+            HWND prevFg = restorePrevForeground();
+            TriggerCommandForWindow(Command::Translate, prevFg, pt);
             break;
+        }
         case kMenuIdRecognize:
+            restorePrevForeground();
             DispatchCommandToFrontend(Command::Recognize, pt, std::nullopt);
             break;
         case kMenuIdScreenshotTranslate:
+            restorePrevForeground();
             DispatchCommandToFrontend(Command::ScreenshotTranslate, pt, std::nullopt);
             break;
         case kMenuIdSettings:
@@ -240,7 +429,10 @@ void ResidentApp::OnShortcutTriggered(Command cmd) {
     POINT cursorPt{};
     GetCursorPos(&cursorPt);
     HWND fgWnd = GetForegroundWindow();
+    TriggerCommandForWindow(cmd, fgWnd, cursorPt);
+}
 
+void ResidentApp::TriggerCommandForWindow(Command cmd, HWND fgWnd, POINT cursorPt) {
     DWORD fgPid = 0;
     if (fgWnd) {
         GetWindowThreadProcessId(fgWnd, &fgPid);
@@ -271,6 +463,9 @@ void ResidentApp::OnShortcutTriggered(Command cmd) {
             } catch (...) {}
 
             if (token.IsCancelled()) return;
+            if (GetForegroundWindow() != fgWnd) {
+                selected.reset();
+            }
 
             auto* payload = new PendingCommandDispatch();
             payload->command = Command::Translate;
@@ -472,6 +667,7 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
             reply.id = msg.id;
 
             if (shortcuts_ && msg.binding.has_value()) {
+                shortcuts_->Resume();
                 if (const auto* cmdInfo = CommandInfo::Find(msg.command)) {
                     std::string err = shortcuts_->Change(*cmdInfo, *msg.binding);
                     if (!err.empty()) reply.error = err;
@@ -652,6 +848,11 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     switch (msg) {
         case WM_APP_TRAY_ICON:
+            if (lParam == WM_RBUTTONDOWN) {
+                HWND fg = GetForegroundWindow();
+                if (fg && fg != hwnd) self->trayForeground_ = fg;
+                return 0;
+            }
             if (lParam == WM_LBUTTONUP) {
                 self->OpenSettings();
                 return 0;

@@ -13,17 +13,17 @@ public:
     TranslationWindow(std::shared_ptr<WindowSession> session,
                       std::function<Preferences()> getPreferences,
                       std::function<void()> onOpenSettings,
+                      std::function<void()> onHideAllWindows,
                       std::function<void()> onQuitApp);
     ~TranslationWindow();
 
     TranslationWindow(const TranslationWindow&) = delete;
     TranslationWindow& operator=(const TranslationWindow&) = delete;
 
-    // Show floating window near cursor/saved position.
+    // Show floating window near cursor/anchor.
     // - If initialText has non-whitespace text: populate source editor; if autoTranslate is true, start translating.
-    // - If initialText is empty and checkClipboardFallback is true: try clipboard; if non-empty, populate & translate;
-    //   if clipboard is empty too, show empty-clipboard hint card.
-    void PresentText(std::string_view initialText, bool autoTranslate, bool checkClipboardFallback,
+    // - If initialText is empty: open clean empty editor (unless checkClipboardFallback is explicitly requested).
+    void PresentText(std::string_view initialText, bool autoTranslate, bool checkClipboardFallback = false,
                      std::optional<POINT> anchorPt = std::nullopt);
 
     // Show floating window in "正在识别文字" sweep state while async OCR runs.
@@ -41,25 +41,34 @@ public:
     [[nodiscard]] HWND Handle() const noexcept { return hwnd_; }
 
 private:
+    enum class CardStatus : int {
+        Idle = 0,
+        Translating = 1,
+        Translated = 2,
+        Failed = 3
+    };
+
     struct ResultCard {
         SupplierConfig supplier;
         bool expanded = true;
-        bool loading = false;
+        CardStatus status = CardStatus::Idle;
+        bool copied = false;
         std::wstring translatedText;
         std::wstring errorText;
         std::string targetLangCode;
 
         D2D1_RECT_F cardBounds{};
         D2D1_RECT_F headerBounds{};
-        D2D1_RECT_F textBounds{};
+        D2D1_RECT_F textViewportBounds{};
         D2D1_RECT_F speakBtnBounds{};
         D2D1_RECT_F copyBtnBounds{};
 
         ComPtr<IDWriteTextLayout> textLayout;
         float textHeightDip = 0.0f;
+        float innerScrollY = 0.0f;
+        uint64_t innerScrollbarUntilTick = 0;
         size_t selAnchor = 0;
         size_t selCaret = 0;
-        uint64_t copiedUntilTick = 0;
     };
 
     struct AsyncResultPayload {
@@ -74,24 +83,28 @@ private:
     void EnsureRichEdit();
     void ApplyThemeAndFonts();
     void UpdateRichEditBounds();
+    void SyncCardsWithPreferences(bool restoreExpansion = false);
+    void ClearCardResults();
     void RecalculateLayoutAndResize(bool allowShrink = true);
     void PositionForShow(std::optional<POINT> anchorPt);
     void KeepOnScreen();
 
     std::wstring GetSourceWideText() const;
     void SetSourceWideText(std::wstring_view text, bool selectAll = false);
-    void MeasureRichEditDesiredHeight();
+    void MeasureRichEditIntrinsicHeight();
+    void OnSourceTextEdited();
 
     void CancelActiveRequests();
     void SubmitTranslation();
-    void PasteAndTranslate();
+    void TranslateClipboard();
+    void OpenSettingsAndDismiss();
     void SetPinned(bool pinned);
-    void ShowNotice(std::wstring message, uint64_t durationMs = 3500);
+    void SetNotice(std::wstring message);
 
     // Offline SAPI5 TTS
     void SpeakText(std::string_view slotId, std::wstring_view text, std::string_view langHint);
     void StopSpeech() noexcept;
-    bool EnsureVoiceForLanguage(bool chinese);
+    bool EnsureVoiceForLanguage(bool chinese, std::wstring_view preferredLocale);
     void OnSpeechEvent() noexcept;
 
     // Rendering & interaction
@@ -104,6 +117,7 @@ private:
     void OnMouseWheel(int delta, float dipX, float dipY);
     bool HandleKeyShortcut(UINT vk, bool ctrl, bool shift);
 
+    const std::wstring& CardDisplayText(const ResultCard& card) const noexcept;
     size_t HitTestCardText(const ResultCard& card, float dipX, float dipY) const;
     bool CopySelectedResultText() const;
 
@@ -114,6 +128,7 @@ private:
     std::shared_ptr<WindowSession> session_;
     std::function<Preferences()> getPreferences_;
     std::function<void()> onOpenSettings_;
+    std::function<void()> onHideAllWindows_;
     std::function<void()> onQuitApp_;
 
     HWND hwnd_ = nullptr;
@@ -122,8 +137,10 @@ private:
     D2DRenderer renderer_;
     NativeTooltip tooltip_;
     ThemePalette palette_;
+    bool hasDwmBorder_ = false;
 
     bool pinned_ = false;
+    bool tookFocus_ = false;
     bool hasPlacedOnce_ = false;
     bool richEditFocused_ = false;
     bool suppressRichNotify_ = false;
@@ -131,15 +148,17 @@ private:
     bool loadingInput_ = false;
     int inputSequence_ = 0;
 
+    bool hasSourceText_ = false;
+    bool hasCharacters_ = false;
+    bool sourceCopied_ = false;
     bool emptyClipboardHint_ = false;
-    bool missingSuppliersHint_ = false;
-    std::wstring inlineNotice_;
-    uint64_t noticeUntilTick_ = 0;
+    std::wstring inputError_;
+    std::wstring noticeText_;
 
-    uint64_t sourceCopiedUntilTick_ = 0;
-    float richDesiredHeightDip_ = 64.0f;
+    float richIntrinsicHeightDip_ = 72.0f;
 
     uint64_t requestGeneration_ = 0;
+    size_t pendingProviderCount_ = 0;
     std::shared_ptr<CancellationSource> activeCancel_;
     std::vector<std::string> activeRequestIds_;
     std::vector<ResultCard> cards_;
@@ -157,8 +176,11 @@ private:
     D2D1_RECT_F srcPasteBtnBounds_{};
     D2D1_RECT_F translateBtnBounds_{};
 
-    D2D1_RECT_F hintCardBounds_{};
+    D2D1_RECT_F noticeBounds_{};
+    D2D1_RECT_F clipboardHintBounds_{};
+    D2D1_RECT_F disabledCardBounds_{};
     D2D1_RECT_F openSettingsBtnBounds_{};
+
     D2D1_RECT_F resultsViewport_{};
     float resultsContentHeight_ = 0.0f;
     float resultsScrollY_ = 0.0f;

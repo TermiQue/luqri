@@ -44,6 +44,25 @@ bool FrontendApp::InitMessageWindow() {
     return msgHwnd_ != nullptr;
 }
 
+void FrontendApp::HideAllWindows() {
+    screenCapture_.Cancel();
+    ToastOverlay::CloseActive();
+    PopupMenu::DismissActive();
+    if (translationWindow_) translationWindow_->Dismiss();
+    if (settingsWindow_) settingsWindow_->Dismiss();
+    CheckIdle();
+}
+
+void FrontendApp::QuitApplication() {
+    if (session_) {
+        WindowMessage quitMsg;
+        quitMsg.action = WindowAction::Quit;
+        session_->TrySend(quitMsg);
+    }
+    shuttingDown_ = true;
+    PostQuitMessage(0);
+}
+
 SettingsWindow& FrontendApp::EnsureSettingsWindow() {
     if (!settingsWindow_) {
         settingsWindow_ = std::make_unique<SettingsWindow>(
@@ -59,7 +78,9 @@ SettingsWindow& FrontendApp::EnsureSettingsWindow() {
                         translationWindow_->RefreshPreferences();
                     }
                 }
-            });
+            },
+            [this]() { HideAllWindows(); },
+            [this]() { QuitApplication(); });
     }
     return *settingsWindow_;
 }
@@ -73,15 +94,8 @@ TranslationWindow& FrontendApp::EnsureTranslationWindow() {
                 busyGraceUntilTick_ = TickMs() + 2000;
                 EnsureSettingsWindow().Present();
             },
-            [this]() {
-                if (session_) {
-                    WindowMessage quitMsg;
-                    quitMsg.action = WindowAction::Quit;
-                    session_->TrySend(quitMsg);
-                }
-                shuttingDown_ = true;
-                PostQuitMessage(0);
-            });
+            [this]() { HideAllWindows(); },
+            [this]() { QuitApplication(); });
     }
     return *translationWindow_;
 }
@@ -167,12 +181,15 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
 }
 
 void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::string> selectedText) {
+    screenCapture_.Cancel();
+    ToastOverlay::CloseActive();
+
     if (cmd == Command::Translate) {
         auto& trWin = EnsureTranslationWindow();
         if (selectedText.has_value() && HasNonWhitespace(*selectedText)) {
             trWin.PresentText(*selectedText, true, false, anchor);
         } else {
-            trWin.PresentText("", true, true, anchor);
+            trWin.PresentText("", false, false, anchor);
         }
         return;
     }
@@ -183,36 +200,15 @@ void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::s
 }
 
 void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
+    (void)anchor;
     if (screenCapture_.IsSelecting()) return;
 
-    auto activeOcr = preferences_.ActiveOcrProvider();
-    if (!activeOcr.has_value()) {
-        ToastOverlay::Show(L"请先在「供应商」中添加火山引擎或阿里云以使用 OCR",
-                           anchor, ThemePalette::Detect(), 3800);
-        EnsureSettingsWindow().Present(SettingsWindow::Section::Suppliers);
-        return;
+    if (translationWindow_) {
+        translationWindow_->Dismiss();
     }
 
-    CloudProvider ocrProvider = *activeOcr;
-    if (!Preferences::HasStoredCredentials(ocrProvider)) {
-        std::wstring msg = L"请先配置" + ToWide(CloudProviderName(ocrProvider)) + L"的访问密钥";
-        ToastOverlay::Show(msg, anchor, ThemePalette::Detect(), 3800);
-        EnsureSettingsWindow().Present(SettingsWindow::Section::Suppliers);
-        return;
-    }
-
-    bool hidTranslationForCapture = false;
-    if (translationWindow_ && translationWindow_->IsVisible()) {
-        SetWindowCloaked(translationWindow_->Handle(), true);
-        hidTranslationForCapture = true;
-    }
-
-    auto region = screenCapture_.SelectRegion(cmd == Command::Recognize);
-
-    if (hidTranslationForCapture && translationWindow_ && translationWindow_->Handle()) {
-        SetWindowCloaked(translationWindow_->Handle(), false);
-    }
-
+    bool isTranslate = (cmd == Command::ScreenshotTranslate);
+    auto region = screenCapture_.SelectRegion(!isTranslate);
     if (!region.has_value()) {
         busyGraceUntilTick_ = TickMs() + 600;
         return;
@@ -222,20 +218,46 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     try {
         bitmap = ScreenCapture::Capture(*region);
     } catch (const std::exception& ex) {
-        ToastOverlay::Show(ToWide(ex.what()), region->anchor, ThemePalette::Detect(), 3600);
+        if (isTranslate) {
+            int seq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
+            EnsureTranslationWindow().CompleteLoadingInput(seq, "", false, ex.what());
+        } else {
+            ToastOverlay::Show(ToWide(ex.what()), region->anchor, ThemePalette::Detect(), 4000);
+            busyGraceUntilTick_ = TickMs() + 4300;
+        }
         return;
     }
 
     if (bitmap.Empty()) {
-        ToastOverlay::Show(L"未能截取所选屏幕区域。", region->anchor, ThemePalette::Detect(), 3200);
+        const char* err = "无法截取选区，请重新框选。";
+        if (isTranslate) {
+            int seq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
+            EnsureTranslationWindow().CompleteLoadingInput(seq, "", false, err);
+        } else {
+            ToastOverlay::Show(ToWide(err), region->anchor, ThemePalette::Detect(), 4000);
+            busyGraceUntilTick_ = TickMs() + 4300;
+        }
         return;
     }
 
+    auto activeOcr = preferences_.ActiveOcrProvider();
+    if (!activeOcr.has_value()) {
+        const char* err = "请先在设置中添加火山引擎或阿里云以使用 OCR。";
+        if (isTranslate) {
+            int seq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
+            EnsureTranslationWindow().CompleteLoadingInput(seq, "", false, err);
+        } else {
+            ToastOverlay::Show(ToWide(err), region->anchor, ThemePalette::Detect(), 4000);
+            busyGraceUntilTick_ = TickMs() + 4300;
+        }
+        return;
+    }
+
+    CloudProvider ocrProvider = *activeOcr;
     int loadingSeq = 0;
-    if (cmd == Command::ScreenshotTranslate) {
+    if (isTranslate) {
         loadingSeq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
     } else {
-        ToastOverlay::Show(L"正在识别文字…", region->anchor, ThemePalette::Detect(), 15000);
         busyGraceUntilTick_ = TickMs() + 16000;
     }
 
@@ -295,25 +317,24 @@ void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
         if (!payload.errorText.empty()) {
             translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, payload.errorText);
         } else if (!HasNonWhitespace(payload.recognizedText)) {
-            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, "未在所选区域识别出文字。");
+            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, "OCR 未返回文字。");
         } else {
             translationWindow_->CompleteLoadingInput(payload.loadingSequence, payload.recognizedText, true);
         }
         return;
     }
 
-    // Command::Recognize (copy directly to clipboard + non-activating toast)
+    // Command::Recognize (silent copy to clipboard on success; non-activating toast only on error)
     ThemePalette pal = ThemePalette::Detect();
     if (!payload.errorText.empty()) {
-        ToastOverlay::Show(ToWide(payload.errorText), payload.anchor, pal, 4200);
-        busyGraceUntilTick_ = TickMs() + 4500;
+        ToastOverlay::Show(ToWide(payload.errorText), payload.anchor, pal, 4000);
+        busyGraceUntilTick_ = TickMs() + 4300;
     } else if (!HasNonWhitespace(payload.recognizedText)) {
-        ToastOverlay::Show(L"未识别出文字", payload.anchor, pal, 2800);
-        busyGraceUntilTick_ = TickMs() + 3100;
+        ToastOverlay::Show(L"OCR 未返回文字。", payload.anchor, pal, 4000);
+        busyGraceUntilTick_ = TickMs() + 4300;
     } else {
         WriteClipboardText(msgHwnd_, ToWide(payload.recognizedText));
-        ToastOverlay::Show(L"已复制识别结果到剪贴板", payload.anchor, pal, 2400);
-        busyGraceUntilTick_ = TickMs() + 2700;
+        busyGraceUntilTick_ = TickMs() + 300;
     }
 }
 

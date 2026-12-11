@@ -14,14 +14,17 @@ public:
         Suppliers   = 2,
         Shortcuts   = 3,
         Permissions = 4,
-        About       = 5,
-        Count       = 6
+        RunningMode = 5,
+        About       = 6,
+        Count       = 7
     };
 
     SettingsWindow(std::shared_ptr<WindowSession> session,
                    Preferences initialPreferences,
                    std::vector<Command> initialUnavailable,
-                   std::function<void(const Preferences&)> onPreferencesChanged);
+                   std::function<void(const Preferences&)> onPreferencesChanged,
+                   std::function<void()> onHideAllWindows = nullptr,
+                   std::function<void()> onQuitApp = nullptr);
     ~SettingsWindow();
 
     SettingsWindow(const SettingsWindow&) = delete;
@@ -70,6 +73,7 @@ private:
         ControlKind kind = ControlKind::None;
         D2D1_RECT_F rect{};
         bool scrollable = true;
+        bool enabled = true;
         int index = 0;
         std::string strId;
         std::wstring url;
@@ -77,32 +81,35 @@ private:
     };
 
     struct UsageSlotState {
-        bool loading = false;
-        bool hasData = false;
-        double used = 0.0;
+        bool querying = false;
+        bool liveAttempted = false;
+        uint64_t version = 0;
         double limit = 1.0;
-        std::optional<int64_t> checkedAt;
-        std::string note;
-        std::string error;
+        std::optional<double> used;
+        std::wstring status;
     };
 
     struct AsyncUsagePayload {
         int slotIndex = 0;
-        bool hasSnapshot = false;
-        double used = 0.0;
-        std::optional<int64_t> checkedAt;
-        std::string note;
-        std::string error;
+        uint64_t version = 0;
+        bool liveAttempt = false;
+        std::optional<double> used;
+        std::wstring status;
     };
 
     struct AsyncShortcutPayload {
         uint64_t seq = 0;
+        bool isRestore = false;
+        Command command = Command::Translate;
+        Shortcut shortcut{};
+        std::string error;
         std::vector<Command> unavailable;
     };
 
     bool EnsureWindow();
     void ApplyThemeAndBackdrop();
     void SaveAndNotify();
+    void ReadStartupSetting();
 
     // Layout & rendering
     void BuildLayout();
@@ -118,6 +125,7 @@ private:
     // Supplier inline editor
     void ToggleExpandSupplier(const std::string& supplierId);
     void LoadEditorForSupplier(const SupplierConfig& sup);
+    bool CanSaveExpandedSupplier(const SupplierConfig& sup) const;
     void SaveExpandedSupplier();
     void ClearExpandedSupplierSecrets();
     void DeleteSupplier(const std::string& supplierId);
@@ -130,9 +138,11 @@ private:
 
     // Async cloud quota querying
     static int UsageSlotIndex(CloudProvider provider, bool ocr) noexcept;
-    void RefreshUsageRings(bool cachedOnly);
-    void RequestSingleUsage(CloudProvider provider, bool ocr, bool cached);
-    std::wstring FormatUsageTooltip(CloudProvider provider, bool ocr) const;
+    static std::pair<CloudProvider, bool> SlotToProviderAndMode(int slot) noexcept;
+    void RefreshVisibleUsageRings();
+    void RequestUsage(CloudProvider provider, bool ocr, bool requested);
+    void InvalidateProviderUsage(CloudProvider provider);
+    std::wstring FormatUsagePopoverText(int slot) const;
 
     // Shortcut recorder
     void BeginShortcutRecording(Command cmd);
@@ -157,6 +167,8 @@ private:
     Preferences preferences_;
     std::vector<Command> unavailableCommands_;
     std::function<void(const Preferences&)> onPreferencesChanged_;
+    std::function<void()> onHideAllWindows_;
+    std::function<void()> onQuitApp_;
 
     HWND hwnd_ = nullptr;
     D2DRenderer renderer_;
@@ -164,6 +176,7 @@ private:
     ThemePalette palette_;
     bool frostedActive_ = false;
     bool startupEnabled_ = false;
+    std::wstring startupStatus_;
 
     float winWidthDip_ = 780.0f;
     float winHeightDip_ = 590.0f;
@@ -191,19 +204,21 @@ private:
     bool editorAllowKeyless_ = false;
     std::wstring editorFeedback_;
     bool editorFeedbackIsError_ = false;
-    uint64_t editorFeedbackUntilTick_ = 0;
     uint64_t caretBlinkResetTick_ = 0;
 
     // Quota usage slots: 0=VolcTrans, 1=AliTrans, 2=VolcOcr, 3=AliOcr
+    std::string billingMonth_;
     std::array<UsageSlotState, 4> usageSlots_{};
 
     // Shortcut recorder state
     std::optional<Command> recordingCommand_;
+    bool changingShortcuts_ = false;
     uint32_t recPeakMods_ = 0;
     bool recSawNonModifier_ = false;
     std::optional<Shortcut> recPendingShortcut_;
     uint64_t recLastReleaseTick_ = 0;
     std::wstring recPromptOverride_;
+    std::wstring shortcutStatus_;
     uint64_t shortcutReqSeq_ = 0;
 
     // Hit regions & interaction state

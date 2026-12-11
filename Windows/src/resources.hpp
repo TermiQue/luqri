@@ -26,5 +26,6 @@
 #define IDR_SVG_TV                 222
 #define IDR_SVG_VOLUME_2           223
 #define IDR_SVG_X                  224
+#define IDR_SVG_SETTINGS_2         225
 
 #define RT_SVG_DATA                256

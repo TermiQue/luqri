@@ -35,6 +35,8 @@ private:
     void ExecuteCommand(Command cmd, POINT anchor, std::optional<std::string> selectedText);
     void ExecuteOcrCommand(Command cmd, POINT anchor);
     void OnOcrCompleted(const OcrCompletionPayload& payload);
+    void HideAllWindows();
+    void QuitApplication();
 
     bool IsIdle() const noexcept;
     void CheckIdle() noexcept;

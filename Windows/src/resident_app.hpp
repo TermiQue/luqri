@@ -33,9 +33,12 @@ private:
     bool InitHostWindow();
     void AddTrayIcon() noexcept;
     void RemoveTrayIcon() noexcept;
+    void EnsureTrayMenuBitmaps(bool darkTheme) noexcept;
+    void DestroyTrayMenuBitmaps() noexcept;
     void ShowTrayContextMenu() noexcept;
 
     void OnShortcutTriggered(Command cmd);
+    void TriggerCommandForWindow(Command cmd, HWND fgWnd, POINT cursorPt);
     void DispatchCommandToFrontend(Command cmd, POINT anchor, std::optional<std::string> selectedText);
     void OpenSettings();
 
@@ -63,8 +66,13 @@ private:
     std::unique_ptr<GlobalShortcuts> shortcuts_;
 
     HWND hwnd_ = nullptr;
+    HWND trayForeground_ = nullptr;
     UINT wmTaskbarCreated_ = 0;
     bool trayAdded_ = false;
+    HBITMAP textMenuBmp_ = nullptr;
+    HBITMAP ocrMenuBmp_ = nullptr;
+    int menuBmpPx_ = 0;
+    bool menuBmpDark_ = false;
 
     std::shared_ptr<WindowSession> frontendSession_;
     UniqueHandle frontendProcess_;

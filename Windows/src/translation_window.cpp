@@ -16,14 +16,15 @@ constexpr UINT WM_APP_CHECK_DEACTIVATE = WM_APP + 22;
 
 constexpr UINT_PTR kTimerAnimId = 1;
 
-constexpr float kWindowWidthDip     = 412.0f;
-constexpr float kOuterPadDip        = 12.0f;
-constexpr float kHeaderHeightDip    = 36.0f;
-constexpr float kCardRadiusDip      = 10.0f;
+constexpr float kWindowWidthDip     = 420.0f;
+constexpr float kOuterPadDip        = 11.0f;
+constexpr float kHeaderRowHeightDip = 26.0f;
+constexpr float kSectionGapDip      = 8.0f;
+constexpr float kCardRadiusDip      = 9.0f;
 constexpr float kBtnRadiusDip       = 6.0f;
-constexpr float kEditorMinHeightDip = 56.0f;
-constexpr float kEditorMaxHeightDip = 160.0f;
-constexpr float kMaxWinHeightDip    = 620.0f;
+constexpr float kSourceCardPadDip   = 7.0f;
+constexpr float kEditorMinHeightDip = 72.0f;
+constexpr float kEditorMaxHeightDip = 176.0f;
 
 void EnsureRichEditLoaded() {
     static HMODULE mod = LoadLibraryW(L"Msftedit.dll");
@@ -67,10 +68,12 @@ bool ContainsUnsupportedScriptOnly(std::wstring_view text) noexcept {
 TranslationWindow::TranslationWindow(std::shared_ptr<WindowSession> session,
                                      std::function<Preferences()> getPreferences,
                                      std::function<void()> onOpenSettings,
+                                     std::function<void()> onHideAllWindows,
                                      std::function<void()> onQuitApp)
     : session_(std::move(session)),
       getPreferences_(std::move(getPreferences)),
       onOpenSettings_(std::move(onOpenSettings)),
+      onHideAllWindows_(std::move(onHideAllWindows)),
       onQuitApp_(std::move(onQuitApp)) {
     palette_ = ThemePalette::Detect();
 }
@@ -108,15 +111,16 @@ bool TranslationWindow::EnsureWindow() {
     POINT pt{};
     GetCursorPos(&pt);
     RECT work = GetMonitorWorkArea(pt);
-    int initW = static_cast<int>(std::lround(kWindowWidthDip));
-    int initH = 200;
+    float scale = GetWindowDpiScale(nullptr);
+    int initW = static_cast<int>(std::lround(kWindowWidthDip * scale));
+    int initH = static_cast<int>(std::lround(240.0f * scale));
     int initX = work.left + ((work.right - work.left) - initW) / 2;
     int initY = work.top + ((work.bottom - work.top) - initH) / 2;
 
     hwnd_ = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         kTranslationWndClass,
-        L"Luqri",
+        L"Luqri 翻译",
         WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         initX, initY, initW, initH,
         nullptr, nullptr, hInst, this);
@@ -129,6 +133,7 @@ bool TranslationWindow::EnsureWindow() {
     EnsureRichEdit();
     ApplyThemeAndFonts();
     SetPinned(pinned_);
+    SyncCardsWithPreferences(true);
     return true;
 }
 
@@ -140,7 +145,7 @@ void TranslationWindow::EnsureRichEdit() {
         MSFTEDIT_CLASS,
         L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-        16, 48, 360, 64,
+        23, 53, 374, 72,
         hwnd_,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)),
         GetModuleHandleW(nullptr),
@@ -160,6 +165,7 @@ void TranslationWindow::EnsureRichEdit() {
 void TranslationWindow::ApplyThemeAndFonts() {
     if (!hwnd_) return;
     ApplyDwmWindowFrame(hwnd_, palette_.dark, true);
+    hasDwmBorder_ = SetDwmWindowBorderColor(hwnd_, palette_.translationOutline);
 
     float scale = GetWindowDpiScale(hwnd_);
     if (richFont_) {
@@ -206,7 +212,6 @@ std::wstring TranslationWindow::GetSourceWideText() const {
                                   reinterpret_cast<LPARAM>(buf.data()));
     if (copied < 0) copied = 0;
     buf.resize(static_cast<size_t>(copied));
-    // Strip any trailing lone CR added by RichEdit internal paragraph marker
     while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
     return buf;
 }
@@ -238,25 +243,25 @@ void TranslationWindow::SetSourceWideText(std::wstring_view text, bool selectAll
     }
 
     suppressRichNotify_ = false;
-    MeasureRichEditDesiredHeight();
+    hasCharacters_ = !copy.empty();
+    hasSourceText_ = !TrimWide(copy).empty();
+    MeasureRichEditIntrinsicHeight();
     InvalidateRect(richEdit_, nullptr, TRUE);
 }
 
-void TranslationWindow::MeasureRichEditDesiredHeight() {
-    float editorWidth = kWindowWidthDip - (kOuterPadDip * 2.0f) - 24.0f;
+void TranslationWindow::MeasureRichEditIntrinsicHeight() {
+    float editorWidth = kWindowWidthDip - (kOuterPadDip + kSourceCardPadDip + 5.0f) * 2.0f;
     std::wstring text = GetSourceWideText();
     if (text.empty()) {
-        richDesiredHeightDip_ = kEditorMinHeightDip;
+        richIntrinsicHeightDip_ = kEditorMinHeightDip;
         return;
     }
-    // Include trailing newline space if text ends with newline so caret line fits cleanly.
-    if (!text.empty() && (text.back() == L'\n' || text.back() == L'\r')) {
+    if (text.back() == L'\n' || text.back() == L'\r') {
         text.push_back(L' ');
     }
     D2D1_SIZE_F sz = renderer_.MeasureText(text, std::max(100.0f, editorWidth - 4.0f),
                                            15.0f, DWRITE_FONT_WEIGHT_NORMAL, true, false);
-    float desired = std::clamp(sz.height + 8.0f, kEditorMinHeightDip, kEditorMaxHeightDip);
-    richDesiredHeightDip_ = desired;
+    richIntrinsicHeightDip_ = std::clamp(std::ceil(sz.height) + 4.0f, kEditorMinHeightDip, kEditorMaxHeightDip);
 }
 
 void TranslationWindow::UpdateRichEditBounds() {
@@ -273,134 +278,233 @@ void TranslationWindow::UpdateRichEditBounds() {
     int h = std::max(10, static_cast<int>(std::lround((editorBounds_.bottom - editorBounds_.top) * scale)));
 
     SetWindowPos(richEdit_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    int padX = std::max(1, static_cast<int>(std::lround(3.0f * scale)));
+    int padY = std::max(1, static_cast<int>(std::lround(1.0f * scale)));
+    RECT fmtRc{padX, padY, std::max(padX + 4, w - padX), std::max(padY + 4, h - padY)};
+    SendMessageW(richEdit_, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&fmtRc));
+
     if (!IsWindowVisible(richEdit_)) {
         ShowWindow(richEdit_, SW_SHOW);
     }
+}
+
+void TranslationWindow::SyncCardsWithPreferences(bool restoreExpansion) {
+    Preferences prefs = getPreferences_ ? getPreferences_() : Preferences::CreateDefault();
+    auto suppliers = prefs.EnabledTranslationSuppliers();
+
+    std::unordered_map<std::string, ResultCard> existing;
+    for (auto& c : cards_) {
+        existing.emplace(c.supplier.id, std::move(c));
+    }
+
+    cards_.clear();
+    cards_.reserve(suppliers.size());
+    for (const auto& sup : suppliers) {
+        auto it = existing.find(sup.id);
+        if (it != existing.end()) {
+            ResultCard kept = std::move(it->second);
+            kept.supplier = sup;
+            if (restoreExpansion) kept.expanded = true;
+            cards_.push_back(std::move(kept));
+        } else {
+            ResultCard fresh;
+            fresh.supplier = sup;
+            fresh.expanded = true;
+            fresh.status = CardStatus::Idle;
+            cards_.push_back(std::move(fresh));
+        }
+    }
+
+    // Stop speech if the currently speaking card's supplier was disabled
+    if (activeSpeechSlot_.rfind("card:", 0) == 0) {
+        std::string spId = activeSpeechSlot_.substr(5);
+        bool stillPresent = false;
+        for (const auto& c : cards_) {
+            if (c.supplier.id == spId) {
+                stillPresent = true;
+                break;
+            }
+        }
+        if (!stillPresent) StopSpeech();
+    }
+}
+
+void TranslationWindow::ClearCardResults() {
+    for (auto& card : cards_) {
+        card.status = CardStatus::Idle;
+        card.copied = false;
+        card.translatedText.clear();
+        card.errorText.clear();
+        card.targetLangCode.clear();
+        card.textLayout.Reset();
+        card.textHeightDip = 0.0f;
+        card.innerScrollY = 0.0f;
+        card.innerScrollbarUntilTick = 0;
+        card.selAnchor = card.selCaret = 0;
+    }
+}
+
+const std::wstring& TranslationWindow::CardDisplayText(const ResultCard& card) const noexcept {
+    return (card.status == CardStatus::Failed) ? card.errorText : card.translatedText;
 }
 
 void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
 
     float scale = GetWindowDpiScale(hwnd_);
+    RECT curWndRc{};
+    GetWindowRect(hwnd_, &curWndRc);
+    POINT monAnchor{curWndRc.left + 20, curWndRc.top + 20};
+    RECT work = GetMonitorWorkArea(monAnchor);
+    float workHeightDip = static_cast<float>(work.bottom - work.top) / scale;
+    float availHeightDip = std::max(240.0f, workHeightDip - 16.0f);
+
     const float W = kWindowWidthDip;
     const float left = kOuterPadDip;
     const float right = W - kOuterPadDip;
     const float innerW = right - left;
 
-    // 1. Top header bar
-    headerBounds_ = D2D1::RectF(0.0f, 0.0f, W, kHeaderHeightDip);
+    // Screen-adaptive editor & per-card result maximum heights (matching TranslationWindow.xaml.cs & Views.swift)
+    int providerCount = static_cast<int>(cards_.size());
+    int expandedCount = 0;
+    if (hasSourceText_) {
+        for (const auto& c : cards_) {
+            if (c.expanded) ++expandedCount;
+        }
+    }
+    int visibleResults = std::max(1, expandedCount);
+    float noticeReserve = noticeText_.empty() ? 0.0f : 32.0f;
+    float contentBudget = availHeightDip - 110.0f - 42.0f * static_cast<float>(providerCount) -
+                          50.0f * static_cast<float>(visibleResults) - noticeReserve;
+    float editorLimit = contentBudget - 48.0f * static_cast<float>(visibleResults);
+    float dynamicEditorMax = std::max(kEditorMinHeightDip,
+                                      std::min({kEditorMaxHeightDip, availHeightDip * 0.3f, editorLimit}));
+    float editorH = loadingInput_
+                        ? kEditorMinHeightDip
+                        : std::clamp(richIntrinsicHeightDip_, kEditorMinHeightDip, dynamicEditorMax);
+    float perCardResultMaxH = std::clamp(
+        (contentBudget - editorH) / static_cast<float>(visibleResults),
+        24.0f,
+        expandedCount > 1 ? 160.0f : 220.0f);
+
+    // 1. Top header row (Padding=11 top, height=26, bottom margin=8)
+    float headerTop = kOuterPadDip;
     float btnSize = 26.0f;
-    float btnTop = (kHeaderHeightDip - btnSize) * 0.5f;
     float bx = right;
-    closeBtnBounds_ = D2D1::RectF(bx - btnSize, btnTop, bx, btnTop + btnSize);
+    closeBtnBounds_ = D2D1::RectF(bx - btnSize, headerTop, bx, headerTop + btnSize);
     bx -= (btnSize + 4.0f);
-    settingsBtnBounds_ = D2D1::RectF(bx - btnSize, btnTop, bx, btnTop + btnSize);
+    settingsBtnBounds_ = D2D1::RectF(bx - btnSize, headerTop, bx, headerTop + btnSize);
     bx -= (btnSize + 4.0f);
-    pinBtnBounds_ = D2D1::RectF(bx - btnSize, btnTop, bx, btnTop + btnSize);
+    pinBtnBounds_ = D2D1::RectF(bx - btnSize, headerTop, bx, headerTop + btnSize);
+    headerBounds_ = D2D1::RectF(0.0f, 0.0f, pinBtnBounds_.left - 4.0f, headerTop + kHeaderRowHeightDip + 4.0f);
 
     // 2. Source card
-    float y = kHeaderHeightDip + 2.0f;
-    float editorH = loadingInput_ ? kEditorMinHeightDip : richDesiredHeightDip_;
-    float actionBarH = 34.0f;
-    float srcCardH = 10.0f + editorH + 6.0f + actionBarH + 6.0f;
+    float y = headerTop + kHeaderRowHeightDip + kSectionGapDip;
+    float actionBarH = 26.0f;
+    float srcCardH = kSourceCardPadDip + 1.0f + editorH + 6.0f + actionBarH + kSourceCardPadDip;
     sourceCardBounds_ = D2D1::RectF(left, y, right, y + srcCardH);
 
-    editorBounds_ = D2D1::RectF(left + 12.0f, y + 10.0f, right - 12.0f, y + 10.0f + editorH);
+    editorBounds_ = D2D1::RectF(left + kSourceCardPadDip + 5.0f,
+                                y + kSourceCardPadDip + 1.0f,
+                                right - kSourceCardPadDip - 5.0f,
+                                y + kSourceCardPadDip + 1.0f + editorH);
 
     float abTop = editorBounds_.bottom + 6.0f;
-    float iconBtn = 28.0f;
-    float abY = abTop + (actionBarH - iconBtn) * 0.5f;
-    float ax = left + 8.0f;
-    srcSpeakBtnBounds_ = D2D1::RectF(ax, abY, ax + iconBtn, abY + iconBtn);
-    ax += iconBtn + 4.0f;
-    srcCopyBtnBounds_ = D2D1::RectF(ax, abY, ax + iconBtn, abY + iconBtn);
-    ax += iconBtn + 4.0f;
-    srcPasteBtnBounds_ = D2D1::RectF(ax, abY, ax + iconBtn, abY + iconBtn);
+    float ax = left + kSourceCardPadDip;
+    srcSpeakBtnBounds_ = D2D1::RectF(ax, abTop, ax + btnSize, abTop + btnSize);
+    ax += btnSize + 3.0f;
+    srcCopyBtnBounds_ = D2D1::RectF(ax, abTop, ax + btnSize, abTop + btnSize);
+    ax += btnSize + 3.0f;
+    srcPasteBtnBounds_ = D2D1::RectF(ax, abTop, ax + btnSize, abTop + btnSize);
 
-    float trBtnW = 58.0f;
-    float trBtnH = 26.0f;
-    float trBtnY = abTop + (actionBarH - trBtnH) * 0.5f;
-    translateBtnBounds_ = D2D1::RectF(right - 10.0f - trBtnW, trBtnY, right - 10.0f, trBtnY + trBtnH);
+    float trBtnW = 50.0f;
+    translateBtnBounds_ = D2D1::RectF(right - kSourceCardPadDip - trBtnW, abTop,
+                                      right - kSourceCardPadDip, abTop + btnSize);
 
     y = sourceCardBounds_.bottom;
 
-    // 3. Optional hint / notice / disabled-services card
-    hintCardBounds_ = D2D1::RectF(0, 0, 0, 0);
-    openSettingsBtnBounds_ = D2D1::RectF(0, 0, 0, 0);
-
-    uint64_t now = TickMs();
-    if (!inlineNotice_.empty() && now >= noticeUntilTick_) {
-        inlineNotice_.clear();
-    }
-
-    if (missingSuppliersHint_) {
-        y += 8.0f;
-        hintCardBounds_ = D2D1::RectF(left, y, right, y + 42.0f);
-        openSettingsBtnBounds_ = D2D1::RectF(right - 84.0f, y + 8.0f, right - 10.0f, y + 34.0f);
-        y = hintCardBounds_.bottom;
-    } else if (emptyClipboardHint_) {
-        y += 8.0f;
-        hintCardBounds_ = D2D1::RectF(left, y, right, y + 38.0f);
-        y = hintCardBounds_.bottom;
-    } else if (!inlineNotice_.empty()) {
-        y += 8.0f;
-        D2D1_SIZE_F nsz = renderer_.MeasureText(inlineNotice_, innerW - 24.0f, 12.5f,
+    // 3. Plain unbordered Notice text (TTS / clipboard errors)
+    noticeBounds_ = D2D1::RectF(0, 0, 0, 0);
+    if (!noticeText_.empty()) {
+        y += kSectionGapDip;
+        D2D1_SIZE_F nsz = renderer_.MeasureText(noticeText_, innerW, 12.0f,
                                                 DWRITE_FONT_WEIGHT_NORMAL, true);
-        float nh = std::max(34.0f, nsz.height + 16.0f);
-        hintCardBounds_ = D2D1::RectF(left, y, right, y + nh);
-        y = hintCardBounds_.bottom;
+        float nh = std::max(16.0f, std::ceil(nsz.height));
+        noticeBounds_ = D2D1::RectF(left, y, right, y + nh);
+        y = noticeBounds_.bottom;
     }
 
-    // 4. Dynamic supplier result cards
+    // 4. Empty clipboard hint card (shown only when editor has no text)
+    clipboardHintBounds_ = D2D1::RectF(0, 0, 0, 0);
+    if (emptyClipboardHint_ && !hasSourceText_) {
+        y += kSectionGapDip;
+        clipboardHintBounds_ = D2D1::RectF(left, y, right, y + 38.0f);
+        y = clipboardHintBounds_.bottom;
+    }
+
+    // 5. Resident Service Cards OR Disabled-Services Card
+    disabledCardBounds_ = D2D1::RectF(0, 0, 0, 0);
+    openSettingsBtnBounds_ = D2D1::RectF(0, 0, 0, 0);
     resultsContentHeight_ = 0.0f;
-    if (!cards_.empty()) {
-        y += 8.0f;
+
+    if (cards_.empty()) {
+        y += kSectionGapDip;
+        disabledCardBounds_ = D2D1::RectF(left, y, right, y + 36.0f);
+        openSettingsBtnBounds_ = D2D1::RectF(right - 70.0f, y + 5.0f, right - 10.0f, y + 31.0f);
+        y = disabledCardBounds_.bottom;
+    } else {
+        y += kSectionGapDip;
         float cy = 0.0f;
-        float textMaxW = innerW - 24.0f;
+        float textMaxW = innerW - 20.0f; // 10px horizontal result padding
 
         for (size_t i = 0; i < cards_.size(); ++i) {
             auto& card = cards_[i];
-            if (i > 0) cy += 8.0f;
+            if (i > 0) cy += kSectionGapDip;
 
             float cardTop = cy;
             float headerH = 34.0f;
             card.headerBounds = D2D1::RectF(left, cardTop, right, cardTop + headerH);
-            card.textBounds = D2D1::RectF(0, 0, 0, 0);
+            card.textViewportBounds = D2D1::RectF(0, 0, 0, 0);
             card.speakBtnBounds = D2D1::RectF(0, 0, 0, 0);
             card.copyBtnBounds = D2D1::RectF(0, 0, 0, 0);
 
+            bool showsOutput = card.expanded && hasSourceText_;
             float bodyH = 0.0f;
-            if (card.expanded) {
-                if (card.loading) {
+            if (showsOutput) {
+                float contentTop = cardTop + headerH + 9.0f; // 1px divider + 8px gap
+                if (card.status == CardStatus::Idle || card.status == CardStatus::Translating) {
                     card.textLayout.Reset();
-                    card.textBounds = D2D1::RectF(left + 12.0f, cardTop + headerH + 2.0f,
-                                                  right - 12.0f, cardTop + headerH + 28.0f);
-                    bodyH = 34.0f;
-                } else if (!card.errorText.empty()) {
-                    card.textLayout = renderer_.CreateLayout(card.errorText, textMaxW, 4000.0f,
-                                                             13.0f, DWRITE_FONT_WEIGHT_NORMAL, true);
+                    card.textHeightDip = 20.0f;
+                    card.innerScrollY = 0.0f;
+                    card.textViewportBounds = D2D1::RectF(left + 10.0f, contentTop,
+                                                          right - 10.0f, contentTop + 20.0f);
+                    bodyH = 9.0f + 20.0f + 8.0f;
+                } else {
+                    const std::wstring& bodyText = CardDisplayText(card);
+                    card.textLayout = renderer_.CreateLayout(bodyText, textMaxW, 20000.0f,
+                                                             14.0f, DWRITE_FONT_WEIGHT_NORMAL, true);
                     DWRITE_TEXT_METRICS m{};
                     if (card.textLayout) card.textLayout->GetMetrics(&m);
-                    card.textHeightDip = std::max(20.0f, m.height);
-                    card.textBounds = D2D1::RectF(left + 12.0f, cardTop + headerH + 2.0f,
-                                                  right - 12.0f, cardTop + headerH + 2.0f + card.textHeightDip);
-                    bodyH = card.textHeightDip + 12.0f;
-                } else if (!card.translatedText.empty()) {
-                    card.textLayout = renderer_.CreateLayout(card.translatedText, textMaxW, 10000.0f,
-                                                             14.5f, DWRITE_FONT_WEIGHT_NORMAL, true);
-                    DWRITE_TEXT_METRICS m{};
-                    if (card.textLayout) card.textLayout->GetMetrics(&m);
-                    card.textHeightDip = std::max(22.0f, m.height);
-                    card.textBounds = D2D1::RectF(left + 12.0f, cardTop + headerH + 2.0f,
-                                                  right - 12.0f, cardTop + headerH + 2.0f + card.textHeightDip);
+                    card.textHeightDip = std::max(20.0f, std::ceil(m.height));
+                    float viewH = std::min(card.textHeightDip, perCardResultMaxH);
+                    float maxInnerScroll = std::max(0.0f, card.textHeightDip - viewH);
+                    card.innerScrollY = std::clamp(card.innerScrollY, 0.0f, maxInnerScroll);
 
-                    float btnRowTop = card.textBounds.bottom + 6.0f;
-                    float cBtn = 26.0f;
-                    card.speakBtnBounds = D2D1::RectF(left + 8.0f, btnRowTop,
-                                                      left + 8.0f + cBtn, btnRowTop + cBtn);
-                    card.copyBtnBounds = D2D1::RectF(left + 8.0f + cBtn + 4.0f, btnRowTop,
-                                                     left + 8.0f + cBtn * 2.0f + 4.0f, btnRowTop + cBtn);
-                    bodyH = 2.0f + card.textHeightDip + 6.0f + cBtn + 6.0f;
+                    card.textViewportBounds = D2D1::RectF(left + 10.0f, contentTop,
+                                                          right - 10.0f, contentTop + viewH);
+
+                    if (card.status == CardStatus::Translated) {
+                        float btnRowTop = card.textViewportBounds.bottom + 6.0f;
+                        card.speakBtnBounds = D2D1::RectF(left + 10.0f, btnRowTop,
+                                                          left + 10.0f + btnSize, btnRowTop + btnSize);
+                        card.copyBtnBounds = D2D1::RectF(left + 10.0f + btnSize + 3.0f, btnRowTop,
+                                                         left + 10.0f + btnSize * 2.0f + 3.0f,
+                                                         btnRowTop + btnSize);
+                        bodyH = 9.0f + viewH + 6.0f + btnSize + 8.0f;
+                    } else {
+                        bodyH = 9.0f + viewH + 8.0f;
+                    }
                 }
             }
 
@@ -410,17 +514,10 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
         resultsContentHeight_ = cy;
     }
 
-    RECT curWndRc{};
-    GetWindowRect(hwnd_, &curWndRc);
-    POINT monAnchor{curWndRc.left + 20, curWndRc.top + 20};
-    RECT work = GetMonitorWorkArea(monAnchor);
-    float workHeightDip = static_cast<float>(work.bottom - work.top) / scale;
-    float maxTotalHeightDip = std::min(kMaxWinHeightDip, std::max(260.0f, workHeightDip - 40.0f));
-
-    float desiredResultsViewportH = resultsContentHeight_;
     float baseHeightWithoutResults = y + kOuterPadDip;
+    float desiredResultsViewportH = resultsContentHeight_;
     if (resultsContentHeight_ > 0.0f) {
-        float availForResults = std::max(96.0f, maxTotalHeightDip - baseHeightWithoutResults);
+        float availForResults = std::max(44.0f, availHeightDip - baseHeightWithoutResults);
         desiredResultsViewportH = std::min(resultsContentHeight_, availForResults);
         resultsViewport_ = D2D1::RectF(0.0f, y, W, y + desiredResultsViewportH);
     } else {
@@ -445,8 +542,9 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
     if (curPxW != targetPxW || curPxH != targetPxH) {
         int newX = curWndRc.left;
         int newY = curWndRc.top;
-        if (newY + targetPxH > work.bottom - 8) {
-            newY = std::max(work.top + 8, work.bottom - 8 - targetPxH);
+        int marginPx = static_cast<int>(std::lround(8.0f * scale));
+        if (newY + targetPxH > work.bottom - marginPx) {
+            newY = std::max<int>(work.top + marginPx, work.bottom - marginPx - targetPxH);
         }
         SetWindowPos(hwnd_, nullptr, newX, newY, targetPxW, targetPxH,
                      SWP_NOZORDER | SWP_NOACTIVATE);
@@ -471,6 +569,7 @@ void TranslationWindow::PositionForShow(std::optional<POINT> anchorPt) {
     }
 
     RECT work = GetMonitorWorkArea(pt);
+    RECT monBounds = GetMonitorBounds(pt);
     RECT wndRc{};
     GetWindowRect(hwnd_, &wndRc);
     int w = wndRc.right - wndRc.left;
@@ -478,8 +577,9 @@ void TranslationWindow::PositionForShow(std::optional<POINT> anchorPt) {
 
     int workW = work.right - work.left;
     int workH = work.bottom - work.top;
+    int monH = monBounds.bottom - monBounds.top;
     int x = work.left + (workW - w) / 2;
-    int y = work.top + (workH - h) / 2 - static_cast<int>(workH * 0.12f);
+    int y = work.top + (workH - h) / 2 - static_cast<int>(monH * 0.12f);
 
     x = std::clamp(x, static_cast<int>(work.left + 8), std::max(static_cast<int>(work.left + 8), static_cast<int>(work.right - w - 8)));
     y = std::clamp(y, static_cast<int>(work.top + 8), std::max(static_cast<int>(work.top + 8), static_cast<int>(work.bottom - h - 8)));
@@ -519,11 +619,14 @@ void TranslationWindow::PresentText(std::string_view initialText, bool autoTrans
     CancelActiveRequests();
     StopSpeech();
     loadingInput_ = false;
+    inputError_.clear();
+    sourceCopied_ = false;
     emptyClipboardHint_ = false;
-    missingSuppliersHint_ = false;
-    inlineNotice_.clear();
-    cards_.clear();
+    noticeText_.clear();
     resultsScrollY_ = 0.0f;
+
+    SyncCardsWithPreferences(true);
+    ClearCardResults();
 
     std::wstring wideText = TrimWide(ToWide(initialText));
     bool shouldTranslate = autoTranslate && !wideText.empty();
@@ -540,6 +643,18 @@ void TranslationWindow::PresentText(std::string_view initialText, bool autoTrans
         if (wideText.empty()) {
             emptyClipboardHint_ = true;
         }
+    }
+
+    // Pre-move onto target monitor before layout when freshly placing so DPI and work-area match anchor
+    if (!hasPlacedOnce_ && !IsVisible() && !pinned_) {
+        POINT prePt{};
+        if (anchorPt.has_value()) prePt = *anchorPt;
+        else GetCursorPos(&prePt);
+        RECT preWork = GetMonitorWorkArea(prePt);
+        SetWindowPos(hwnd_, nullptr,
+                     preWork.left + (preWork.right - preWork.left) / 2,
+                     preWork.top + (preWork.bottom - preWork.top) / 2,
+                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     SetSourceWideText(wideText, false);
@@ -571,12 +686,26 @@ int TranslationWindow::BeginLoadingInput(std::optional<POINT> anchorPt) {
     loadingInput_ = true;
     int seq = ++inputSequence_;
 
+    inputError_.clear();
+    sourceCopied_ = false;
     emptyClipboardHint_ = false;
-    missingSuppliersHint_ = false;
-    inlineNotice_.clear();
-    cards_.clear();
+    noticeText_.clear();
     resultsScrollY_ = 0.0f;
+
+    SyncCardsWithPreferences(true);
+    ClearCardResults();
     SetSourceWideText(L"", false);
+
+    if (!hasPlacedOnce_ && !IsVisible() && !pinned_) {
+        POINT prePt{};
+        if (anchorPt.has_value()) prePt = *anchorPt;
+        else GetCursorPos(&prePt);
+        RECT preWork = GetMonitorWorkArea(prePt);
+        SetWindowPos(hwnd_, nullptr,
+                     preWork.left + (preWork.right - preWork.left) / 2,
+                     preWork.top + (preWork.bottom - preWork.top) / 2,
+                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     RecalculateLayoutAndResize();
     PositionForShow(anchorPt);
@@ -593,13 +722,17 @@ void TranslationWindow::CompleteLoadingInput(int sequence, std::string_view reco
 
     loadingInput_ = false;
     if (!errorText.empty()) {
+        inputError_ = ToWide(errorText);
         SetSourceWideText(L"", false);
-        ShowNotice(ToWide(errorText), 4500);
         RecalculateLayoutAndResize();
-        if (richEdit_ && IsWindow(richEdit_)) SetFocus(richEdit_);
+        if (richEdit_ && IsWindow(richEdit_)) {
+            InvalidateRect(richEdit_, nullptr, TRUE);
+            SetFocus(richEdit_);
+        }
         return;
     }
 
+    inputError_.clear();
     std::wstring wide = TrimWide(ToWide(recognizedText));
     SetSourceWideText(wide, false);
     RecalculateLayoutAndResize();
@@ -615,10 +748,11 @@ void TranslationWindow::Dismiss() {
     CancelActiveRequests();
     StopSpeech();
     loadingInput_ = false;
+    tookFocus_ = false;
+    inputError_.clear();
+    sourceCopied_ = false;
     emptyClipboardHint_ = false;
-    missingSuppliersHint_ = false;
-    inlineNotice_.clear();
-    cards_.clear();
+    noticeText_.clear();
     resultsScrollY_ = 0.0f;
     tooltip_.Hide();
 
@@ -632,6 +766,9 @@ void TranslationWindow::Dismiss() {
     if (lightweight) {
         Destroy();
     } else {
+        SetPinned(false);
+        ClearCardResults();
+        for (auto& c : cards_) c.expanded = true;
         SetSourceWideText(L"", false);
         if (timerRunning_) {
             KillTimer(hwnd_, kTimerAnimId);
@@ -661,12 +798,26 @@ void TranslationWindow::Destroy() noexcept {
         DeleteObject(richFont_);
         richFont_ = nullptr;
     }
+    tookFocus_ = false;
     hasPlacedOnce_ = false;
 }
 
 void TranslationWindow::RefreshPreferences() {
-    if (!IsVisible()) return;
-    RecalculateLayoutAndResize();
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    if (!loadingInput_) {
+        CancelActiveRequests();
+    }
+    ClearCardResults();
+    StopSpeech();
+    SyncCardsWithPreferences(false);
+    if (IsVisible()) {
+        RecalculateLayoutAndResize();
+    }
+}
+
+void TranslationWindow::OpenSettingsAndDismiss() {
+    if (onOpenSettings_) onOpenSettings_();
+    Dismiss();
 }
 
 void TranslationWindow::SetPinned(bool pinned) {
@@ -678,16 +829,49 @@ void TranslationWindow::SetPinned(bool pinned) {
     }
 }
 
-void TranslationWindow::ShowNotice(std::wstring message, uint64_t durationMs) {
-    inlineNotice_ = std::move(message);
-    noticeUntilTick_ = TickMs() + durationMs;
-    emptyClipboardHint_ = false;
-    missingSuppliersHint_ = false;
+void TranslationWindow::SetNotice(std::wstring message) {
+    if (noticeText_ == message) return;
+    noticeText_ = std::move(message);
+    RecalculateLayoutAndResize();
+}
+
+void TranslationWindow::OnSourceTextEdited() {
+    std::wstring raw = GetSourceWideText();
+    bool nextHasChars = !raw.empty();
+    bool nextHasText = !TrimWide(raw).empty();
+
+    bool hadResultsOrWork = (pendingProviderCount_ > 0) || !inputError_.empty() || !noticeText_.empty();
+    if (!hadResultsOrWork) {
+        for (const auto& c : cards_) {
+            if (c.status != CardStatus::Idle) {
+                hadResultsOrWork = true;
+                break;
+            }
+        }
+    }
+
+    hasCharacters_ = nextHasChars;
+    hasSourceText_ = nextHasText;
+    if (hasSourceText_) emptyClipboardHint_ = false;
+
+    CancelActiveRequests();
+    inputError_.clear();
+    StopSpeech();
+    ClearCardResults();
+    sourceCopied_ = false;
+    noticeText_.clear();
+
+    MeasureRichEditIntrinsicHeight();
+    if (richEdit_ && IsWindow(richEdit_)) {
+        InvalidateRect(richEdit_, nullptr, FALSE);
+    }
+    (void)hadResultsOrWork;
     RecalculateLayoutAndResize();
 }
 
 void TranslationWindow::CancelActiveRequests() {
     ++requestGeneration_;
+    pendingProviderCount_ = 0;
     if (activeCancel_) {
         activeCancel_->Cancel();
         activeCancel_.reset();
@@ -704,25 +888,23 @@ void TranslationWindow::CancelActiveRequests() {
 }
 
 void TranslationWindow::SubmitTranslation() {
-    if (loadingInput_) return;
+    if (loadingInput_ || pendingProviderCount_ > 0) return;
 
     std::wstring wideSource = TrimWide(GetSourceWideText());
     if (wideSource.empty()) return;
 
-    CancelActiveRequests();
-    emptyClipboardHint_ = false;
-    inlineNotice_.clear();
-
-    Preferences prefs = getPreferences_ ? getPreferences_() : Preferences::CreateDefault();
-    auto suppliers = prefs.EnabledTranslationSuppliers();
-    if (suppliers.empty()) {
-        cards_.clear();
-        missingSuppliersHint_ = true;
+    SyncCardsWithPreferences(false);
+    if (cards_.empty()) {
         RecalculateLayoutAndResize();
         return;
     }
-    missingSuppliersHint_ = false;
 
+    CancelActiveRequests();
+    StopSpeech();
+    emptyClipboardHint_ = false;
+    noticeText_.clear();
+
+    Preferences prefs = getPreferences_ ? getPreferences_() : Preferences::CreateDefault();
     std::string utf8Source = ToUtf8(wideSource);
     const TranslationLanguage* srcLang = prefs.source.empty()
                                              ? nullptr
@@ -737,23 +919,13 @@ void TranslationWindow::SubmitTranslation() {
     std::string srcCode = srcLang ? srcLang->code : "";
     std::string dstCode = dstLang->code;
 
-    // Preserve previous expand/collapse state across consecutive translations
-    std::unordered_map<std::string, bool> prevExpanded;
-    for (const auto& oldCard : cards_) {
-        prevExpanded[oldCard.supplier.id] = oldCard.expanded;
-    }
-
-    cards_.clear();
-    cards_.reserve(suppliers.size());
-    for (const auto& sup : suppliers) {
-        ResultCard card;
-        card.supplier = sup;
-        auto it = prevExpanded.find(sup.id);
-        card.expanded = (it != prevExpanded.end()) ? it->second : true;
-        card.loading = true;
+    ClearCardResults();
+    for (auto& card : cards_) {
+        card.expanded = true;
+        card.status = CardStatus::Translating;
         card.targetLangCode = dstCode;
-        cards_.push_back(std::move(card));
     }
+    pendingProviderCount_ = cards_.size();
 
     resultsScrollY_ = 0.0f;
     RecalculateLayoutAndResize();
@@ -765,11 +937,11 @@ void TranslationWindow::SubmitTranslation() {
     HWND targetHwnd = hwnd_;
     auto session = session_;
 
-    for (const auto& sup : suppliers) {
-        std::string reqId = "tr-" + std::to_string(gen) + "-" + sup.id;
+    for (const auto& card : cards_) {
+        std::string supplierId = card.supplier.id;
+        std::string reqId = "tr-" + std::to_string(gen) + "-" + supplierId;
         activeRequestIds_.push_back(reqId);
 
-        std::string supplierId = sup.id;
         std::thread([session, targetHwnd, gen, reqId, supplierId, utf8Source, srcCode, dstCode, token]() {
             auto* payload = new AsyncResultPayload();
             payload->generation = gen;
@@ -798,10 +970,10 @@ void TranslationWindow::SubmitTranslation() {
                     } else if (reply.text.has_value()) {
                         payload->translatedText = TrimWide(ToWide(*reply.text));
                         if (payload->translatedText.empty()) {
-                            payload->errorText = L"服务返回了空译文。";
+                            payload->errorText = L"服务未返回译文。";
                         }
                     } else {
-                        payload->errorText = L"未收到有效译文。";
+                        payload->errorText = L"服务未返回译文。";
                     }
                 } catch (const OperationCancelledError&) {
                     delete payload;
@@ -819,25 +991,43 @@ void TranslationWindow::SubmitTranslation() {
     }
 }
 
-void TranslationWindow::PasteAndTranslate() {
+void TranslationWindow::TranslateClipboard() {
     if (loadingInput_) return;
     std::wstring clip;
-    if (!ReadClipboardText(hwnd_, clip) || TrimWide(clip).empty()) {
-        cards_.clear();
-        missingSuppliersHint_ = false;
-        inlineNotice_.clear();
-        emptyClipboardHint_ = true;
-        RecalculateLayoutAndResize();
+    if (!ReadClipboardText(hwnd_, clip)) {
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            if (!hasSourceText_) {
+                emptyClipboardHint_ = true;
+                RecalculateLayoutAndResize();
+            }
+            if (richEdit_ && IsWindow(richEdit_)) SetFocus(richEdit_);
+            return;
+        }
+        SetNotice(L"无法读取剪贴板，请重试。");
         return;
     }
 
+    std::wstring trimmed = TrimWide(clip);
+    if (trimmed.empty()) {
+        if (!hasSourceText_) {
+            emptyClipboardHint_ = true;
+            RecalculateLayoutAndResize();
+        }
+        if (richEdit_ && IsWindow(richEdit_)) SetFocus(richEdit_);
+        return;
+    }
+
+    CancelActiveRequests();
+    inputError_.clear();
+    sourceCopied_ = false;
     emptyClipboardHint_ = false;
-    SetSourceWideText(TrimWide(clip), false);
+    noticeText_.clear();
+    SetSourceWideText(trimmed, false);
     RecalculateLayoutAndResize();
     SubmitTranslation();
 }
 
-bool TranslationWindow::EnsureVoiceForLanguage(bool chinese) {
+bool TranslationWindow::EnsureVoiceForLanguage(bool chinese, std::wstring_view preferredLocale) {
     if (!voice_) {
         HRESULT hr = CoCreateInstance(__uuidof(SpVoice), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&voice_));
         if (FAILED(hr) || !voice_) return false;
@@ -852,11 +1042,14 @@ bool TranslationWindow::EnsureVoiceForLanguage(bool chinese) {
         L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices",
         SPCAT_VOICES
     };
-    const wchar_t* chineseAttrs[] = {L"Language=804", L"Language=404", L"Language=C04"};
+    const wchar_t* zhTwFirst[] = {L"Language=404", L"Language=804", L"Language=C04"};
+    const wchar_t* zhCnFirst[] = {L"Language=804", L"Language=404", L"Language=C04"};
     const wchar_t* englishAttrs[] = {L"Language=409", L"Language=809", L"Language=C09", L"Language=1009"};
 
-    auto attrs = chinese ? std::span<const wchar_t* const>(chineseAttrs)
-                         : std::span<const wchar_t* const>(englishAttrs);
+    std::span<const wchar_t* const> attrs = chinese
+        ? (preferredLocale == L"zh-TW" ? std::span<const wchar_t* const>(zhTwFirst)
+                                       : std::span<const wchar_t* const>(zhCnFirst))
+        : std::span<const wchar_t* const>(englishAttrs);
 
     for (const wchar_t* catPath : categories) {
         ComPtr<ISpObjectTokenCategory> cat;
@@ -878,36 +1071,41 @@ bool TranslationWindow::EnsureVoiceForLanguage(bool chinese) {
             }
         }
     }
-    return true;
+    return false;
 }
 
 void TranslationWindow::SpeakText(std::string_view slotId, std::wstring_view text, std::string_view langHint) {
     std::wstring trimmed = TrimWide(text);
     if (trimmed.empty()) return;
 
-    // Clicking the currently speaking button stops playback immediately.
-    if (!activeSpeechSlot_.empty() && activeSpeechSlot_ == slotId) {
-        StopSpeech();
+    bool toggleOff = (!activeSpeechSlot_.empty() && activeSpeechSlot_ == slotId);
+    StopSpeech();
+    SetNotice(L"");
+    if (toggleOff) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
-    StopSpeech();
-
-    // Determine whether target text is Chinese, English, or unsupported for offline SAPI5 TTS.
     std::string utf8 = ToUtf8(trimmed);
-    const TranslationLanguage* detected = TranslationLanguage::Detect(utf8);
-    if (!detected && !langHint.empty()) {
-        detected = TranslationLanguage::Find(langHint);
+    const TranslationLanguage* lang = !langHint.empty() ? TranslationLanguage::Find(langHint) : nullptr;
+    if (!lang) {
+        lang = TranslationLanguage::Detect(utf8);
     }
 
     bool isChinese = false;
     bool supported = true;
-    if (detected) {
-        if (detected->IsChinese()) {
+    std::wstring langTitle = L"英语";
+    std::wstring voiceLocale = L"en";
+
+    if (lang) {
+        if (lang->IsChinese()) {
             isChinese = true;
-        } else if (std::strcmp(detected->code, "en") == 0) {
+            langTitle = ToWide(lang->title);
+            voiceLocale = ToWide(lang->VoiceLocale());
+        } else if (std::strcmp(lang->code, "en") == 0) {
             isChinese = false;
+            langTitle = ToWide(lang->title);
+            voiceLocale = L"en";
         } else {
             supported = false;
         }
@@ -916,16 +1114,18 @@ void TranslationWindow::SpeakText(std::string_view slotId, std::wstring_view tex
             supported = false;
         } else {
             isChinese = ContainsChineseChars(trimmed);
+            langTitle = isChinese ? L"中文" : L"英语";
+            voiceLocale = isChinese ? L"zh-CN" : L"en";
         }
     }
 
     if (!supported) {
-        ShowNotice(L"离线朗读支持中文和英语。", 3200);
+        SetNotice(L"离线朗读支持中文和英语。");
         return;
     }
 
-    if (!EnsureVoiceForLanguage(isChinese) || !voice_) {
-        ShowNotice(L"当前系统未安装可用的离线语音包。", 3500);
+    if (!EnsureVoiceForLanguage(isChinese, voiceLocale) || !voice_) {
+        SetNotice(L"未找到可用的本机" + langTitle + L"语音，请在 Windows 语音设置中检查。");
         return;
     }
 
@@ -936,6 +1136,8 @@ void TranslationWindow::SpeakText(std::string_view slotId, std::wstring_view tex
         activeSpeechSlot_ = std::string(slotId);
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateAnimationTimer();
+    } else {
+        SetNotice(L"未找到可用的本机" + langTitle + L"语音，请在 Windows 语音设置中检查。");
     }
 }
 
@@ -970,18 +1172,16 @@ void TranslationWindow::UpdateAnimationTimer() {
 
     uint64_t now = TickMs();
     bool anyCardLoading = false;
-    bool anyCopyBadge = (now < sourceCopiedUntilTick_);
+    bool anyInnerScrollbar = false;
     for (const auto& c : cards_) {
-        if (c.loading) anyCardLoading = true;
-        if (now < c.copiedUntilTick) anyCopyBadge = true;
+        if (c.status == CardStatus::Translating) anyCardLoading = true;
+        if (now < c.innerScrollbarUntilTick) anyInnerScrollbar = true;
     }
-    bool needScrollbarFade = (now < scrollbarVisibleUntilTick_);
-    bool needNoticeTimer = (!inlineNotice_.empty() && now < noticeUntilTick_);
+    bool needScrollbarFade = (now < scrollbarVisibleUntilTick_) || anyInnerScrollbar;
     bool needSpeechCheck = !activeSpeechSlot_.empty();
 
     bool needTimer = IsVisible() &&
-                     (loadingInput_ || anyCardLoading || anyCopyBadge ||
-                      needScrollbarFade || needNoticeTimer || needSpeechCheck);
+                     (loadingInput_ || anyCardLoading || needScrollbarFade || needSpeechCheck);
 
     if (needTimer && !timerRunning_) {
         SetTimer(hwnd_, kTimerAnimId, 16, nullptr);
@@ -996,142 +1196,148 @@ void TranslationWindow::Render() {
     if (!hwnd_ || !renderer_.BeginDraw()) return;
 
     uint64_t now = TickMs();
-    float sweepPhase = static_cast<float>((now % 1350ULL)) / 1350.0f;
+    float sweepPhase = static_cast<float>((now % 1250ULL)) / 1250.0f;
+
+    RECT cli{};
+    GetClientRect(hwnd_, &cli);
+    float scale = GetWindowDpiScale(hwnd_);
+    float winH = static_cast<float>(cli.bottom - cli.top) / scale;
 
     renderer_.Clear(palette_.translationSurface);
+    if (!hasDwmBorder_) {
+        renderer_.StrokeRounded(D2D1::RectF(0.0f, 0.0f, kWindowWidthDip, winH),
+                                0.0f, palette_.translationOutline, 1.0f);
+    }
 
-    // 1. Header bar
-    D2D1_RECT_F appIconRc = D2D1::RectF(kOuterPadDip + 2.0f, 10.0f, kOuterPadDip + 18.0f, 26.0f);
-    renderer_.DrawAppIcon(appIconRc);
-    renderer_.DrawTextStr(L"Luqri",
-                          D2D1::RectF(appIconRc.right + 6.0f, 0.0f, pinBtnBounds_.left - 8.0f, kHeaderHeightDip),
-                          12.5f, palette_.muted, DWRITE_FONT_WEIGHT_MEDIUM);
+    // Helper matching PanelButton / PanelIconButton / PanelPinButton in TranslationControls.xaml & Views.swift
+    auto drawPanelIconBtn = [&](const D2D1_RECT_F& rc, int svgId, float iconSz,
+                                HitZone zone, int cardIdx, bool enabled, bool prominent) {
+        bool hov = enabled && (hoveredZone_ == zone && hoveredCardIndex_ == cardIdx);
+        bool prs = hov && (pressedZone_ == zone && pressedCardIndex_ == cardIdx);
 
-    auto drawHeaderIconBtn = [&](const D2D1_RECT_F& rc, int svgId, HitZone zone, bool active, bool dangerHover) {
-        bool hov = (hoveredZone_ == zone);
-        if (active) {
-            renderer_.FillRounded(rc, kBtnRadiusDip, WithAlpha(palette_.translationAccent, palette_.dark ? 0.24f : 0.14f));
+        if (prominent) {
+            renderer_.FillRounded(rc, kBtnRadiusDip, palette_.translationAccent);
+            if (prs) {
+                renderer_.FillRounded(rc, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f));
+            } else if (hov) {
+                renderer_.FillRounded(rc, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f));
+            }
+        } else if (prs) {
+            renderer_.FillRounded(rc, kBtnRadiusDip, WithAlpha(palette_.ink, 0.14f));
         } else if (hov) {
-            renderer_.FillRounded(rc, kBtnRadiusDip,
-                                  dangerHover ? ColorFromHex(0xE81123, 0.88f) : palette_.hover);
+            renderer_.FillRounded(rc, kBtnRadiusDip, WithAlpha(palette_.ink, 0.075f));
         }
-        D2D1_COLOR_F iconColor = active ? palette_.translationAccent
-                                        : ((hov && dangerHover) ? ColorFromHex(0xFFFFFF) : palette_.muted);
-        if (hov && !active && !dangerHover) iconColor = palette_.ink;
 
-        float pad = 5.5f;
+        D2D1_COLOR_F iconColor = prominent
+                                     ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                     : (enabled ? palette_.ink : WithAlpha(palette_.ink, 0.42f));
+        float cx = (rc.left + rc.right) * 0.5f;
+        float cy = (rc.top + rc.bottom) * 0.5f;
+        float half = iconSz * 0.5f;
         renderer_.DrawSvg(svgId,
-                          D2D1::RectF(rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad),
-                          iconColor, 1.75f);
+                          D2D1::RectF(cx - half, cy - half, cx + half, cy + half),
+                          iconColor, 1.25f);
     };
 
-    drawHeaderIconBtn(pinBtnBounds_, IDR_SVG_PIN, HitZone::PinBtn, pinned_, false);
-    drawHeaderIconBtn(settingsBtnBounds_, IDR_SVG_SETTINGS, HitZone::SettingsBtn, false, false);
-    drawHeaderIconBtn(closeBtnBounds_, IDR_SVG_X, HitZone::CloseBtn, false, true);
+    // 1. Header bar: "翻译" + Pin / Settings / Close
+    renderer_.DrawTextStr(L"翻译",
+                          D2D1::RectF(kOuterPadDip, kOuterPadDip,
+                                      pinBtnBounds_.left - 8.0f, kOuterPadDip + kHeaderRowHeightDip),
+                          14.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 
-    // 2. Source card
+    drawPanelIconBtn(pinBtnBounds_, IDR_SVG_PIN, 14.0f, HitZone::PinBtn, -1, true, pinned_);
+    drawPanelIconBtn(settingsBtnBounds_, IDR_SVG_SETTINGS, 14.0f, HitZone::SettingsBtn, -1, true, false);
+    drawPanelIconBtn(closeBtnBounds_, IDR_SVG_X, 16.0f, HitZone::CloseBtn, -1, true, false);
+
+    // 2. Source card (borderless when unfocused; 50% accent focus ring when focused)
     renderer_.FillRounded(sourceCardBounds_, kCardRadiusDip, palette_.translationCard);
-    renderer_.StrokeRounded(sourceCardBounds_, kCardRadiusDip,
-                            richEditFocused_ ? palette_.translationFocus : palette_.translationOutline,
-                            1.0f);
+    if (richEditFocused_ && !loadingInput_) {
+        renderer_.StrokeRounded(sourceCardBounds_, kCardRadiusDip, palette_.translationFocus, 1.0f);
+    }
 
     if (loadingInput_) {
-        renderer_.DrawSweepText(L"正在识别文字…",
-                                D2D1::RectF(editorBounds_.left, editorBounds_.top + 2.0f,
-                                            editorBounds_.right, editorBounds_.bottom),
+        renderer_.DrawSweepText(L"正在识别文字",
+                                D2D1::RectF(editorBounds_.left + 3.0f, editorBounds_.top + 1.0f,
+                                            editorBounds_.right - 3.0f, editorBounds_.bottom),
                                 15.0f,
                                 palette_.muted,
-                                palette_.ink,
+                                D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
                                 sweepPhase);
     }
 
-    std::wstring srcText = loadingInput_ ? std::wstring{} : TrimWide(GetSourceWideText());
-    bool hasSource = !srcText.empty();
-
-    auto drawSmallActionBtn = [&](const D2D1_RECT_F& rc, int svgId, bool hovered, bool enabled,
-                                  const D2D1_COLOR_F& overrideColor, bool useOverride) {
-        if (hovered && enabled) {
-            renderer_.FillRounded(rc, kBtnRadiusDip, palette_.hover);
-        }
-        D2D1_COLOR_F col = useOverride ? overrideColor
-                                       : (!enabled ? WithAlpha(palette_.muted, 0.42f)
-                                                   : (hovered ? palette_.ink : palette_.muted));
-        float pad = 6.2f;
-        renderer_.DrawSvg(svgId,
-                          D2D1::RectF(rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad),
-                          col, 1.7f);
-    };
-
     bool speakingSource = (activeSpeechSlot_ == "source");
-    bool srcCopied = (now < sourceCopiedUntilTick_);
+    drawPanelIconBtn(srcSpeakBtnBounds_,
+                     speakingSource ? IDR_SVG_SQUARE : IDR_SVG_VOLUME_2,
+                     14.0f, HitZone::SrcSpeakBtn, -1, hasSourceText_ && !loadingInput_, false);
+    drawPanelIconBtn(srcCopyBtnBounds_,
+                     sourceCopied_ ? IDR_SVG_CHECK : IDR_SVG_COPY,
+                     14.0f, HitZone::SrcCopyBtn, -1, hasSourceText_ && !loadingInput_, false);
+    drawPanelIconBtn(srcPasteBtnBounds_,
+                     IDR_SVG_CLIPBOARD_PASTE,
+                     14.0f, HitZone::SrcPasteBtn, -1, !loadingInput_, false);
 
-    drawSmallActionBtn(srcSpeakBtnBounds_,
-                       speakingSource ? IDR_SVG_SQUARE : IDR_SVG_VOLUME_2,
-                       hoveredZone_ == HitZone::SrcSpeakBtn,
-                       hasSource && !loadingInput_,
-                       palette_.translationAccent, speakingSource);
-
-    drawSmallActionBtn(srcCopyBtnBounds_,
-                       srcCopied ? IDR_SVG_CHECK : IDR_SVG_COPY,
-                       hoveredZone_ == HitZone::SrcCopyBtn,
-                       hasSource && !loadingInput_,
-                       palette_.translationAccent, srcCopied);
-
-    drawSmallActionBtn(srcPasteBtnBounds_,
-                       IDR_SVG_CLIPBOARD_PASTE,
-                       hoveredZone_ == HitZone::SrcPasteBtn,
-                       !loadingInput_,
-                       palette_.ink, false);
-
-    // Primary "翻译" button
-    bool canTranslate = hasSource && !loadingInput_;
-    bool trHovered = (hoveredZone_ == HitZone::TranslateBtn) && canTranslate;
-    D2D1_COLOR_F trFill = canTranslate
-                              ? (trHovered ? WithAlpha(palette_.translationAccent, 0.88f) : palette_.translationAccent)
-                              : palette_.buttonFill;
-    D2D1_COLOR_F trText = canTranslate ? ColorFromHex(0xFFFFFF) : WithAlpha(palette_.muted, 0.55f);
-    renderer_.FillRounded(translateBtnBounds_, 6.0f, trFill);
-    renderer_.DrawTextStr(L"翻译", translateBtnBounds_, 12.5f, trText,
+    // Primary "翻译" button (enabled even when editor is empty so clicking translates clipboard!)
+    bool canTranslate = !loadingInput_ && (pendingProviderCount_ == 0) && !cards_.empty();
+    bool trHov = canTranslate && (hoveredZone_ == HitZone::TranslateBtn);
+    bool trPrs = trHov && (pressedZone_ == HitZone::TranslateBtn);
+    if (canTranslate) {
+        renderer_.FillRounded(translateBtnBounds_, kBtnRadiusDip, palette_.translationAccent);
+        if (trPrs) {
+            renderer_.FillRounded(translateBtnBounds_, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f));
+        } else if (trHov) {
+            renderer_.FillRounded(translateBtnBounds_, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f));
+        }
+    } else {
+        renderer_.FillRounded(translateBtnBounds_, kBtnRadiusDip, palette_.buttonFill);
+    }
+    D2D1_COLOR_F trTextCol = canTranslate ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                          : WithAlpha(palette_.ink, 0.42f);
+    renderer_.DrawTextStr(L"翻译", translateBtnBounds_, 13.0f, trTextCol,
                           DWRITE_FONT_WEIGHT_SEMI_BOLD,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // 3. Hint / Notice / Disabled-suppliers card
-    if (hintCardBounds_.bottom > hintCardBounds_.top) {
-        renderer_.FillRounded(hintCardBounds_, kCardRadiusDip, palette_.translationCard);
-        renderer_.StrokeRounded(hintCardBounds_, kCardRadiusDip, palette_.translationOutline, 1.0f);
-
-        if (missingSuppliersHint_) {
-            renderer_.DrawTextStr(L"请先开启翻译服务",
-                                  D2D1::RectF(hintCardBounds_.left + 12.0f, hintCardBounds_.top,
-                                              openSettingsBtnBounds_.left - 8.0f, hintCardBounds_.bottom),
-                                  13.0f, palette_.ink, DWRITE_FONT_WEIGHT_NORMAL);
-
-            bool ctaHov = (hoveredZone_ == HitZone::OpenSettingsCta);
-            renderer_.FillRounded(openSettingsBtnBounds_, 6.0f,
-                                  ctaHov ? palette_.hover : palette_.buttonFill);
-            renderer_.StrokeRounded(openSettingsBtnBounds_, 6.0f, palette_.line, 1.0f);
-            renderer_.DrawTextStr(L"打开设置", openSettingsBtnBounds_, 12.0f, palette_.ink,
-                                  DWRITE_FONT_WEIGHT_MEDIUM,
-                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        } else if (emptyClipboardHint_) {
-            D2D1_RECT_F bulbRc = D2D1::RectF(hintCardBounds_.left + 12.0f, hintCardBounds_.top + 11.0f,
-                                             hintCardBounds_.left + 28.0f, hintCardBounds_.top + 27.0f);
-            renderer_.DrawSvg(IDR_SVG_LIGHTBULB, bulbRc, palette_.translationAccent, 1.75f);
-            renderer_.DrawTextStr(L"剪贴板中没有可翻译的文字",
-                                  D2D1::RectF(bulbRc.right + 8.0f, hintCardBounds_.top,
-                                              hintCardBounds_.right - 12.0f, hintCardBounds_.bottom),
-                                  13.0f, palette_.muted);
-        } else if (!inlineNotice_.empty()) {
-            renderer_.DrawTextStr(inlineNotice_,
-                                  D2D1::RectF(hintCardBounds_.left + 12.0f, hintCardBounds_.top + 4.0f,
-                                              hintCardBounds_.right - 12.0f, hintCardBounds_.bottom - 4.0f),
-                                  12.5f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
-                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                                  false, true);
-        }
+    // 3. Plain Notice text (no card border)
+    if (noticeBounds_.bottom > noticeBounds_.top && !noticeText_.empty()) {
+        renderer_.DrawTextStr(noticeText_, noticeBounds_, 12.0f, palette_.muted,
+                              DWRITE_FONT_WEIGHT_NORMAL,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                              false, true);
     }
 
-    // 4. Scrollable dynamic supplier result cards
+    // 4. Empty clipboard hint card (borderless)
+    if (clipboardHintBounds_.bottom > clipboardHintBounds_.top) {
+        renderer_.FillRounded(clipboardHintBounds_, kCardRadiusDip, palette_.translationCard);
+        float cy = (clipboardHintBounds_.top + clipboardHintBounds_.bottom) * 0.5f;
+        D2D1_RECT_F bulbRc = D2D1::RectF(clipboardHintBounds_.left + 10.0f, cy - 6.5f,
+                                         clipboardHintBounds_.left + 23.0f, cy + 6.5f);
+        renderer_.DrawSvg(IDR_SVG_LIGHTBULB, bulbRc, palette_.ink, 1.25f);
+        renderer_.DrawTextStr(L"剪贴板中没有可翻译的文字",
+                              D2D1::RectF(bulbRc.right + 8.0f, clipboardHintBounds_.top,
+                                          clipboardHintBounds_.right - 10.0f, clipboardHintBounds_.bottom),
+                              13.0f, palette_.ink);
+    }
+
+    // 5. Disabled-services card (borderless + flat PanelButton "打开设置")
+    if (disabledCardBounds_.bottom > disabledCardBounds_.top) {
+        renderer_.FillRounded(disabledCardBounds_, kCardRadiusDip, palette_.translationCard);
+        renderer_.DrawTextStr(L"请先开启翻译服务",
+                              D2D1::RectF(disabledCardBounds_.left + 10.0f, disabledCardBounds_.top,
+                                          openSettingsBtnBounds_.left - 8.0f, disabledCardBounds_.bottom),
+                              13.0f, palette_.muted);
+
+        bool ctaHov = (hoveredZone_ == HitZone::OpenSettingsCta);
+        bool ctaPrs = ctaHov && (pressedZone_ == HitZone::OpenSettingsCta);
+        if (ctaPrs) {
+            renderer_.FillRounded(openSettingsBtnBounds_, kBtnRadiusDip, WithAlpha(palette_.ink, 0.14f));
+        } else if (ctaHov) {
+            renderer_.FillRounded(openSettingsBtnBounds_, kBtnRadiusDip, WithAlpha(palette_.ink, 0.075f));
+        }
+        renderer_.DrawTextStr(L"打开设置", openSettingsBtnBounds_, 12.0f, palette_.ink,
+                              DWRITE_FONT_WEIGHT_MEDIUM,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // 6. Resident Service Result Cards (borderless, accent icon, 1px divider, per-card scroll)
     if (!cards_.empty() && resultsViewport_.bottom > resultsViewport_.top) {
         renderer_.PushAxisAlignedClip(resultsViewport_);
 
@@ -1150,61 +1356,64 @@ void TranslationWindow::Render() {
             }
 
             renderer_.FillRounded(cRc, kCardRadiusDip, palette_.translationCard);
-            renderer_.StrokeRounded(cRc, kCardRadiusDip, palette_.translationOutline, 1.0f);
 
             D2D1_RECT_F hRc = shiftRect(card.headerBounds);
-            bool headerHov = (hoveredZone_ == HitZone::CardHeader && hoveredCardIndex_ == static_cast<int>(i));
-            if (headerHov) {
-                renderer_.FillRounded(D2D1::RectF(hRc.left + 2.0f, hRc.top + 2.0f,
-                                                  hRc.right - 2.0f, hRc.bottom - 2.0f),
-                                      8.0f, WithAlpha(palette_.hover, 0.7f));
+            bool headerHov = hasSourceText_ &&
+                             (hoveredZone_ == HitZone::CardHeader && hoveredCardIndex_ == static_cast<int>(i));
+            bool headerPrs = headerHov &&
+                             (pressedZone_ == HitZone::CardHeader && pressedCardIndex_ == static_cast<int>(i));
+            if (headerPrs) {
+                renderer_.FillRounded(hRc, kCardRadiusDip, WithAlpha(palette_.ink, 0.14f));
+            } else if (headerHov) {
+                renderer_.FillRounded(hRc, kCardRadiusDip, WithAlpha(palette_.ink, 0.075f));
             }
 
-            D2D1_RECT_F supIconRc = D2D1::RectF(hRc.left + 12.0f, hRc.top + 9.5f,
-                                                hRc.left + 27.0f, hRc.top + 24.5f);
-            renderer_.DrawSvg(card.supplier.IconResourceId(), supIconRc, palette_.muted, 1.7f);
+            float hMidY = (hRc.top + hRc.bottom) * 0.5f;
+            D2D1_RECT_F supIconRc = D2D1::RectF(hRc.left + 10.0f, hMidY - 7.0f,
+                                                hRc.left + 24.0f, hMidY + 7.0f);
+            renderer_.DrawSvg(card.supplier.IconResourceId(), supIconRc, palette_.translationAccent, 1.25f);
 
             std::wstring supTitle = ToWide(card.supplier.DisplayName());
             renderer_.DrawTextStr(supTitle,
-                                  D2D1::RectF(supIconRc.right + 7.0f, hRc.top,
-                                              hRc.right - 36.0f, hRc.bottom),
-                                  12.8f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                  D2D1::RectF(supIconRc.right + 8.0f, hRc.top,
+                                              hRc.right - 30.0f, hRc.bottom),
+                                  14.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                                   true, false);
 
-            if (!card.expanded && card.loading) {
-                renderer_.DrawSweepText(L"正在翻译…",
-                                        D2D1::RectF(hRc.right - 104.0f, hRc.top + 8.0f,
-                                                    hRc.right - 30.0f, hRc.bottom - 6.0f),
-                                        12.0f, palette_.muted, palette_.ink, sweepPhase);
-            }
+            bool showsOutput = card.expanded && hasSourceText_;
+            D2D1_RECT_F chevRc = D2D1::RectF(hRc.right - 23.0f, hMidY - 6.5f,
+                                             hRc.right - 10.0f, hMidY + 6.5f);
+            renderer_.DrawSvg(showsOutput ? IDR_SVG_CHEVRON_DOWN : IDR_SVG_CHEVRON_RIGHT,
+                              chevRc, palette_.muted, 1.25f);
 
-            D2D1_RECT_F chevRc = D2D1::RectF(hRc.right - 26.0f, hRc.top + 9.5f,
-                                             hRc.right - 11.0f, hRc.top + 24.5f);
-            renderer_.DrawSvg(card.expanded ? IDR_SVG_CHEVRON_DOWN : IDR_SVG_CHEVRON_RIGHT,
-                              chevRc, palette_.muted, 1.75f);
+            if (showsOutput) {
+                // 1px horizontal divider inside expanded service card
+                float divY = std::round(hRc.bottom) + 0.5f;
+                renderer_.DrawLine(cRc.left + 10.0f, divY, cRc.right - 10.0f, divY, palette_.line, 1.0f);
 
-            if (card.expanded) {
-                D2D1_RECT_F tRc = shiftRect(card.textBounds);
-                if (card.loading) {
-                    renderer_.DrawSweepText(L"正在翻译…", tRc, 14.0f,
-                                            palette_.muted, palette_.ink, sweepPhase);
-                } else if (!card.errorText.empty()) {
-                    if (card.textLayout) {
-                        renderer_.DrawTextLayout(card.textLayout.Get(), tRc.left, tRc.top, palette_.danger);
-                    }
-                } else if (!card.translatedText.empty() && card.textLayout) {
-                    // Draw selection highlight if user drag-selected result characters
-                    if (card.selAnchor != card.selCaret) {
+                D2D1_RECT_F tvRc = shiftRect(card.textViewportBounds);
+                if (card.status == CardStatus::Idle) {
+                    renderer_.DrawTextStr(L"按 Enter 翻译", tvRc, 14.0f, palette_.muted);
+                } else if (card.status == CardStatus::Translating) {
+                    renderer_.DrawSweepText(L"正在翻译", tvRc, 14.0f,
+                                            palette_.muted, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+                                            sweepPhase);
+                } else if (card.textLayout) {
+                    renderer_.PushAxisAlignedClip(tvRc);
+                    float drawTextY = tvRc.top - card.innerScrollY;
+                    const std::wstring& dispText = CardDisplayText(card);
+
+                    if (card.selAnchor != card.selCaret && !dispText.empty()) {
                         UINT32 selStart = static_cast<UINT32>(std::min(card.selAnchor, card.selCaret));
                         UINT32 selLen = static_cast<UINT32>(std::max(card.selAnchor, card.selCaret) - selStart);
                         UINT32 actualCount = 0;
-                        card.textLayout->HitTestTextRange(selStart, selLen, tRc.left, tRc.top,
+                        card.textLayout->HitTestTextRange(selStart, selLen, tvRc.left, drawTextY,
                                                           nullptr, 0, &actualCount);
                         if (actualCount > 0) {
                             std::vector<DWRITE_HIT_TEST_METRICS> hits(actualCount);
                             if (SUCCEEDED(card.textLayout->HitTestTextRange(
-                                    selStart, selLen, tRc.left, tRc.top,
+                                    selStart, selLen, tvRc.left, drawTextY,
                                     hits.data(), actualCount, &actualCount))) {
                                 D2D1_COLOR_F selFill = WithAlpha(palette_.translationAccent,
                                                                  palette_.dark ? 0.36f : 0.22f);
@@ -1218,23 +1427,30 @@ void TranslationWindow::Render() {
                         }
                     }
 
-                    renderer_.DrawTextLayout(card.textLayout.Get(), tRc.left, tRc.top, palette_.ink);
+                    renderer_.DrawTextLayout(card.textLayout.Get(), tvRc.left, drawTextY, palette_.ink);
 
-                    D2D1_RECT_F spRc = shiftRect(card.speakBtnBounds);
-                    D2D1_RECT_F cpRc = shiftRect(card.copyBtnBounds);
-                    std::string slotId = "card:" + card.supplier.id;
-                    bool speakingCard = (activeSpeechSlot_ == slotId);
-                    bool cardCopied = (now < card.copiedUntilTick);
+                    float viewH = tvRc.bottom - tvRc.top;
+                    if (card.textHeightDip > viewH + 1.0f && now < card.innerScrollbarUntilTick) {
+                        float rem = static_cast<float>(card.innerScrollbarUntilTick - now);
+                        float alpha = std::clamp(rem / 220.0f, 0.0f, 1.0f);
+                        D2D1_RECT_F sbRc{tvRc.left, tvRc.top, cRc.right - 1.0f, tvRc.bottom};
+                        renderer_.DrawOverlayScrollbar(sbRc, card.textHeightDip, card.innerScrollY, alpha, palette_);
+                    }
+                    renderer_.PopAxisAlignedClip();
 
-                    drawSmallActionBtn(spRc,
-                                       speakingCard ? IDR_SVG_SQUARE : IDR_SVG_VOLUME_2,
-                                       hoveredZone_ == HitZone::CardSpeakBtn && hoveredCardIndex_ == static_cast<int>(i),
-                                       true, palette_.translationAccent, speakingCard);
+                    if (card.status == CardStatus::Translated) {
+                        D2D1_RECT_F spRc = shiftRect(card.speakBtnBounds);
+                        D2D1_RECT_F cpRc = shiftRect(card.copyBtnBounds);
+                        std::string slotId = "card:" + card.supplier.id;
+                        bool speakingCard = (activeSpeechSlot_ == slotId);
 
-                    drawSmallActionBtn(cpRc,
-                                       cardCopied ? IDR_SVG_CHECK : IDR_SVG_COPY,
-                                       hoveredZone_ == HitZone::CardCopyBtn && hoveredCardIndex_ == static_cast<int>(i),
-                                       true, palette_.translationAccent, cardCopied);
+                        drawPanelIconBtn(spRc,
+                                         speakingCard ? IDR_SVG_SQUARE : IDR_SVG_VOLUME_2,
+                                         14.0f, HitZone::CardSpeakBtn, static_cast<int>(i), true, false);
+                        drawPanelIconBtn(cpRc,
+                                         card.copied ? IDR_SVG_CHECK : IDR_SVG_COPY,
+                                         14.0f, HitZone::CardCopyBtn, static_cast<int>(i), true, false);
+                    }
                 }
             }
         }
@@ -1242,7 +1458,7 @@ void TranslationWindow::Render() {
         if (resultsContentHeight_ > (resultsViewport_.bottom - resultsViewport_.top) + 1.0f &&
             now < scrollbarVisibleUntilTick_) {
             float rem = static_cast<float>(scrollbarVisibleUntilTick_ - now);
-            float alpha = std::clamp(rem / 260.0f, 0.0f, 1.0f);
+            float alpha = std::clamp(rem / 220.0f, 0.0f, 1.0f);
             renderer_.DrawOverlayScrollbar(resultsViewport_, resultsContentHeight_,
                                            resultsScrollY_, alpha, palette_);
         }
@@ -1258,9 +1474,12 @@ void TranslationWindow::Render() {
 
 size_t TranslationWindow::HitTestCardText(const ResultCard& card, float dipX, float dipY) const {
     if (!card.textLayout) return 0;
+    const std::wstring& dispText = CardDisplayText(card);
+    if (dispText.empty()) return 0;
+
     float offsetY = resultsViewport_.top - resultsScrollY_;
-    float localX = dipX - card.textBounds.left;
-    float localY = dipY - (card.textBounds.top + offsetY);
+    float localX = dipX - card.textViewportBounds.left;
+    float localY = dipY - (card.textViewportBounds.top + offsetY) + card.innerScrollY;
     BOOL trailing = FALSE;
     BOOL inside = FALSE;
     DWRITE_HIT_TEST_METRICS hm{};
@@ -1268,17 +1487,18 @@ size_t TranslationWindow::HitTestCardText(const ResultCard& card, float dipX, fl
         return 0;
     }
     size_t idx = hm.textPosition + (trailing ? hm.length : 0);
-    return std::min(idx, card.translatedText.size());
+    return std::min(idx, dispText.size());
 }
 
 bool TranslationWindow::CopySelectedResultText() const {
     for (const auto& card : cards_) {
-        if (card.selAnchor != card.selCaret && !card.translatedText.empty()) {
+        const std::wstring& dispText = CardDisplayText(card);
+        if (card.selAnchor != card.selCaret && !dispText.empty()) {
             size_t s = std::min(card.selAnchor, card.selCaret);
             size_t e = std::max(card.selAnchor, card.selCaret);
-            if (s < card.translatedText.size()) {
-                e = std::min(e, card.translatedText.size());
-                WriteClipboardText(hwnd_, std::wstring_view(card.translatedText).substr(s, e - s));
+            if (s < dispText.size()) {
+                e = std::min(e, dispText.size());
+                WriteClipboardText(hwnd_, std::wstring_view(dispText).substr(s, e - s));
                 return true;
             }
         }
@@ -1293,28 +1513,36 @@ void TranslationWindow::UpdateHover(float dipX, float dipY) {
 
     if (ContainsPoint(pinBtnBounds_, dipX, dipY)) {
         nextZone = HitZone::PinBtn;
-        tip = pinned_ ? L"取消固定" : L"固定浮窗";
+        tip = pinned_ ? L"取消置顶" : L"置顶浮窗";
     } else if (ContainsPoint(settingsBtnBounds_, dipX, dipY)) {
         nextZone = HitZone::SettingsBtn;
-        tip = L"设置 (Ctrl+,)";
+        tip = L"设置";
     } else if (ContainsPoint(closeBtnBounds_, dipX, dipY)) {
         nextZone = HitZone::CloseBtn;
-        tip = L"关闭 (Esc)";
+        tip = L"关闭";
     } else if (ContainsPoint(headerBounds_, dipX, dipY)) {
         nextZone = HitZone::HeaderDrag;
     } else if (ContainsPoint(srcSpeakBtnBounds_, dipX, dipY)) {
-        nextZone = HitZone::SrcSpeakBtn;
-        tip = (activeSpeechSlot_ == "source") ? L"停止朗读" : L"朗读原文";
+        if (hasSourceText_ && !loadingInput_) {
+            nextZone = HitZone::SrcSpeakBtn;
+            tip = (activeSpeechSlot_ == "source") ? L"停止朗读原文" : L"朗读原文";
+        }
     } else if (ContainsPoint(srcCopyBtnBounds_, dipX, dipY)) {
-        nextZone = HitZone::SrcCopyBtn;
-        tip = L"复制原文";
+        if (hasSourceText_ && !loadingInput_) {
+            nextZone = HitZone::SrcCopyBtn;
+            tip = sourceCopied_ ? L"已复制" : L"复制原文";
+        }
     } else if (ContainsPoint(srcPasteBtnBounds_, dipX, dipY)) {
-        nextZone = HitZone::SrcPasteBtn;
-        tip = L"粘贴并翻译";
+        if (!loadingInput_) {
+            nextZone = HitZone::SrcPasteBtn;
+            tip = L"翻译剪贴板";
+        }
     } else if (ContainsPoint(translateBtnBounds_, dipX, dipY)) {
-        nextZone = HitZone::TranslateBtn;
-        tip = L"翻译 (Enter)";
-    } else if (missingSuppliersHint_ && ContainsPoint(openSettingsBtnBounds_, dipX, dipY)) {
+        if (!loadingInput_ && pendingProviderCount_ == 0 && !cards_.empty()) {
+            nextZone = HitZone::TranslateBtn;
+            tip = L"翻译（Enter）";
+        }
+    } else if (cards_.empty() && ContainsPoint(openSettingsBtnBounds_, dipX, dipY)) {
         nextZone = HitZone::OpenSettingsCta;
     } else if (!cards_.empty() && ContainsPoint(resultsViewport_, dipX, dipY)) {
         float offsetY = resultsViewport_.top - resultsScrollY_;
@@ -1324,18 +1552,21 @@ void TranslationWindow::UpdateHover(float dipX, float dipY) {
             if (!ContainsPoint(card.cardBounds, dipX, contentY)) continue;
 
             if (ContainsPoint(card.headerBounds, dipX, contentY)) {
-                nextZone = HitZone::CardHeader;
-                nextCard = static_cast<int>(i);
-            } else if (card.expanded && !card.loading && card.errorText.empty() && !card.translatedText.empty()) {
-                if (ContainsPoint(card.speakBtnBounds, dipX, contentY)) {
+                if (hasSourceText_) {
+                    nextZone = HitZone::CardHeader;
+                    nextCard = static_cast<int>(i);
+                }
+            } else if (card.expanded && hasSourceText_) {
+                if (card.status == CardStatus::Translated && ContainsPoint(card.speakBtnBounds, dipX, contentY)) {
                     nextZone = HitZone::CardSpeakBtn;
                     nextCard = static_cast<int>(i);
-                    tip = (activeSpeechSlot_ == "card:" + card.supplier.id) ? L"停止朗读" : L"朗读译文";
-                } else if (ContainsPoint(card.copyBtnBounds, dipX, contentY)) {
+                    tip = (activeSpeechSlot_ == "card:" + card.supplier.id) ? L"停止朗读译文" : L"朗读译文";
+                } else if (card.status == CardStatus::Translated && ContainsPoint(card.copyBtnBounds, dipX, contentY)) {
                     nextZone = HitZone::CardCopyBtn;
                     nextCard = static_cast<int>(i);
-                    tip = L"复制译文";
-                } else if (ContainsPoint(card.textBounds, dipX, contentY)) {
+                    tip = card.copied ? L"已复制" : L"复制译文";
+                } else if ((card.status == CardStatus::Translated || card.status == CardStatus::Failed) &&
+                           ContainsPoint(card.textViewportBounds, dipX, contentY)) {
                     nextZone = HitZone::CardText;
                     nextCard = static_cast<int>(i);
                 }
@@ -1363,7 +1594,6 @@ void TranslationWindow::OnLeftButtonDown(float dipX, float dipY, bool shiftHeld,
         return;
     }
 
-    // Clear previous result text selection unless clicking inside the same card text with Shift
     for (size_t i = 0; i < cards_.size(); ++i) {
         if (!(hoveredZone_ == HitZone::CardText && hoveredCardIndex_ == static_cast<int>(i) && shiftHeld)) {
             cards_[i].selAnchor = cards_[i].selCaret = 0;
@@ -1374,9 +1604,10 @@ void TranslationWindow::OnLeftButtonDown(float dipX, float dipY, bool shiftHeld,
         hoveredCardIndex_ < static_cast<int>(cards_.size())) {
         SetFocus(hwnd_);
         auto& card = cards_[static_cast<size_t>(hoveredCardIndex_)];
+        const std::wstring& dispText = CardDisplayText(card);
         if (doubleClick) {
             card.selAnchor = 0;
-            card.selCaret = card.translatedText.size();
+            card.selCaret = dispText.size();
         } else {
             size_t pos = HitTestCardText(card, dipX, dipY);
             if (!shiftHeld) card.selAnchor = pos;
@@ -1390,6 +1621,9 @@ void TranslationWindow::OnLeftButtonDown(float dipX, float dipY, bool shiftHeld,
 
     pressedZone_ = hoveredZone_;
     pressedCardIndex_ = hoveredCardIndex_;
+    if (pressedZone_ != HitZone::None) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
     SetCapture(hwnd_);
 }
 
@@ -1420,6 +1654,7 @@ void TranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
     int cardIdx = pressedCardIndex_;
     pressedZone_ = HitZone::None;
     pressedCardIndex_ = -1;
+    InvalidateRect(hwnd_, nullptr, FALSE);
 
     switch (clicked) {
         case HitZone::PinBtn:
@@ -1427,39 +1662,50 @@ void TranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
             break;
         case HitZone::SettingsBtn:
         case HitZone::OpenSettingsCta:
-            if (onOpenSettings_) onOpenSettings_();
+            OpenSettingsAndDismiss();
             break;
         case HitZone::CloseBtn:
             Dismiss();
             break;
         case HitZone::SrcSpeakBtn: {
-            if (!loadingInput_) {
+            if (!loadingInput_ && hasSourceText_) {
                 Preferences prefs = getPreferences_ ? getPreferences_() : Preferences::CreateDefault();
                 SpeakText("source", GetSourceWideText(), prefs.source);
             }
             break;
         }
         case HitZone::SrcCopyBtn: {
-            if (!loadingInput_) {
-                std::wstring src = TrimWide(GetSourceWideText());
+            if (!loadingInput_ && hasSourceText_) {
+                std::wstring src = GetSourceWideText();
                 if (!src.empty()) {
-                    WriteClipboardText(hwnd_, src);
-                    sourceCopiedUntilTick_ = TickMs() + 1200;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                    UpdateAnimationTimer();
+                    if (WriteClipboardText(hwnd_, src)) {
+                        sourceCopied_ = true;
+                        SetNotice(L"");
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else {
+                        SetNotice(L"无法写入剪贴板，请重试。");
+                    }
                 }
             }
             break;
         }
         case HitZone::SrcPasteBtn:
-            PasteAndTranslate();
+            TranslateClipboard();
             break;
         case HitZone::TranslateBtn:
-            SubmitTranslation();
+            if (!hasSourceText_) {
+                TranslateClipboard();
+            } else {
+                SubmitTranslation();
+            }
             break;
         case HitZone::CardHeader:
-            if (cardIdx >= 0 && cardIdx < static_cast<int>(cards_.size())) {
-                cards_[static_cast<size_t>(cardIdx)].expanded = !cards_[static_cast<size_t>(cardIdx)].expanded;
+            if (hasSourceText_ && cardIdx >= 0 && cardIdx < static_cast<int>(cards_.size())) {
+                auto& card = cards_[static_cast<size_t>(cardIdx)];
+                card.expanded = !card.expanded;
+                if (!card.expanded && activeSpeechSlot_ == ("card:" + card.supplier.id)) {
+                    StopSpeech();
+                }
                 RecalculateLayoutAndResize();
             }
             break;
@@ -1473,10 +1719,13 @@ void TranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
             if (cardIdx >= 0 && cardIdx < static_cast<int>(cards_.size())) {
                 auto& card = cards_[static_cast<size_t>(cardIdx)];
                 if (!card.translatedText.empty()) {
-                    WriteClipboardText(hwnd_, card.translatedText);
-                    card.copiedUntilTick = TickMs() + 1200;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                    UpdateAnimationTimer();
+                    if (WriteClipboardText(hwnd_, card.translatedText)) {
+                        card.copied = true;
+                        SetNotice(L"");
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else {
+                        SetNotice(L"无法写入剪贴板，请重试。");
+                    }
                 }
             }
             break;
@@ -1486,39 +1735,69 @@ void TranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
 }
 
 void TranslationWindow::OnMouseWheel(int delta, float dipX, float dipY) {
-    (void)dipX;
-    (void)dipY;
+    float step = -static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * 44.0f;
+
+    // 1. Check if pointer is inside an expanded card with scrollable text (matching OnPreviewScroll)
+    if (!cards_.empty() && ContainsPoint(resultsViewport_, dipX, dipY)) {
+        float offsetY = resultsViewport_.top - resultsScrollY_;
+        float contentY = dipY - offsetY;
+        for (auto& card : cards_) {
+            if (!card.expanded || !hasSourceText_) continue;
+            if (!ContainsPoint(card.textViewportBounds, dipX, contentY)) continue;
+
+            float viewH = card.textViewportBounds.bottom - card.textViewportBounds.top;
+            float maxInner = std::max(0.0f, card.textHeightDip - viewH);
+            if (maxInner > 0.5f) {
+                bool canScrollInner = (delta > 0) ? (card.innerScrollY > 0.1f)
+                                                  : (card.innerScrollY < maxInner - 0.1f);
+                if (canScrollInner) {
+                    card.innerScrollY = std::clamp(card.innerScrollY + step, 0.0f, maxInner);
+                    card.innerScrollbarUntilTick = TickMs() + 820;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    UpdateAnimationTimer();
+                    return;
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. Outer results viewport scroll
     float viewH = resultsViewport_.bottom - resultsViewport_.top;
     if (resultsContentHeight_ <= viewH + 1.0f) return;
 
-    float step = -static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * 48.0f;
     float maxScroll = std::max(0.0f, resultsContentHeight_ - viewH);
     float next = std::clamp(resultsScrollY_ + step, 0.0f, maxScroll);
     if (std::fabs(next - resultsScrollY_) > 0.1f) {
         resultsScrollY_ = next;
-        scrollbarVisibleUntilTick_ = TickMs() + 1000;
+        scrollbarVisibleUntilTick_ = TickMs() + 820;
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateAnimationTimer();
     }
 }
 
 bool TranslationWindow::HandleKeyShortcut(UINT vk, bool ctrl, bool shift) {
-    (void)shift;
-    if (vk == VK_ESCAPE) {
+    if (vk == VK_ESCAPE && !ctrl && !shift) {
         Dismiss();
         return true;
     }
-    if (ctrl) {
+    if (ctrl && !shift) {
         switch (vk) {
             case 'W':
-            case 'H':
                 Dismiss();
+                return true;
+            case 'H':
+                if (onHideAllWindows_) onHideAllWindows_();
+                else Dismiss();
                 return true;
             case 'Q':
                 if (onQuitApp_) onQuitApp_();
                 return true;
             case VK_OEM_COMMA:
-                if (onOpenSettings_) onOpenSettings_();
+                OpenSettingsAndDismiss();
+                return true;
+            case VK_RETURN:
+                SubmitTranslation();
                 return true;
             default:
                 break;
@@ -1558,12 +1837,15 @@ LRESULT CALLBACK TranslationWindow::RichEditSubclassProc(
         case WM_KEYDOWN: {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
             if (!self->imeComposing_) {
-                if (wParam == VK_RETURN && !shift) {
-                    self->SubmitTranslation();
-                    return 0;
+                if (wParam == VK_RETURN && !shift && !alt) {
+                    if (ctrl || self->hasSourceText_) {
+                        self->SubmitTranslation();
+                        return 0;
+                    }
                 }
-                if (self->HandleKeyShortcut(static_cast<UINT>(wParam), ctrl, shift)) {
+                if (!alt && self->HandleKeyShortcut(static_cast<UINT>(wParam), ctrl, shift)) {
                     return 0;
                 }
             }
@@ -1571,42 +1853,60 @@ LRESULT CALLBACK TranslationWindow::RichEditSubclassProc(
         }
 
         case WM_CHAR: {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if ((wParam == L'\r' || wParam == L'\n') && !shift) {
+            if ((wParam == L'\r' || wParam == L'\n') && !shift && (ctrl || self->hasSourceText_)) {
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
                 return 0;
             }
-            // Swallow control characters produced by Ctrl+W / Ctrl+H / Ctrl+Q
-            if (wParam == 0x17 || wParam == 0x08 || wParam == 0x11) {
-                if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && wParam != VK_BACK) {
+            if (ctrl && (wParam == 0x17 || wParam == 0x08 || wParam == 0x11 || wParam == 0x0A)) {
+                if (wParam != VK_BACK || (GetKeyState('H') & 0x8000) != 0) {
                     return 0;
                 }
             }
             break;
         }
 
-        case WM_PAINT: {
+        case WM_PAINT:
+        case WM_PRINTCLIENT: {
             LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-            if (!self->imeComposing_ && GetWindowTextLengthW(hwnd) == 0) {
-                HDC hdc = GetDC(hwnd);
+            if (!self->loadingInput_ && !self->imeComposing_ && GetWindowTextLengthW(hwnd) == 0) {
+                HDC hdc = (msg == WM_PRINTCLIENT) ? reinterpret_cast<HDC>(wParam) : GetDC(hwnd);
                 if (hdc) {
                     int saved = SaveDC(hdc);
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, self->palette_.mutedRef);
                     if (self->richFont_) SelectObject(hdc, self->richFont_);
+                    float scale = GetWindowDpiScale(self->hwnd_ ? self->hwnd_ : hwnd);
+                    int padX = std::max(1, static_cast<int>(std::lround(3.0f * scale)));
+                    int padY = std::max(1, static_cast<int>(std::lround(1.0f * scale)));
                     RECT rc{};
                     GetClientRect(hwnd, &rc);
-                    rc.left += 1;
-                    rc.top += 1;
-                    DrawTextW(hdc, L"输入或粘贴文字", -1, &rc,
-                              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                    rc.left += padX;
+                    rc.top += padY;
+                    rc.right -= padX;
+                    const wchar_t* ph = self->inputError_.empty()
+                                            ? L"输入或粘贴文字"
+                                            : self->inputError_.c_str();
+                    DrawTextW(hdc, ph, -1, &rc,
+                              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
                     RestoreDC(hdc, saved);
-                    ReleaseDC(hwnd, hdc);
+                    if (msg != WM_PRINTCLIENT) {
+                        ReleaseDC(hwnd, hdc);
+                    }
                 }
             }
             return res;
+        }
+
+        case WM_MOUSEWHEEL: {
+            float edH = self->editorBounds_.bottom - self->editorBounds_.top;
+            if (self->richIntrinsicHeightDip_ <= edH + 1.0f && self->hwnd_) {
+                return SendMessageW(self->hwnd_, msg, wParam, lParam);
+            }
+            break;
         }
 
         case WM_NCDESTROY:
@@ -1655,7 +1955,7 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             self->ApplyThemeAndFonts();
-            self->MeasureRichEditDesiredHeight();
+            self->MeasureRichEditIntrinsicHeight();
             self->RecalculateLayoutAndResize();
             return 0;
         }
@@ -1678,15 +1978,24 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             return 0;
         }
 
+        case WM_PRINTCLIENT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            if (hdc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                float dpi = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
+                if (self->renderer_.BeginDrawDC(hdc, rc, dpi, false)) {
+                    self->Render();
+                    self->renderer_.EndDrawDC();
+                }
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wParam == kTimerAnimId) {
-                if (!self->inlineNotice_.empty() && TickMs() >= self->noticeUntilTick_) {
-                    self->inlineNotice_.clear();
-                    self->RecalculateLayoutAndResize();
-                } else {
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    self->UpdateAnimationTimer();
-                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                self->UpdateAnimationTimer();
                 return 0;
             }
             break;
@@ -1694,17 +2003,7 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         case WM_COMMAND: {
             if (reinterpret_cast<HWND>(lParam) == self->richEdit_ &&
                 HIWORD(wParam) == EN_CHANGE && !self->suppressRichNotify_) {
-                if (self->emptyClipboardHint_) {
-                    self->emptyClipboardHint_ = false;
-                }
-                float prevH = self->richDesiredHeightDip_;
-                self->MeasureRichEditDesiredHeight();
-                InvalidateRect(self->richEdit_, nullptr, FALSE);
-                if (std::fabs(self->richDesiredHeightDip_ - prevH) > 0.5f) {
-                    self->RecalculateLayoutAndResize();
-                } else {
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
+                self->OnSourceTextEdited();
             }
             return 0;
         }
@@ -1717,8 +2016,8 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 float scale = GetWindowDpiScale(hwnd);
                 float reqDip = static_cast<float>(req->rc.bottom - req->rc.top) / scale;
                 float clamped = std::clamp(reqDip + 4.0f, kEditorMinHeightDip, kEditorMaxHeightDip);
-                if (std::fabs(clamped - self->richDesiredHeightDip_) > 1.0f) {
-                    self->richDesiredHeightDip_ = clamped;
+                if (std::fabs(clamped - self->richIntrinsicHeightDip_) > 1.0f) {
+                    self->richIntrinsicHeightDip_ = clamped;
                     self->RecalculateLayoutAndResize();
                 }
             }
@@ -1785,13 +2084,15 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
 
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && !self->pinned_ && self->IsVisible()) {
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                self->tookFocus_ = true;
+            } else if (self->tookFocus_ && !self->pinned_ && self->IsVisible()) {
                 PostMessageW(hwnd, WM_APP_CHECK_DEACTIVATE, 0, 0);
             }
             break;
 
         case WM_APP_CHECK_DEACTIVATE: {
-            if (!self->pinned_ && self->IsVisible()) {
+            if (self->tookFocus_ && !self->pinned_ && self->IsVisible()) {
                 HWND fg = GetForegroundWindow();
                 if (fg != hwnd && (fg == nullptr || !IsChild(hwnd, fg))) {
                     self->Dismiss();
@@ -1803,12 +2104,24 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         case WM_APP_TRANSLATE_RESULT: {
             std::unique_ptr<AsyncResultPayload> payload(reinterpret_cast<AsyncResultPayload*>(lParam));
             if (payload && payload->generation == self->requestGeneration_) {
+                if (self->pendingProviderCount_ > 0) --self->pendingProviderCount_;
                 for (auto& card : self->cards_) {
                     if (card.supplier.id == payload->supplierId) {
-                        card.loading = false;
-                        card.translatedText = std::move(payload->translatedText);
-                        card.errorText = std::move(payload->errorText);
+                        card.copied = false;
+                        card.innerScrollY = 0.0f;
+                        card.selAnchor = card.selCaret = 0;
                         card.targetLangCode = std::move(payload->targetLangCode);
+                        if (!payload->translatedText.empty()) {
+                            card.status = CardStatus::Translated;
+                            card.translatedText = std::move(payload->translatedText);
+                            card.errorText.clear();
+                        } else {
+                            card.status = CardStatus::Failed;
+                            card.translatedText.clear();
+                            card.errorText = payload->errorText.empty()
+                                                 ? L"服务未返回译文。"
+                                                 : std::move(payload->errorText);
+                        }
                         break;
                     }
                 }
