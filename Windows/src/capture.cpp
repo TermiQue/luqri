@@ -82,12 +82,37 @@ bool CopyScreenPixels(HDC screenDc, const RECT& bounds, int outW, int outH, RawB
         size_t byteCount = static_cast<size_t>(outW) * outH * 4;
         out.bgra.resize(byteCount);
         std::memcpy(out.bgra.data(), bits, byteCount);
+        // GDI BI_RGB 32-bpp BitBlt leaves the X/Alpha channel undefined (often 0x00);
+        // normalize to opaque 0xFF so D2D/WIC never treat screen captures as transparent.
+        for (size_t i = 3; i < byteCount; i += 4) {
+            out.bgra[i] = 0xFF;
+        }
     }
 
     SelectObject(memDc, oldObj);
     DeleteObject(dib);
     DeleteDC(memDc);
     return success;
+}
+
+RawBitmap CropFromFrozenMonitor(const RawBitmap& frozen, int x0, int y0, int cropW, int cropH) {
+    RawBitmap out;
+    if (frozen.Empty() || cropW <= 0 || cropH <= 0) return out;
+    x0 = std::clamp(x0, 0, frozen.width);
+    y0 = std::clamp(y0, 0, frozen.height);
+    cropW = std::min(cropW, frozen.width - x0);
+    cropH = std::min(cropH, frozen.height - y0);
+    if (cropW <= 0 || cropH <= 0) return out;
+
+    out.width = cropW;
+    out.height = cropH;
+    out.bgra.resize(static_cast<size_t>(cropW) * cropH * 4);
+    for (int y = 0; y < cropH; ++y) {
+        const uint8_t* srcRow = frozen.bgra.data() + (static_cast<size_t>(y0 + y) * frozen.width + x0) * 4;
+        uint8_t* dstRow = out.bgra.data() + static_cast<size_t>(y) * cropW * 4;
+        std::memcpy(dstRow, srcRow, static_cast<size_t>(cropW) * 4);
+    }
+    return out;
 }
 
 } // namespace
@@ -100,18 +125,23 @@ struct ScreenCapture::OverlayWindow {
     double dpiScale = 1.0;
 
     bool dragging = false;
+    bool rightCancelling = false;
     POINT startPt{};
     POINT currentPt{};
 
+    RawBitmap frozenBg;
     HDC memDc = nullptr;
     HBITMAP dib = nullptr;
     void* dibBits = nullptr;
     int width = 0;
     int height = 0;
+    float hintPillW = 0.0f;
+    float hintPillH = 0.0f;
 
     ComPtr<ID2D1Factory> d2dFactory;
     ComPtr<IDWriteFactory> dwriteFactory;
     ComPtr<ID2D1DCRenderTarget> renderTarget;
+    ComPtr<ID2D1Bitmap> frozenBitmap;
     ComPtr<IDWriteTextFormat> hintFormat;
 
     ~OverlayWindow() {
@@ -120,6 +150,7 @@ struct ScreenCapture::OverlayWindow {
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }
+        frozenBitmap.Reset();
         renderTarget.Reset();
         if (dib) DeleteObject(dib);
         if (memDc) DeleteDC(memDc);
@@ -155,16 +186,44 @@ struct ScreenCapture::OverlayWindow {
         RECT rc{0, 0, width, height};
         if (FAILED(renderTarget->BindDC(memDc, &rc))) return false;
 
+        if (!frozenBg.Empty() && frozenBg.width == width && frozenBg.height == height) {
+            D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f, 96.0f);
+            renderTarget->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)),
+                frozenBg.bgra.data(),
+                static_cast<UINT32>(width * 4),
+                &bmpProps,
+                &frozenBitmap);
+        }
+
         if (hasHint && dwriteFactory) {
+            static constexpr wchar_t kHintText[] = L"拖动框选文字   ·   Esc 取消";
             float fontPx = static_cast<float>(13.0 * dpiScale);
             dwriteFactory->CreateTextFormat(
                 L"Microsoft YaHei UI", nullptr,
                 DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                 fontPx, L"zh-CN", &hintFormat);
             if (hintFormat) {
+                hintFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                ComPtr<IDWriteTextLayout> layout;
+                if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                        kHintText, static_cast<UINT32>(std::wcslen(kHintText)),
+                        hintFormat.Get(), 2000.0f, 200.0f, &layout)) && layout) {
+                    DWRITE_TEXT_METRICS metrics{};
+                    if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                        hintPillW = std::ceil(metrics.widthIncludingTrailingWhitespace) +
+                                    static_cast<float>(28.0 * dpiScale);
+                        hintPillH = std::ceil(metrics.height) +
+                                    static_cast<float>(16.0 * dpiScale);
+                    }
+                }
                 hintFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 hintFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
+            if (hintPillW <= 0.0f) hintPillW = static_cast<float>(210.0 * dpiScale);
+            if (hintPillH <= 0.0f) hintPillH = static_cast<float>(34.0 * dpiScale);
         }
         return true;
     }
@@ -180,15 +239,20 @@ struct ScreenCapture::OverlayWindow {
         renderTarget->BeginDraw();
         renderTarget->Clear(D2D1::ColorF(0, 0, 0, 0.0f));
 
+        float fw = static_cast<float>(width);
+        float fh = static_cast<float>(height);
+
+        if (frozenBitmap) {
+            renderTarget->DrawBitmap(frozenBitmap.Get(), D2D1::RectF(0, 0, fw, fh),
+                                     1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        }
+
         ComPtr<ID2D1SolidColorBrush> shadeBrush;
         ComPtr<ID2D1SolidColorBrush> whiteBrush;
         ComPtr<ID2D1SolidColorBrush> blackBrush;
         renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 74.0f / 255.0f), &shadeBrush);
         renderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBrush);
         renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &blackBrush);
-
-        float fw = static_cast<float>(width);
-        float fh = static_cast<float>(height);
 
         if (dragging) {
             float left   = static_cast<float>(std::min(startPt.x, currentPt.x));
@@ -201,8 +265,10 @@ struct ScreenCapture::OverlayWindow {
                 renderTarget->FillRectangle(D2D1::RectF(0, bottom, fw, fh), shadeBrush.Get());
                 renderTarget->FillRectangle(D2D1::RectF(0, top, left, bottom), shadeBrush.Get());
                 renderTarget->FillRectangle(D2D1::RectF(right, top, fw, bottom), shadeBrush.Get());
-                renderTarget->DrawRectangle(D2D1::RectF(left + 0.5f, top + 0.5f, right - 0.5f, bottom - 0.5f),
-                                            whiteBrush.Get(), 1.0f);
+                float strokePx = static_cast<float>(std::max(1.0, std::round(dpiScale)));
+                float half = strokePx * 0.5f;
+                renderTarget->DrawRectangle(D2D1::RectF(left + half, top + half, right - half, bottom - half),
+                                            whiteBrush.Get(), strokePx);
             } else {
                 renderTarget->FillRectangle(D2D1::RectF(0, 0, fw, fh), shadeBrush.Get());
             }
@@ -210,8 +276,8 @@ struct ScreenCapture::OverlayWindow {
             renderTarget->FillRectangle(D2D1::RectF(0, 0, fw, fh), shadeBrush.Get());
 
             if (hasHint && hintFormat) {
-                float pillW = static_cast<float>(196.0 * dpiScale);
-                float pillH = static_cast<float>(34.0 * dpiScale);
+                float pillW = hintPillW;
+                float pillH = hintPillH;
                 float pillX = (fw - pillW) * 0.5f;
                 float pillY = static_cast<float>(54.0 * dpiScale);
                 float inflate = static_cast<float>(10.0 * dpiScale);
@@ -257,10 +323,10 @@ void ScreenCapture::Cancel() noexcept {
     if (active_) Finish(std::nullopt);
 }
 
-void ScreenCapture::Finish(std::optional<ScreenRegion> result) noexcept {
+void ScreenCapture::Finish(std::optional<CapturedSelection> result) noexcept {
     if (!active_ || finished_) return;
     finished_ = true;
-    result_ = result;
+    result_ = std::move(result);
 
     HWND activeFg = GetForegroundWindow();
     bool hadOverlayFocus = false;
@@ -269,15 +335,16 @@ void ScreenCapture::Finish(std::optional<ScreenRegion> result) noexcept {
     }
     overlays_.clear();
 
-    if (hadOverlayFocus && previousWindow_ && (restoreFocus_ || !result)) {
+    if (hadOverlayFocus && previousWindow_ && (restoreFocus_ || !result_)) {
         SetForegroundWindow(previousWindow_);
     }
 }
 
-std::optional<ScreenRegion> ScreenCapture::SelectRegion(bool restoreFocus) {
+std::optional<CapturedSelection> ScreenCapture::SelectRegion(bool restoreFocus, int maxDimension) {
     Cancel();
     previousWindow_ = GetForegroundWindow();
     restoreFocus_ = restoreFocus;
+    maxDimension_ = maxDimension;
     result_.reset();
     finished_ = false;
     active_ = true;
@@ -304,17 +371,35 @@ std::optional<ScreenRegion> ScreenCapture::SelectRegion(bool restoreFocus) {
         return std::nullopt;
     }
 
+    // Pre-freeze every monitor's desktop pixels BEFORE creating or activating any overlay window
+    // so transient hover tooltips, context menus, and dropdowns remain frozen on screen.
+    DwmFlush();
+    std::vector<RawBitmap> frozenMonitors(monitors.size());
+    if (HDC screenDc = GetDC(nullptr)) {
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            const RECT& mb = monitors[i].bounds;
+            int mw = mb.right - mb.left;
+            int mh = mb.bottom - mb.top;
+            if (mw > 0 && mh > 0) {
+                CopyScreenPixels(screenDc, mb, mw, mh, frozenMonitors[i]);
+            }
+        }
+        ReleaseDC(nullptr, screenDc);
+    }
+
     POINT cursor{};
     GetCursorPos(&cursor);
     OverlayWindow* activeOverlay = nullptr;
 
-    for (const auto& mon : monitors) {
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        const auto& mon = monitors[i];
         auto ov = std::make_unique<OverlayWindow>();
         ov->owner = this;
         ov->bounds = mon.bounds;
         ov->hasHint = PtInRect(&mon.bounds, cursor) != FALSE;
         POINT center{(mon.bounds.left + mon.bounds.right) / 2, (mon.bounds.top + mon.bounds.bottom) / 2};
         ov->dpiScale = DpiScaleForMonitorPoint(center);
+        ov->frozenBg = std::move(frozenMonitors[i]);
 
         if (!ov->InitSurface(d2d.Get(), dw.Get())) continue;
 
@@ -344,10 +429,13 @@ std::optional<ScreenRegion> ScreenCapture::SelectRegion(bool restoreFocus) {
     }
 
     MSG msg{};
-    while (!finished_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_QUIT) {
+    while (!finished_) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
             Finish(std::nullopt);
-            PostQuitMessage(static_cast<int>(msg.wParam));
+            if (gm == 0) {
+                PostQuitMessage(static_cast<int>(msg.wParam));
+            }
             break;
         }
         TranslateMessage(&msg);
@@ -356,7 +444,7 @@ std::optional<ScreenRegion> ScreenCapture::SelectRegion(bool restoreFocus) {
 
     overlays_.clear();
     active_ = false;
-    return result_;
+    return std::move(result_);
 }
 
 LRESULT CALLBACK ScreenCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -382,11 +470,29 @@ LRESULT CALLBACK ScreenCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wPara
             }
             break;
 
+        case WM_ACTIVATEAPP:
+            if (wParam == FALSE) {
+                ov->owner->Finish(std::nullopt);
+                return 0;
+            }
+            break;
+
         case WM_RBUTTONDOWN:
+            ov->dragging = false;
+            ov->rightCancelling = true;
+            SetCapture(hwnd);
+            return 0;
+
+        case WM_RBUTTONUP:
+            if (ov->rightCancelling) {
+                ov->rightCancelling = false;
+                ReleaseCapture();
+            }
             ov->owner->Finish(std::nullopt);
             return 0;
 
         case WM_LBUTTONDOWN: {
+            if (ov->rightCancelling) return 0;
             SetForegroundWindow(hwnd);
             POINT pt = ov->ClampClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             ov->dragging = true;
@@ -411,24 +517,42 @@ LRESULT CALLBACK ScreenCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wPara
             ov->dragging = false;
             ReleaseCapture();
 
+            int minPx = std::max(4, static_cast<int>(std::lround(4.0 * ov->dpiScale)));
             int selW = std::abs(endPt.x - startPt.x);
             int selH = std::abs(endPt.y - startPt.y);
-            if (selW < 4 || selH < 4) {
+            if (selW < minPx || selH < minPx) {
                 ov->Render(endPt);
                 return 0;
             }
 
+            int localLeft   = std::min(startPt.x, endPt.x);
+            int localTop    = std::min(startPt.y, endPt.y);
+            int localRight  = std::max(startPt.x, endPt.x);
+            int localBottom = std::max(startPt.y, endPt.y);
+
             RECT screenSel{
-                ov->bounds.left + std::min(startPt.x, endPt.x),
-                ov->bounds.top  + std::min(startPt.y, endPt.y),
-                ov->bounds.left + std::max(startPt.x, endPt.x),
-                ov->bounds.top  + std::max(startPt.y, endPt.y)
+                ov->bounds.left + localLeft,
+                ov->bounds.top  + localTop,
+                ov->bounds.left + localRight,
+                ov->bounds.top  + localBottom
             };
             RECT clipped{};
             if (IntersectRect(&clipped, &screenSel, &ov->bounds) &&
                 (clipped.right - clipped.left) > 0 && (clipped.bottom - clipped.top) > 0) {
                 POINT anchor{ov->bounds.left + endPt.x, ov->bounds.top + endPt.y};
-                ov->owner->Finish(ScreenRegion{clipped, anchor});
+                ScreenRegion region{clipped, anchor};
+                RawBitmap cropped = CropFromFrozenMonitor(
+                    ov->frozenBg,
+                    clipped.left - ov->bounds.left,
+                    clipped.top - ov->bounds.top,
+                    clipped.right - clipped.left,
+                    clipped.bottom - clipped.top);
+                if (cropped.Empty()) {
+                    try {
+                        cropped = ScreenCapture::Capture(region, ov->owner->maxDimension_);
+                    } catch (...) {}
+                }
+                ov->owner->Finish(CapturedSelection{region, std::move(cropped)});
             } else {
                 ov->Render(endPt);
             }
@@ -436,6 +560,7 @@ LRESULT CALLBACK ScreenCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
 
         case WM_CAPTURECHANGED:
+            ov->rightCancelling = false;
             if (ov->dragging) {
                 ov->dragging = false;
                 POINT cursor{};

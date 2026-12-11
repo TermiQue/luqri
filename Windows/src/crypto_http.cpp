@@ -45,28 +45,83 @@ std::array<uint8_t, 32> ComputeSha256OrHmac(std::span<const uint8_t> key,
     return digest;
 }
 
-struct CancellableWinHttpHandle {
-    std::mutex mutex;
-    HINTERNET handle = nullptr;
+class CancellableWinHttpState {
+public:
+    CancellableWinHttpState(HINTERNET conn, HINTERNET req) noexcept
+        : conn_(conn), req_(req) {}
+    ~CancellableWinHttpState() { CancelAndClose(); }
 
-    explicit CancellableWinHttpHandle(HINTERNET h) noexcept : handle(h) {}
-    ~CancellableWinHttpHandle() { Close(); }
+    CancellableWinHttpState(const CancellableWinHttpState&) = delete;
+    CancellableWinHttpState& operator=(const CancellableWinHttpState&) = delete;
 
-    void Close() noexcept {
-        HINTERNET h = nullptr;
+    class OpGuard {
+    public:
+        OpGuard(CancellableWinHttpState& st, HINTERNET h) noexcept : st_(&st), h_(h) {}
+        ~OpGuard() { if (st_ && h_) st_->EndOp(); }
+        OpGuard(const OpGuard&) = delete;
+        OpGuard& operator=(const OpGuard&) = delete;
+        [[nodiscard]] HINTERNET Get() const noexcept { return h_; }
+    private:
+        CancellableWinHttpState* st_ = nullptr;
+        HINTERNET h_ = nullptr;
+    };
+
+    OpGuard BeginOp() {
+        std::lock_guard lock(mutex_);
+        if (closing_ || !req_) throw OperationCancelledError();
+        ++activeOps_;
+        return OpGuard(*this, req_);
+    }
+
+    void EndOp() noexcept {
+        HINTERNET reqToClose = nullptr;
+        HINTERNET connToClose = nullptr;
         {
-            std::lock_guard lock(mutex);
-            h = handle;
-            handle = nullptr;
+            std::lock_guard lock(mutex_);
+            if (--activeOps_ == 0 && closing_) {
+                reqToClose = req_;
+                connToClose = conn_;
+                req_ = nullptr;
+                conn_ = nullptr;
+            }
         }
-        if (h) WinHttpCloseHandle(h);
+        if (reqToClose) WinHttpCloseHandle(reqToClose);
+        if (connToClose) WinHttpCloseHandle(connToClose);
     }
 
-    HINTERNET Get() noexcept {
-        std::lock_guard lock(mutex);
-        return handle;
+    void CancelAndClose() noexcept {
+        HINTERNET reqToCloseNow = nullptr;
+        HINTERNET connToCloseNow = nullptr;
+        {
+            std::lock_guard lock(mutex_);
+            closing_ = true;
+            reqToCloseNow = req_;
+            req_ = nullptr;
+            if (activeOps_ == 0) {
+                connToCloseNow = conn_;
+                conn_ = nullptr;
+            }
+        }
+        if (reqToCloseNow) WinHttpCloseHandle(reqToCloseNow);
+        if (connToCloseNow) WinHttpCloseHandle(connToCloseNow);
     }
+
+private:
+    std::mutex mutex_;
+    HINTERNET conn_ = nullptr;
+    HINTERNET req_ = nullptr;
+    int activeOps_ = 0;
+    bool closing_ = false;
 };
+
+std::string SanitizeHeaderToken(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        if (c != '\r' && c != '\n') out.push_back(c);
+    }
+    return out;
+}
 
 } // namespace
 
@@ -137,9 +192,10 @@ std::string NewUuidString() {
 }
 
 std::vector<uint8_t> DpapiProtect(std::span<const uint8_t> plain) {
+    static const BYTE kDummy = 0;
     DATA_BLOB inBlob{};
     inBlob.cbData = static_cast<DWORD>(plain.size());
-    inBlob.pbData = plain.empty() ? nullptr : const_cast<BYTE*>(plain.data());
+    inBlob.pbData = plain.empty() ? const_cast<BYTE*>(&kDummy) : const_cast<BYTE*>(plain.data());
     DATA_BLOB outBlob{};
     if (!CryptProtectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
         throw AppError("无法使用系统 DPAPI 加密本地密钥。");
@@ -271,7 +327,7 @@ void WriteFileAtomically(const std::filesystem::path& path, std::span<const uint
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     std::filesystem::path tmp = path;
-    tmp += L".tmp";
+    tmp += L"." + ToWide(RandomHex(6)) + L".tmp";
 
     {
         UniqueHandle file(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -346,63 +402,82 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
 
     HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), host.c_str(), parts.nPort, 0);
     if (!conn) throw NetworkError("无法创建网络连接。");
-    struct ConnCloser {
-        HINTERNET h;
-        ~ConnCloser() { if (h) WinHttpCloseHandle(h); }
-    } closeConn{conn};
 
     std::wstring method = ToWide(req.method);
     DWORD openFlags = WINHTTP_FLAG_REFRESH | (secure ? WINHTTP_FLAG_SECURE : 0);
     HINTERNET rawRequest = WinHttpOpenRequest(conn, method.c_str(), pathAndQuery.c_str(),
                                               nullptr, WINHTTP_NO_REFERER,
                                               WINHTTP_DEFAULT_ACCEPT_TYPES, openFlags);
-    if (!rawRequest) throw NetworkError("无法创建 HTTP 请求。");
+    if (!rawRequest) {
+        WinHttpCloseHandle(conn);
+        throw NetworkError("无法创建 HTTP 请求。");
+    }
 
-    auto requestGuard = std::make_shared<CancellableWinHttpHandle>(rawRequest);
-    token.OnCancel([requestGuard]() { requestGuard->Close(); });
+    auto state = std::make_shared<CancellableWinHttpState>(conn, rawRequest);
+    struct StateCloser {
+        std::shared_ptr<CancellableWinHttpState> st;
+        ~StateCloser() { if (st) st->CancelAndClose(); }
+    } closeState{state};
 
-    int t = std::max(3000, req.timeoutMs);
-    WinHttpSetTimeouts(rawRequest, t, t, t, t);
+    auto cancelReg = token.RegisterCancel([state]() { state->CancelAndClose(); });
 
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(rawRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    {
+        auto op = state->BeginOp();
+        int t = std::max(3000, req.timeoutMs);
+        int connectT = std::min(10000, t);
+        WinHttpSetTimeouts(op.Get(), connectT, connectT, t, t);
 
-    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-    WinHttpSetOption(rawRequest, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(op.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-    for (const auto& [name, val] : req.headers) {
-        if (name.empty()) continue;
-        std::wstring line = ToWide(name) + L": " + ToWide(val);
-        WinHttpAddRequestHeaders(rawRequest, line.c_str(), static_cast<DWORD>(line.size()),
-                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        WinHttpSetOption(op.Get(), WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+
+        for (const auto& [name, val] : req.headers) {
+            std::string cleanName = SanitizeHeaderToken(TrimView(name));
+            if (cleanName.empty()) continue;
+            std::string cleanVal = SanitizeHeaderToken(val);
+            std::wstring line = ToWide(cleanName) + L": " + ToWide(cleanVal);
+            WinHttpAddRequestHeaders(op.Get(), line.c_str(), static_cast<DWORD>(line.size()),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        }
     }
 
     token.ThrowIfCancelled();
 
     LPVOID bodyPtr = req.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<uint8_t*>(req.body.data());
     DWORD bodyLen = static_cast<DWORD>(req.body.size());
-    if (!WinHttpSendRequest(rawRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
-        DWORD err = GetLastError();
-        token.ThrowIfCancelled();
-        if (err == ERROR_WINHTTP_TIMEOUT) throw OperationCancelledError();
-        throw NetworkError("网络请求发送失败。");
+    {
+        auto op = state->BeginOp();
+        if (!WinHttpSendRequest(op.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
+            DWORD err = GetLastError();
+            token.ThrowIfCancelled();
+            if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
+            throw NetworkError("网络请求发送失败。");
+        }
     }
 
-    if (!WinHttpReceiveResponse(rawRequest, nullptr)) {
-        DWORD err = GetLastError();
-        token.ThrowIfCancelled();
-        if (err == ERROR_WINHTTP_TIMEOUT) throw OperationCancelledError();
-        throw NetworkError("网络响应接收失败。");
+    {
+        auto op = state->BeginOp();
+        if (!WinHttpReceiveResponse(op.Get(), nullptr)) {
+            DWORD err = GetLastError();
+            token.ThrowIfCancelled();
+            if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
+            throw NetworkError("网络响应接收失败。");
+        }
     }
 
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
-    if (!WinHttpQueryHeaders(rawRequest,
-                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX,
-                             &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
-        token.ThrowIfCancelled();
-        throw NetworkError("无法读取 HTTP 状态码。");
+    {
+        auto op = state->BeginOp();
+        if (!WinHttpQueryHeaders(op.Get(),
+                                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX,
+                                 &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+            token.ThrowIfCancelled();
+            throw NetworkError("无法读取 HTTP 状态码。");
+        }
     }
 
     HttpResponse response;
@@ -411,11 +486,14 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
     while (true) {
         token.ThrowIfCancelled();
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(rawRequest, &avail)) {
-            DWORD err = GetLastError();
-            token.ThrowIfCancelled();
-            if (err == ERROR_WINHTTP_TIMEOUT) throw OperationCancelledError();
-            throw NetworkError("读取网络数据流失败。");
+        {
+            auto op = state->BeginOp();
+            if (!WinHttpQueryDataAvailable(op.Get(), &avail)) {
+                DWORD err = GetLastError();
+                token.ThrowIfCancelled();
+                if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
+                throw NetworkError("读取网络数据流失败。");
+            }
         }
         if (avail == 0) break;
         if (response.body.size() + avail > 32 * 1024 * 1024) {
@@ -424,17 +502,21 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
         size_t prev = response.body.size();
         response.body.resize(prev + avail);
         DWORD downloaded = 0;
-        if (!WinHttpReadData(rawRequest, response.body.data() + prev, avail, &downloaded)) {
-            DWORD err = GetLastError();
-            token.ThrowIfCancelled();
-            if (err == ERROR_WINHTTP_TIMEOUT) throw OperationCancelledError();
-            throw NetworkError("下载网络数据块失败。");
+        {
+            auto op = state->BeginOp();
+            if (!WinHttpReadData(op.Get(), response.body.data() + prev, avail, &downloaded)) {
+                DWORD err = GetLastError();
+                token.ThrowIfCancelled();
+                if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
+                throw NetworkError("下载网络数据块失败。");
+            }
         }
         response.body.resize(prev + downloaded);
         if (downloaded == 0) break;
     }
 
-    requestGuard->Close();
+    cancelReg.Unregister();
+    state->CancelAndClose();
     return response;
 }
 

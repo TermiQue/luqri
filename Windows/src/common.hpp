@@ -98,65 +98,132 @@ struct ComInitializer {
     ComInitializer& operator=(const ComInitializer&) = delete;
 };
 
+struct CancellationState {
+    std::atomic<bool> cancelled{false};
+    std::mutex mutex;
+    uint64_t nextId = 1;
+    std::vector<std::pair<uint64_t, std::function<void()>>> callbacks;
+};
+
+class CancellationRegistration {
+public:
+    CancellationRegistration() noexcept = default;
+    CancellationRegistration(std::weak_ptr<CancellationState> state, uint64_t id) noexcept
+        : state_(std::move(state)), id_(id) {}
+
+    ~CancellationRegistration() { Unregister(); }
+
+    CancellationRegistration(const CancellationRegistration&) = delete;
+    CancellationRegistration& operator=(const CancellationRegistration&) = delete;
+
+    CancellationRegistration(CancellationRegistration&& other) noexcept
+        : state_(std::move(other.state_)), id_(other.id_) {
+        other.id_ = 0;
+    }
+
+    CancellationRegistration& operator=(CancellationRegistration&& other) noexcept {
+        if (this != &other) {
+            Unregister();
+            state_ = std::move(other.state_);
+            id_ = other.id_;
+            other.id_ = 0;
+        }
+        return *this;
+    }
+
+    void Unregister() noexcept {
+        if (id_ == 0) return;
+        if (auto st = state_.lock()) {
+            std::lock_guard lock(st->mutex);
+            auto& cbs = st->callbacks;
+            for (auto it = cbs.begin(); it != cbs.end(); ++it) {
+                if (it->first == id_) {
+                    cbs.erase(it);
+                    break;
+                }
+            }
+        }
+        id_ = 0;
+        state_.reset();
+    }
+
+private:
+    std::weak_ptr<CancellationState> state_;
+    uint64_t id_ = 0;
+};
+
 class CancellationToken {
 public:
     CancellationToken() = default;
-    explicit CancellationToken(std::shared_ptr<std::atomic<bool>> flag,
-                               std::shared_ptr<std::mutex> cbMutex = nullptr,
-                               std::shared_ptr<std::vector<std::function<void()>>> callbacks = nullptr)
-        : flag_(std::move(flag)), cbMutex_(std::move(cbMutex)), callbacks_(std::move(callbacks)) {}
+    explicit CancellationToken(std::shared_ptr<CancellationState> state) noexcept
+        : state_(std::move(state)) {}
 
     [[nodiscard]] bool IsCancelled() const noexcept {
-        return flag_ && flag_->load(std::memory_order_acquire);
+        return state_ && state_->cancelled.load(std::memory_order_acquire);
     }
 
     void ThrowIfCancelled() const {
         if (IsCancelled()) throw OperationCancelledError();
     }
 
-    void OnCancel(std::function<void()> callback) const {
-        if (!flag_ || !cbMutex_ || !callbacks_) return;
+    [[nodiscard]] CancellationRegistration RegisterCancel(std::function<void()> callback) const {
+        if (!state_ || !callback) return {};
         bool fireNow = false;
+        uint64_t id = 0;
         {
-            std::lock_guard lock(*cbMutex_);
-            if (flag_->load(std::memory_order_acquire)) {
+            std::lock_guard lock(state_->mutex);
+            if (state_->cancelled.load(std::memory_order_acquire)) {
                 fireNow = true;
             } else {
-                callbacks_->push_back(std::move(callback));
+                id = state_->nextId++;
+                state_->callbacks.emplace_back(id, std::move(callback));
             }
         }
-        if (fireNow && callback) callback();
+        if (fireNow) {
+            callback();
+            return {};
+        }
+        return CancellationRegistration(state_, id);
+    }
+
+    void OnCancel(std::function<void()> callback) const {
+        if (!state_ || !callback) return;
+        bool fireNow = false;
+        {
+            std::lock_guard lock(state_->mutex);
+            if (state_->cancelled.load(std::memory_order_acquire)) {
+                fireNow = true;
+            } else {
+                state_->callbacks.emplace_back(0, std::move(callback));
+            }
+        }
+        if (fireNow) callback();
     }
 
 private:
-    std::shared_ptr<std::atomic<bool>> flag_;
-    std::shared_ptr<std::mutex> cbMutex_;
-    std::shared_ptr<std::vector<std::function<void()>>> callbacks_;
+    std::shared_ptr<CancellationState> state_;
 };
 
 class CancellationSource {
 public:
-    CancellationSource()
-        : flag_(std::make_shared<std::atomic<bool>>(false)),
-          cbMutex_(std::make_shared<std::mutex>()),
-          callbacks_(std::make_shared<std::vector<std::function<void()>>>()) {}
+    CancellationSource() : state_(std::make_shared<CancellationState>()) {}
 
-    [[nodiscard]] CancellationToken Token() const {
-        return CancellationToken(flag_, cbMutex_, callbacks_);
+    [[nodiscard]] CancellationToken Token() const noexcept {
+        return CancellationToken(state_);
     }
 
     [[nodiscard]] bool IsCancelled() const noexcept {
-        return flag_->load(std::memory_order_acquire);
+        return state_->cancelled.load(std::memory_order_acquire);
     }
 
     void Cancel() noexcept {
-        std::vector<std::function<void()>> toFire;
+        std::vector<std::pair<uint64_t, std::function<void()>>> toFire;
         {
-            std::lock_guard lock(*cbMutex_);
-            if (flag_->exchange(true, std::memory_order_acq_rel)) return;
-            toFire.swap(*callbacks_);
+            std::lock_guard lock(state_->mutex);
+            if (state_->cancelled.exchange(true, std::memory_order_acq_rel)) return;
+            toFire.swap(state_->callbacks);
         }
-        for (auto& fn : toFire) {
+        for (auto& [_, fn] : toFire) {
             try {
                 if (fn) fn();
             } catch (...) {}
@@ -164,9 +231,7 @@ public:
     }
 
 private:
-    std::shared_ptr<std::atomic<bool>> flag_;
-    std::shared_ptr<std::mutex> cbMutex_;
-    std::shared_ptr<std::vector<std::function<void()>>> callbacks_;
+    std::shared_ptr<CancellationState> state_;
 };
 
 inline std::wstring ToWide(std::string_view utf8) {
@@ -203,12 +268,21 @@ inline std::string Trim(std::string_view sv) {
     return std::string(TrimView(sv));
 }
 
+inline bool IsWideSpaceOrZeroWidth(wchar_t c) noexcept {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\f' || c == L'\v' ||
+           c == 0x00A0 || c == 0x200B || c == 0x3000 || c == 0xFEFF;
+}
+
 inline std::wstring TrimWide(std::wstring_view sv) {
     size_t start = 0;
-    while (start < sv.size() && (sv[start] == L' ' || sv[start] == L'\t' || sv[start] == L'\r' || sv[start] == L'\n' || sv[start] == 0x3000)) ++start;
+    while (start < sv.size() && IsWideSpaceOrZeroWidth(sv[start])) ++start;
     size_t end = sv.size();
-    while (end > start && (sv[end - 1] == L' ' || sv[end - 1] == L'\t' || sv[end - 1] == L'\r' || sv[end - 1] == L'\n' || sv[end - 1] == 0x3000)) --end;
+    while (end > start && IsWideSpaceOrZeroWidth(sv[end - 1])) --end;
     return std::wstring(sv.substr(start, end - start));
+}
+
+inline std::string TrimUtf8(std::string_view utf8) {
+    return ToUtf8(TrimWide(ToWide(utf8)));
 }
 
 inline bool HasNonWhitespace(std::string_view utf8) {

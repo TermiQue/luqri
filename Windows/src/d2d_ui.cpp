@@ -55,7 +55,7 @@ ThemePalette ThemePalette::Detect() {
         p.surface            = ColorFromHex(0xFFFFFF);
         p.settingsCard       = ColorFromHex(0xF5F6F8);
         p.sidebarTint        = ColorFromHex(0xEEF0F4, 0.43f);
-        p.sidebarFallback    = ColorFromHex(0xECEEF2, 0.96f);
+        p.sidebarFallback    = ColorFromHex(0xECEEF2, 1.0f);
         p.sidebarBorder      = ColorFromHex(0x000000, 0.09f);
         p.navActive          = ColorFromHex(0x000000, 0.085f);
         p.navHover           = ColorFromHex(0x000000, 0.045f);
@@ -78,7 +78,7 @@ ThemePalette ThemePalette::Detect() {
         p.surface            = ColorFromHex(0x202020);
         p.settingsCard       = ColorFromHex(0x292929);
         p.sidebarTint        = ColorFromHex(0x1A1A1D, 0.48f);
-        p.sidebarFallback    = ColorFromHex(0x1A1A1D, 0.96f);
+        p.sidebarFallback    = ColorFromHex(0x1A1A1D, 1.0f);
         p.sidebarBorder      = ColorFromHex(0xFFFFFF, 0.14f);
         p.navActive          = ColorFromHex(0xFFFFFF, 0.135f);
         p.navHover           = ColorFromHex(0xFFFFFF, 0.07f);
@@ -143,43 +143,51 @@ void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners) noexcept 
     }
 }
 
-bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx) noexcept {
-    if (!hwnd) return false;
-    ApplyDwmWindowFrame(hwnd, darkTheme, true);
+bool IsWindows11OrGreater() noexcept {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    struct RtlOsVersionInfoW {
+        ULONG dwOSVersionInfoSize;
+        ULONG dwMajorVersion;
+        ULONG dwMinorVersion;
+        ULONG dwBuildNumber;
+        ULONG dwPlatformId;
+        WCHAR szCSDVersion[128];
+    };
+    using FnRtlGetVersion = LONG(WINAPI*)(RtlOsVersionInfoW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto rtlGetVersion = ntdll ? reinterpret_cast<FnRtlGetVersion>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+    RtlOsVersionInfoW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (rtlGetVersion && rtlGetVersion(&vi) == 0) {
+        cached = (vi.dwMajorVersion > 10 || (vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 22000)) ? 1 : 0;
+    } else {
+        cached = 0;
+    }
+    return cached != 0;
+}
 
+bool IsClientAnimationEnabled() noexcept {
     HIGHCONTRASTW hc{};
     hc.cbSize = sizeof(hc);
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
         ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0)) {
         return false;
     }
-
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_READ, &key) == ERROR_SUCCESS) {
-        DWORD trans = 1;
-        DWORD sz = sizeof(trans);
-        if (RegQueryValueExW(key, L"EnableTransparency", nullptr, nullptr,
-                             reinterpret_cast<LPBYTE>(&trans), &sz) == ERROR_SUCCESS && trans == 0) {
-            RegCloseKey(key);
-            return false;
-        }
-        RegCloseKey(key);
+    BOOL anim = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0) && !anim) {
+        return false;
     }
+    return true;
+}
 
-    MARGINS margins = (leftGlassPx > 0)
-        ? MARGINS{leftGlassPx, 0, 0, 0}
-        : MARGINS{-1, -1, -1, -1};
-    DwmExtendFrameIntoClientArea(hwnd, &margins);
+namespace {
 
-    // Windows 11 22H2+ Desktop Acrylic (DWMSBT_TRANSIENTWINDOW = 3)
-    int backdrop = 3;
-    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)))) {
-        return true;
-    }
+void ResetDwmBackdrop(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    int noneBackdrop = 1; // DWMSBT_NONE
+    DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &noneBackdrop, sizeof(noneBackdrop));
 
-    // Fallback for Windows 10 / older Win11 builds via SetWindowCompositionAttribute
     struct AccentPolicy {
         int state;
         int flags;
@@ -196,22 +204,99 @@ bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx) noexce
     static auto setComp = user32
         ? reinterpret_cast<FnSetComp>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
         : nullptr;
-    if (!setComp) return false;
+    if (setComp) {
+        AccentPolicy policy{0 /* ACCENT_DISABLED */, 0, 0, 0};
+        WinCompData data{19, &policy, sizeof(policy)};
+        setComp(hwnd, &data);
+    }
 
-    // When composition fallback blurs the whole window, ensure full sheet of glass is extended.
+    MARGINS zeroMargins{0, 0, 0, 0};
+    DwmExtendFrameIntoClientArea(hwnd, &zeroMargins);
+}
+
+} // namespace
+
+bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx) noexcept {
+    if (!hwnd) return false;
+    ApplyDwmWindowFrame(hwnd, darkTheme, true);
+
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+        ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0)) {
+        ResetDwmBackdrop(hwnd);
+        return false;
+    }
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &key) == ERROR_SUCCESS) {
+        DWORD trans = 1;
+        DWORD sz = sizeof(trans);
+        if (RegQueryValueExW(key, L"EnableTransparency", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(&trans), &sz) == ERROR_SUCCESS && trans == 0) {
+            RegCloseKey(key);
+            ResetDwmBackdrop(hwnd);
+            return false;
+        }
+        RegCloseKey(key);
+    }
+
+    MARGINS margins = (leftGlassPx > 0)
+        ? MARGINS{leftGlassPx, 0, 0, 0}
+        : MARGINS{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+    // Windows 11 22H2+ Desktop Acrylic (DWMSBT_TRANSIENTWINDOW = 3)
+    int backdrop = 3;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)))) {
+        return true;
+    }
+
+    // Fallback for older Windows 11 / Windows 10 builds via SetWindowCompositionAttribute.
+    // On Windows 10 (< Build 22000), avoid ACCENT_ENABLE_ACRYLICBLURBEHIND (state=4) on movable
+    // top-level windows due to OS DWM window-drag lag; use ACCENT_ENABLE_BLURBEHIND (state=3) instead.
+    struct AccentPolicy {
+        int state;
+        int flags;
+        uint32_t gradient;
+        int animId;
+    };
+    struct WinCompData {
+        int attrib;
+        void* data;
+        int size;
+    };
+    using FnSetComp = BOOL(WINAPI*)(HWND, WinCompData*);
+    static HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    static auto setComp = user32
+        ? reinterpret_cast<FnSetComp>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
+        : nullptr;
+    if (!setComp) {
+        ResetDwmBackdrop(hwnd);
+        return false;
+    }
+
     MARGINS fullGlass{-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd, &fullGlass);
 
     AccentPolicy policy{};
-    policy.state = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
-    policy.flags = 2;
-    policy.gradient = darkTheme ? 0x661C1C1Eu : 0x66F2F0EEu;
     WinCompData data{19, &policy, sizeof(policy)};
-    if (setComp(hwnd, &data)) return true;
+    if (IsWindows11OrGreater()) {
+        policy.state = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+        policy.flags = 2;
+        policy.gradient = darkTheme ? 0x661C1C1Eu : 0x66F2F0EEu;
+        if (setComp(hwnd, &data)) return true;
+    }
 
     policy.state = 3; // ACCENT_ENABLE_BLURBEHIND
+    policy.flags = 0;
     policy.gradient = 0;
-    return setComp(hwnd, &data) != FALSE;
+    if (setComp(hwnd, &data)) return true;
+
+    ResetDwmBackdrop(hwnd);
+    return false;
 }
 
 void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept {
@@ -348,6 +433,14 @@ void D2DRenderer::Clear(const D2D1_COLOR_F& color) {
     if (target_) target_->Clear(color);
 }
 
+void D2DRenderer::SetClearTypeText(bool clearType) noexcept {
+    if (target_) {
+        target_->SetTextAntialiasMode(clearType
+            ? D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            : D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+}
+
 void D2DRenderer::PushAxisAlignedClip(const D2D1_RECT_F& rect) {
     if (target_) target_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
@@ -418,6 +511,14 @@ void D2DRenderer::DrawSvg(int resourceId, const D2D1_RECT_F& rc, const D2D1_COLO
     float h = rc.bottom - rc.top;
     if (w <= 0.0f || h <= 0.0f) return;
 
+    float scaleX = w / 24.0f;
+    float scaleY = h / 24.0f;
+    float scale = std::min(scaleX, scaleY);
+    float effectiveStroke = strokeWidth;
+    if (scale > 0.01f && scale < 0.80f) {
+        effectiveStroke = std::min(2.6f, strokeWidth * (0.82f / std::max(0.45f, scale)));
+    }
+
     ComPtr<ID2D1SvgElement> root;
     doc->GetRoot(&root);
     if (root) {
@@ -427,14 +528,11 @@ void D2DRenderer::DrawSvg(int resourceId, const D2D1_RECT_F& rc, const D2D1_COLO
             paint->SetColor(WithAlpha(strokeColor, 1.0f));
         }
         root->SetAttributeValue(L"stroke-opacity", strokeColor.a);
-        root->SetAttributeValue(L"stroke-width", strokeWidth);
+        root->SetAttributeValue(L"stroke-width", effectiveStroke);
     }
 
     D2D1_MATRIX_3X2_F prev{};
     dc5_->GetTransform(&prev);
-    float scaleX = w / 24.0f;
-    float scaleY = h / 24.0f;
-    float scale = std::min(scaleX, scaleY);
     float offX = rc.left + (w - 24.0f * scale) * 0.5f;
     float offY = rc.top  + (h - 24.0f * scale) * 0.5f;
     dc5_->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
@@ -721,6 +819,7 @@ void D2DTextField::EnsureCaretVisible(D2DRenderer& r) {
     }
     float totalW = XForIndex(r, text.size());
     if (totalW <= innerW) scrollX = 0.0f;
+    lastCaretOffsetDip_ = std::clamp(cx - scrollX, 0.0f, innerW);
 }
 
 void D2DTextField::ReplaceSelection(std::wstring_view inserted) {
@@ -848,8 +947,27 @@ bool D2DTextField::OnKeyDown(HWND hwnd, UINT vk, bool ctrl, bool shift) {
                     ReplaceSelection(L"");
                 } else if (caret > 0) {
                     undoSnapshot = text;
-                    text.erase(0, caret);
-                    caret = anchor = 0;
+                    size_t pos = caret;
+                    if (isPassword) {
+                        pos = 0;
+                    } else {
+                        auto isWordChar = [](wchar_t ch) noexcept {
+                            return (ch >= L'0' && ch <= L'9') ||
+                                   (ch >= L'A' && ch <= L'Z') ||
+                                   (ch >= L'a' && ch <= L'z') ||
+                                   ch == L'_' || ch >= 0x80;
+                        };
+                        while (pos > 0 && IsWideSpaceOrZeroWidth(text[pos - 1])) --pos;
+                        if (pos > 0) {
+                            bool word = isWordChar(text[pos - 1]);
+                            while (pos > 0 && !IsWideSpaceOrZeroWidth(text[pos - 1]) &&
+                                   isWordChar(text[pos - 1]) == word) {
+                                --pos;
+                            }
+                        }
+                    }
+                    text.erase(pos, caret - pos);
+                    caret = anchor = pos;
                     if (onChanged) onChanged();
                 }
                 return true;
@@ -942,7 +1060,7 @@ void D2DTextField::UpdateImeWindow(HWND hwnd, float dpiScale) const noexcept {
     if (!imc) return;
     COMPOSITIONFORM cf{};
     cf.dwStyle = CFS_POINT;
-    cf.ptCurrentPos.x = static_cast<LONG>((bounds.left + kFieldPadX) * dpiScale);
+    cf.ptCurrentPos.x = static_cast<LONG>((bounds.left + kFieldPadX + lastCaretOffsetDip_) * dpiScale);
     cf.ptCurrentPos.y = static_cast<LONG>((bounds.bottom - 2.0f) * dpiScale);
     ImmSetCompositionWindow(imc, &cf);
     ImmReleaseContext(hwnd, imc);
@@ -957,6 +1075,7 @@ constexpr const wchar_t* kPopupClass = L"Luqri.PopupMenuWindow";
 struct PopupState {
     HWND hwnd = nullptr;
     HWND owner = nullptr;
+    int controlTag = 0;
     D2DRenderer renderer;
     ThemePalette palette;
     std::vector<PopupMenuItem> items;
@@ -973,11 +1092,19 @@ struct PopupState {
 };
 
 PopupState* g_activePopup = nullptr;
+HWND g_lastDismissedOwner = nullptr;
+int g_lastDismissedTag = 0;
+uint64_t g_lastDismissedTick = 0;
 
 void ClosePopupInternal(PopupState* st, std::optional<int> chosenId) {
     if (!st || st->closing) return;
     st->closing = true;
     if (g_activePopup == st) g_activePopup = nullptr;
+    if (!chosenId) {
+        g_lastDismissedOwner = st->owner;
+        g_lastDismissedTag = st->controlTag;
+        g_lastDismissedTick = TickMs();
+    }
 
     auto chosenCb = std::move(st->onChosen);
     auto dismissCb = std::move(st->onDismissed);
@@ -1057,7 +1184,10 @@ void PaintPopup(PopupState* st) {
 
     r.PopAxisAlignedClip();
     r.DrawOverlayScrollbar(inner, st->contentHeight, st->scrollY, 0.85f, p);
-    r.EndDraw();
+    if (!r.EndDraw()) {
+        r.Attach(st->hwnd, false);
+        InvalidateRect(st->hwnd, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1130,6 +1260,40 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ClosePopupInternal(st, std::nullopt);
                 return 0;
             }
+            if (wParam == VK_UP || wParam == VK_DOWN) {
+                int count = static_cast<int>(st->items.size());
+                if (count > 0) {
+                    int step = (wParam == VK_DOWN) ? 1 : -1;
+                    int cur = st->hoveredIndex;
+                    if (cur < 0 || cur >= count) {
+                        cur = (wParam == VK_DOWN) ? -1 : count;
+                    }
+                    for (int tries = 0; tries < count; ++tries) {
+                        cur = (cur + step + count) % count;
+                        if (st->items[static_cast<size_t>(cur)].enabled) {
+                            st->hoveredIndex = cur;
+                            float top = st->itemTops[static_cast<size_t>(cur)];
+                            float bot = top + st->itemHeights[static_cast<size_t>(cur)];
+                            float viewH = st->heightDip - 8.0f;
+                            if (top < st->scrollY) st->scrollY = top;
+                            else if (bot > st->scrollY + viewH) st->scrollY = bot - viewH;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            break;
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (wParam == VK_RETURN || wParam == VK_SPACE) {
+                if (st->hoveredIndex >= 0 && st->hoveredIndex < static_cast<int>(st->items.size())) {
+                    const auto& item = st->items[static_cast<size_t>(st->hoveredIndex)];
+                    if (item.enabled) {
+                        int id = item.id;
+                        ClosePopupInternal(st, id);
+                    }
+                }
+                return 0;
+            }
             break;
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) {
@@ -1158,10 +1322,21 @@ bool PopupMenu::IsOpen() noexcept {
     return g_activePopup != nullptr;
 }
 
+bool PopupMenu::WasJustDismissedFor(HWND owner, int controlTag) noexcept {
+    if (!owner || controlTag == 0) return false;
+    if (g_lastDismissedOwner != owner || g_lastDismissedTag != controlTag) return false;
+    bool recent = (TickMs() - g_lastDismissedTick) <= 280;
+    if (recent) {
+        g_lastDismissedTag = 0;
+    }
+    return recent;
+}
+
 void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
                      std::vector<PopupMenuItem> items, const ThemePalette& palette,
                      std::function<void(int selectedId)> onChosen,
-                     std::function<void()> onDismissed) {
+                     std::function<void()> onDismissed,
+                     int controlTag) {
     DismissActive();
     if (items.empty()) return;
 
@@ -1176,6 +1351,7 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
 
     auto* st = new PopupState();
     st->owner = owner;
+    st->controlTag = controlTag;
     st->palette = palette;
     st->items = std::move(items);
     st->onChosen = std::move(onChosen);
@@ -1184,18 +1360,28 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
     float scale = GetWindowDpiScale(owner);
     float maxTitleW = minWidthDip;
     float y = 0.0f;
-    for (const auto& it : st->items) {
+    for (size_t idx = 0; idx < st->items.size(); ++idx) {
+        const auto& it = st->items[idx];
+        if (it.selected && it.enabled && st->hoveredIndex < 0) {
+            st->hoveredIndex = static_cast<int>(idx);
+        }
         float rowH = it.subtitle.empty() ? 29.0f : 46.0f;
         st->itemTops.push_back(y);
         st->itemHeights.push_back(rowH);
         y += rowH;
 
-        float estW = static_cast<float>(it.title.size()) * 13.5f + 56.0f +
-                     (it.rightBadge.empty() ? 0.0f : 60.0f);
+        float leadPad = (it.iconResId != 0) ? 25.0f : 20.0f;
+        float badgePad = it.rightBadge.empty() ? 0.0f : 58.0f;
+        float sidePad = 28.0f + leadPad + badgePad;
+        D2D1_SIZE_F titleSz = st->renderer.MeasureText(
+            it.title, 1000.0f, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+        float measuredW = titleSz.width + sidePad;
         if (!it.subtitle.empty()) {
-            estW = std::max(estW, static_cast<float>(it.subtitle.size()) * 12.0f + 56.0f);
+            D2D1_SIZE_F subSz = st->renderer.MeasureText(
+                it.subtitle, 1000.0f, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, false);
+            measuredW = std::max(measuredW, subSz.width + sidePad);
         }
-        maxTitleW = std::max(maxTitleW, std::min(340.0f, estW));
+        maxTitleW = std::max(maxTitleW, std::min(420.0f, std::ceil(measuredW)));
     }
 
     st->contentHeight = y;
@@ -1271,7 +1457,10 @@ LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                                          13.0f, st->palette.ink, DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                                          false, true, false);
-                st->renderer.EndDraw();
+                if (!st->renderer.EndDraw()) {
+                    st->renderer.Attach(hwnd, false);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -1299,6 +1488,10 @@ void ToastOverlay::CloseActive() noexcept {
         DestroyWindow(g_activeToast->hwnd);
     }
     g_activeToast = nullptr;
+}
+
+bool ToastOverlay::IsVisible() noexcept {
+    return g_activeToast != nullptr && g_activeToast->hwnd != nullptr && IsWindow(g_activeToast->hwnd);
 }
 
 void ToastOverlay::Show(std::wstring_view message, POINT screenAnchor,

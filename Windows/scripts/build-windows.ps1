@@ -10,11 +10,58 @@ if (-not $explicit) {
     $Runtime = @('win-x64', 'win-arm64')
 }
 
+function Resolve-VisualStudioInfo {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $installPath = $null
+    $majorVersion = $null
+
+    if (Test-Path -LiteralPath $vswhere) {
+        $installPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1)
+        if (-not $installPath) {
+            $installPath = (& $vswhere -latest -products * -property installationPath 2>$null | Select-Object -First 1)
+        }
+        $ver = (& $vswhere -latest -products * -property installationVersion 2>$null | Select-Object -First 1)
+        if ($ver -match '^(\d+)\.') {
+            $majorVersion = [int]$Matches[1]
+        }
+    }
+
+    if (-not $installPath) {
+        $fallback = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
+        if (Test-Path -LiteralPath $fallback) {
+            $edition = Get-ChildItem -LiteralPath $fallback -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($edition) {
+                $installPath = $edition.FullName
+                $majorVersion = 17
+            }
+        }
+    }
+
+    $generator = switch ($majorVersion) {
+        18 { 'Visual Studio 18 2026' }
+        17 { 'Visual Studio 17 2022' }
+        16 { 'Visual Studio 16 2019' }
+        default { $null }
+    }
+
+    return [PSCustomObject]@{
+        InstallPath = $installPath
+        Generator   = $generator
+    }
+}
+
+$vsInfo = Resolve-VisualStudioInfo
+
 function Test-MsvcArm64 {
-    $vsBase = "${env:ProgramFiles}\Microsoft Visual Studio\2022"
-    if (-not (Test-Path $vsBase)) { return $false }
-    $found = Get-ChildItem -Path $vsBase -Filter "cl.exe" -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match '\\arm64\\cl\.exe$' }
+    if (-not $vsInfo.InstallPath -or -not (Test-Path -LiteralPath $vsInfo.InstallPath)) {
+        return $false
+    }
+    $msvcRoot = Join-Path $vsInfo.InstallPath 'VC\Tools\MSVC'
+    if (-not (Test-Path -LiteralPath $msvcRoot)) {
+        return $false
+    }
+    $found = Get-ChildItem -LiteralPath $msvcRoot -Filter 'cl.exe' -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\bin\\Host[^\\]+\\arm64\\cl\.exe$' }
     return ($null -ne $found)
 }
 
@@ -33,15 +80,24 @@ foreach ($rid in $Runtime) {
     New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
     New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 
-    cmake -S $root -B $buildDir -A $arch | Out-Host
+    $cmakeArgs = @('-S', $root, '-B', $buildDir)
+    if ($vsInfo.Generator) {
+        $cmakeArgs += @('-G', $vsInfo.Generator)
+    }
+    $cmakeArgs += @('-A', $arch)
+
+    & cmake @cmakeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $rid ($LASTEXITCODE)." }
 
-    cmake --build $buildDir --config Release --parallel | Out-Host
+    & cmake --build $buildDir --config Release --parallel | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Luqri native build failed for $rid ($LASTEXITCODE)." }
 
     $builtExe = Join-Path $buildDir "Release\Luqri.exe"
-    if (-not (Test-Path $builtExe)) {
+    if (-not (Test-Path -LiteralPath $builtExe)) {
         $builtExe = Join-Path $buildDir "Luqri.exe"
+    }
+    if (-not (Test-Path -LiteralPath $builtExe)) {
+        throw "Expected built executable was not found at $builtExe."
     }
 
     Get-ChildItem -Path $outputDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force

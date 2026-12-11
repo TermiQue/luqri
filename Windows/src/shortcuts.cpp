@@ -136,7 +136,13 @@ std::string GlobalShortcuts::Change(const CommandInfo& cmd, const Shortcut& shor
         if (hadBinding) preferences_.bindings[cmd.id] = oldBinding;
         else preferences_.bindings.erase(cmd.id);
         suspended_ = wasSuspended;
-        ApplyRegistrations();
+        if (suspended_) {
+            UnregisterAllHotKeys();
+            RemoveHooks();
+            ResetHookState();
+        } else {
+            ApplyRegistrations();
+        }
     };
 
     if (IsUnavailable(cmd.id)) {
@@ -310,7 +316,7 @@ void GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
                 chordTainted_ = true;
             }
         } else {
-            if (PollAsyncMouseButtons() != 0) chordTainted_ = true;
+            if ((PollAsyncMouseButtons() & 0x8000) != 0) chordTainted_ = true;
             int peakCount = std::popcount(chordPeakModifiers_);
 
             if (peakCount >= 2 && !chordReleasedAny_) {

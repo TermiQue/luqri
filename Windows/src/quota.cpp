@@ -28,8 +28,13 @@ std::optional<int64_t> ParseTimestampField(const JsonValue& v) {
 
 // ======================== MonthlyQuota ========================
 
-MonthlyQuota::MonthlyQuota(std::string filePrefix, std::string title, double limit, std::string unit)
-    : filePrefix_(std::move(filePrefix)), title_(std::move(title)), limit_(limit), unit_(std::move(unit)) {}
+MonthlyQuota::MonthlyQuota(std::string filePrefix, std::string title, double limit, std::string unit,
+                           ErrorFormatterFn formatError)
+    : filePrefix_(std::move(filePrefix)),
+      title_(std::move(title)),
+      limit_(limit),
+      unit_(std::move(unit)),
+      formatError_(std::move(formatError)) {}
 
 std::optional<UsageSnapshot> MonthlyQuota::Read(const Credentials& credentials, int64_t nowUnix, bool cached,
                                                 const QueryFn& query, const CancellationToken& token) {
@@ -105,7 +110,8 @@ void MonthlyQuota::Store(State& state, double used, std::optional<int64_t> check
 
 // ======================== VolcengineOcrUsage ========================
 
-VolcengineOcrUsage::VolcengineOcrUsage(QueryFn query) : query_(std::move(query)) {}
+VolcengineOcrUsage::VolcengineOcrUsage(QueryFn query, ErrorFormatterFn formatError)
+    : query_(std::move(query)), formatError_(std::move(formatError)) {}
 
 void VolcengineOcrUsage::State::SaveHistory() {
     JsonValue j = JsonValue::Object();
@@ -213,7 +219,7 @@ void VolcengineOcrUsage::Refresh(State& state, const Credentials& credentials, i
         return;
     } catch (const std::exception& e) {
         if (token.IsCancelled()) throw OperationCancelledError();
-        state.auditError = e.what();
+        state.auditError = formatError_ ? formatError_(e) : std::string(e.what());
         state.checkedAt = nowUnix;
         return;
     }

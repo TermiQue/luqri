@@ -80,7 +80,16 @@ private:
                                                        std::string_view sourceCode,
                                                        std::string_view targetCode,
                                                        const CancellationToken& token) const;
+    std::pair<std::string, std::string> TranslateChunkCognitive(std::string_view chunk,
+                                                                std::string_view sourceCode,
+                                                                std::string_view targetCode,
+                                                                const CancellationToken& token) const;
+    std::string EnsureEdgeBearerToken(bool forceRefresh, const CancellationToken& token) const;
+
     const HttpClient& client_;
+    mutable std::mutex authMutex_;
+    mutable std::string cachedJwt_;
+    mutable int64_t cachedJwtExpiresUnix_ = 0;
 };
 
 class VolcengineService {

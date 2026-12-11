@@ -20,6 +20,7 @@ SetupArchitecture={#SetupBinary}
 ArchitecturesAllowed={#WinArchitecture}
 ArchitecturesInstallIn64BitMode={#WinArchitecture}
 MinVersion=10.0.15063
+CloseApplications=force
 SetupIconFile=Luqri.ico
 UninstallDisplayName=Luqri
 UninstallDisplayIcon={app}\Luqri.exe
@@ -35,8 +36,16 @@ SolidCompression=yes
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[InstallDelete]
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\*.json"
+Type: files; Name: "{app}\*.pdb"
+Type: filesandordirs; Name: "{app}\zh-Hans"
+Type: filesandordirs; Name: "{app}\zh-Hant"
+
 [Files]
-Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishDir}\Luqri.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PublishDir}\Lucide-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Luqri"; Filename: "{app}\Luqri.exe"; WorkingDir: "{app}"
@@ -45,6 +54,55 @@ Name: "{autoprograms}\Luqri"; Filename: "{app}\Luqri.exe"; WorkingDir: "{app}"
 Filename: "{app}\Luqri.exe"; Description: "{cm:LaunchProgram,Luqri}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  WM_CLOSE_MSG = $0010;
+  LUQRI_MUTEX = 'Local\Luqri.Windows';
+
+procedure StopRunningLuqri();
+var
+  Wnd: HWND;
+  WaitStep: Integer;
+  ResultCode: Integer;
+begin
+  if not CheckForMutexes(LUQRI_MUTEX) then
+    Exit;
+
+  Wnd := FindWindowByClassName('Luqri.ResidentHostWindow');
+  if Wnd <> 0 then
+  begin
+    PostMessage(Wnd, WM_CLOSE_MSG, 0, 0);
+    for WaitStep := 1 to 12 do
+    begin
+      Sleep(150);
+      if not CheckForMutexes(LUQRI_MUTEX) then
+        Exit;
+    end;
+  end;
+
+  if CheckForMutexes(LUQRI_MUTEX) then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM Luqri.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for WaitStep := 1 to 10 do
+    begin
+      if not CheckForMutexes(LUQRI_MUTEX) then
+        Break;
+      Sleep(100);
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningLuqri();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningLuqri();
+  Result := True;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Command: String;

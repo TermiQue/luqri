@@ -113,14 +113,19 @@ std::vector<std::string> CloudServices::TextChunks(std::string_view utf8Text, si
 }
 
 std::string CloudServices::DescribeError(std::string_view serviceName, const std::exception& error) {
-    if (dynamic_cast<const OperationCancelledError*>(&error)) {
+    if (dynamic_cast<const TimeoutError*>(&error) ||
+        dynamic_cast<const OperationCancelledError*>(&error)) {
         return "请求超时，请重试。";
     }
+    bool asciiStart = !serviceName.empty() && static_cast<unsigned char>(serviceName.front()) < 0x80;
+    bool asciiEnd   = !serviceName.empty() && static_cast<unsigned char>(serviceName.back()) < 0x80;
+    std::string leading  = asciiStart ? (" " + std::string(serviceName)) : std::string(serviceName);
+    std::string trailing = asciiEnd   ? (std::string(serviceName) + " ") : std::string(serviceName);
     if (dynamic_cast<const NetworkError*>(&error)) {
-        return "无法连接 " + std::string(serviceName) + "，请检查网络后重试。";
+        return "无法连接" + leading + "，请检查网络后重试。";
     }
     if (dynamic_cast<const JsonError*>(&error)) {
-        return std::string(serviceName) + " 返回格式异常，请重试。";
+        return trailing + "返回格式异常，请重试。";
     }
     return error.what();
 }
@@ -281,10 +286,24 @@ std::string OpenAiCompatibleService::SendCompletion(const std::string& endpoint,
         messages.Push(std::move(userMsg));
     }
 
+    auto isOpenAiReasoningModel = [](std::string_view modelName) {
+        std::string lower = ToLowerAscii(TrimView(modelName));
+        if (size_t slash = lower.rfind('/'); slash != std::string::npos) {
+            lower = lower.substr(slash + 1);
+        }
+        auto hasPrefix = [&](std::string_view p) {
+            if (!StartsWithIgnoreCase(lower, p)) return false;
+            return lower.size() == p.size() || lower[p.size()] == '-' || lower[p.size()] == '_';
+        };
+        return hasPrefix("o1") || hasPrefix("o3") || hasPrefix("o4") || hasPrefix("gpt-5");
+    };
+
     JsonValue body = JsonValue::Object();
     body.Set("model", model);
     body.Set("messages", std::move(messages));
-    body.Set("temperature", 0.0);
+    if (!isOpenAiReasoningModel(model)) {
+        body.Set("temperature", 0.0);
+    }
     if (disableThinking) {
         JsonValue kwargs = JsonValue::Object();
         kwargs.Set("enable_thinking", false);
@@ -381,7 +400,9 @@ std::string GoogleTranslateService::Translate(std::string_view text,
         result += split.prefix;
         result += translated;
         result += split.suffix;
-        if (sourceCode == "auto" && !detected.empty()) sourceCode = detected;
+        if (sourceCode == "auto" && !detected.empty() && !EqualsIgnoreCase(detected, targetCode)) {
+            sourceCode = detected;
+        }
     }
     return result;
 }
@@ -417,7 +438,8 @@ std::pair<std::string, std::string> GoogleTranslateService::TranslateChunk(
 
             HttpResponse resp = client_.Send(req, token);
             if (!resp.IsSuccess()) {
-                bool retryable = (resp.statusCode == 429 || resp.statusCode >= 500);
+                bool retryable = (resp.statusCode == 403 || resp.statusCode == 408 ||
+                                  resp.statusCode == 429 || resp.statusCode >= 500);
                 lastErrorMsg = "Google 翻译请求失败（HTTP " + std::to_string(resp.statusCode) + "）。";
                 if (retryable && i + 1 < std::size(kEndpoints)) continue;
                 throw AppError(lastErrorMsg);
@@ -485,9 +507,110 @@ std::string EdgeTranslateService::Translate(std::string_view text,
         result += split.prefix;
         result += translated;
         result += split.suffix;
-        if (sourceCode.empty() && !detected.empty()) sourceCode = detected;
+        if (sourceCode.empty() && !detected.empty() && !EqualsIgnoreCase(detected, targetCode)) {
+            sourceCode = detected;
+        }
     }
     return result;
+}
+
+std::string EdgeTranslateService::EnsureEdgeBearerToken(bool forceRefresh, const CancellationToken& token) const {
+    int64_t now = NowUnixSeconds();
+    {
+        std::lock_guard lock(authMutex_);
+        if (!forceRefresh && !cachedJwt_.empty() && now + 30 < cachedJwtExpiresUnix_) {
+            return cachedJwt_;
+        }
+    }
+
+    static constexpr const char* kUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+
+    HttpRequest authReq;
+    authReq.method = "GET";
+    authReq.url = "https://edge.microsoft.com/translate/auth";
+    authReq.headers.emplace_back("User-Agent", kUa);
+    authReq.headers.emplace_back("Accept", "*/*");
+
+    HttpResponse authResp = client_.Send(authReq, token);
+    if (!authResp.IsSuccess()) {
+        throw AppError("Edge 翻译鉴权失败（HTTP " + std::to_string(authResp.statusCode) + "）。");
+    }
+    std::string jwt = Trim(authResp.Text());
+    if (jwt.empty()) {
+        throw AppError("Edge 翻译未能获取有效鉴权令牌。");
+    }
+
+    {
+        std::lock_guard lock(authMutex_);
+        cachedJwt_ = jwt;
+        cachedJwtExpiresUnix_ = NowUnixSeconds() + 8 * 60;
+    }
+    return jwt;
+}
+
+std::pair<std::string, std::string> EdgeTranslateService::TranslateChunkCognitive(
+    std::string_view chunk,
+    std::string_view sourceCode,
+    std::string_view targetCode,
+    const CancellationToken& token) const {
+
+    static constexpr const char* kUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+
+    std::string url = "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=" +
+                      UrlEncode(targetCode);
+    if (!sourceCode.empty()) {
+        url += "&from=" + UrlEncode(sourceCode);
+    }
+
+    JsonValue item = JsonValue::Object();
+    item.Set("Text", chunk);
+    JsonValue arr = JsonValue::Array();
+    arr.Push(std::move(item));
+    std::string jsonBody = arr.Dump();
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        token.ThrowIfCancelled();
+        std::string jwt = EnsureEdgeBearerToken(attempt > 0, token);
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = url;
+        req.headers.emplace_back("Content-Type", "application/json; charset=utf-8");
+        req.headers.emplace_back("Accept", "application/json");
+        req.headers.emplace_back("Authorization", "Bearer " + jwt);
+        req.headers.emplace_back("User-Agent", kUa);
+        req.SetJsonBody(jsonBody);
+
+        HttpResponse resp = client_.Send(req, token);
+        if ((resp.statusCode == 401 || resp.statusCode == 403) && attempt == 0) {
+            continue;
+        }
+        if (!resp.IsSuccess()) {
+            try {
+                JsonValue errDoc = JsonValue::Parse(resp.body);
+                std::string detail = errDoc.Field("error").Str("message");
+                if (!detail.empty()) {
+                    throw AppError("Edge 翻译返回 HTTP " + std::to_string(resp.statusCode) + " · " + detail);
+                }
+            } catch (const JsonError&) {}
+            throw AppError("Edge 翻译请求失败（HTTP " + std::to_string(resp.statusCode) + "）。");
+        }
+
+        JsonValue root = JsonValue::Parse(resp.body);
+        if (!root.IsArray() || root.Size() == 0) throw AppError("Edge 翻译未返回译文。");
+        const JsonValue& first = root[0];
+        const JsonValue& translations = first.Field("translations");
+        if (!translations.IsArray() || translations.Size() == 0) {
+            throw AppError("Edge 翻译未返回译文。");
+        }
+        std::string translated = translations[0].Str("text");
+        if (translated.empty()) throw AppError("Edge 翻译未返回译文。");
+        std::string detected = first.Field("detectedLanguage").Str("language");
+        return {translated, detected};
+    }
+    throw AppError("Edge 翻译鉴权失效，请重试。");
 }
 
 std::pair<std::string, std::string> EdgeTranslateService::TranslateChunk(
@@ -513,30 +636,49 @@ std::pair<std::string, std::string> EdgeTranslateService::TranslateChunk(
     req.headers.emplace_back("User-Agent", kUa);
     req.SetJsonBody(arr.Dump());
 
-    HttpResponse resp = client_.Send(req, token);
-    if (!resp.IsSuccess()) {
-        try {
-            JsonValue errDoc = JsonValue::Parse(resp.body);
-            std::string detail = errDoc.Field("error").Str("message");
-            if (!detail.empty()) {
-                throw AppError("Edge 翻译返回 HTTP " + std::to_string(resp.statusCode) + " · " + detail);
+    try {
+        HttpResponse resp = client_.Send(req, token);
+        if (!resp.IsSuccess()) {
+            // Fail over to authenticated api-edge.cognitive.microsofttranslator.com endpoint
+            if (resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 404 ||
+                resp.statusCode == 429 || resp.statusCode >= 500) {
+                return TranslateChunkCognitive(chunk, sourceCode, targetCode, token);
             }
-        } catch (const JsonError&) {}
-        throw AppError("Edge 翻译请求失败（HTTP " + std::to_string(resp.statusCode) + "）。");
-    }
+            try {
+                JsonValue errDoc = JsonValue::Parse(resp.body);
+                std::string detail = errDoc.Field("error").Str("message");
+                if (!detail.empty()) {
+                    throw AppError("Edge 翻译返回 HTTP " + std::to_string(resp.statusCode) + " · " + detail);
+                }
+            } catch (const JsonError&) {}
+            throw AppError("Edge 翻译请求失败（HTTP " + std::to_string(resp.statusCode) + "）。");
+        }
 
-    JsonValue root = JsonValue::Parse(resp.body);
-    if (!root.IsArray() || root.Size() == 0) throw AppError("Edge 翻译未返回译文。");
+        JsonValue root = JsonValue::Parse(resp.body);
+        if (!root.IsArray() || root.Size() == 0) {
+            return TranslateChunkCognitive(chunk, sourceCode, targetCode, token);
+        }
 
-    const JsonValue& first = root[0];
-    const JsonValue& translations = first.Field("translations");
-    if (!translations.IsArray() || translations.Size() == 0) {
-        throw AppError("Edge 翻译未返回译文。");
+        const JsonValue& first = root[0];
+        const JsonValue& translations = first.Field("translations");
+        if (!translations.IsArray() || translations.Size() == 0) {
+            return TranslateChunkCognitive(chunk, sourceCode, targetCode, token);
+        }
+        std::string translated = translations[0].Str("text");
+        if (translated.empty()) throw AppError("Edge 翻译未返回译文。");
+        std::string detected = first.Field("detectedLanguage").Str("language");
+        return {translated, detected};
+    } catch (const OperationCancelledError&) {
+        throw;
+    } catch (const TimeoutError&) {
+        throw;
+    } catch (const NetworkError&) {
+        token.ThrowIfCancelled();
+        return TranslateChunkCognitive(chunk, sourceCode, targetCode, token);
+    } catch (const JsonError&) {
+        token.ThrowIfCancelled();
+        return TranslateChunkCognitive(chunk, sourceCode, targetCode, token);
     }
-    std::string translated = translations[0].Str("text");
-    if (translated.empty()) throw AppError("Edge 翻译未返回译文。");
-    std::string detected = first.Field("detectedLanguage").Str("language");
-    return {translated, detected};
 }
 
 // ======================== VolcengineService ========================
@@ -629,9 +771,12 @@ OcrRect ParseVolcOcrRect(const JsonValue& rectArr) {
 
 VolcengineService::VolcengineService(const HttpClient& client)
     : client_(client),
-      translationQuota_("volcengine-translate", "火山引擎机器翻译", kFreeCharacters, "字符"),
+      translationQuota_("volcengine-translate", "火山引擎机器翻译", kFreeCharacters, "字符",
+                        [](const std::exception& e) { return CloudServices::DescribeError("火山引擎", e); }),
       ocrUsage_([this](const Credentials& c, int64_t b, int64_t e, const CancellationToken& t) {
           return QueryOcrUsage(c, b, e, t);
+      }, [](const std::exception& e) {
+          return CloudServices::DescribeError("火山引擎", e);
       }) {}
 
 std::string VolcengineService::Translate(std::string_view text,
@@ -676,7 +821,10 @@ std::string VolcengineService::Translate(std::string_view text,
         result += translated;
         result += split.suffix;
         if (sourceCode.empty()) {
-            sourceCode = list[0].Str("DetectedSourceLanguage");
+            std::string det = list[0].Str("DetectedSourceLanguage");
+            if (!det.empty() && !EqualsIgnoreCase(det, targetCode)) {
+                sourceCode = std::move(det);
+            }
         }
     }
     return result;
@@ -706,7 +854,7 @@ std::string VolcengineService::Recognize(std::span<const uint8_t> formPayload,
         }
         std::vector<OcrLine> lines;
         for (const auto& item : linesJson.AsArray()) {
-            std::string lineText = Trim(item.Str("text"));
+            std::string lineText = TrimUtf8(item.Str("text"));
             if (lineText.empty()) continue;
             lines.push_back(OcrLine{std::move(lineText), ParseVolcOcrRect(item.Field("rect"))});
         }
@@ -799,6 +947,13 @@ VolcengineOcrUsage::AuditMap VolcengineService::QueryOcrUsage(const Credentials&
                     record.Str("EventSource") != VolcOpOcr().service ||
                     !record.Str("ErrorCode").empty()) {
                     continue;
+                }
+                std::string detailRaw = record.Str("EventDetail");
+                if (!detailRaw.empty()) {
+                    try {
+                        JsonValue detail = JsonValue::Parse(detailRaw);
+                        if (!detail.Str("ErrorCode").empty()) continue;
+                    } catch (const JsonError&) {}
                 }
                 std::string reqId = record.Str("RequestID");
                 auto eventTime = ParseIso8601ToUnix(record.Str("EventTime"));
@@ -945,8 +1100,10 @@ OcrRect ParseAliOcrRect(const JsonValue& arr) {
 
 AliyunService::AliyunService(const HttpClient& client)
     : client_(client),
-      translationQuota_("aliyun-translate", "阿里云机器翻译", kFreeCharacters, "字符"),
-      ocrQuota_("aliyun-ocr", "阿里云 OCR", kFreeOcrCalls, "次") {}
+      translationQuota_("aliyun-translate", "阿里云机器翻译", kFreeCharacters, "字符",
+                        [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }),
+      ocrQuota_("aliyun-ocr", "阿里云 OCR", kFreeOcrCalls, "次",
+                [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }) {}
 
 std::string AliyunService::Translate(std::string_view text,
                                      const TranslationLanguage* source,
@@ -1023,7 +1180,8 @@ std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
     std::vector<std::pair<std::string, std::string>> params = {
         {"Type", "MultiLang"},
         {"MultiLanConfig", multiCfg.Dump()},
-        {"OutputCoordinate", "points"}
+        {"OutputCoordinate", "points"},
+        {"OutputOricoord", "true"}
     };
 
     auto queryFn = [this](const Credentials& c, int64_t now, const CancellationToken& t) {
@@ -1048,7 +1206,7 @@ std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
             const JsonValue& blocks = sub.Field("BlockInfo").Field("BlockDetails");
             if (!blocks.IsArray()) continue;
             for (const auto& blk : blocks.AsArray()) {
-                std::string t = Trim(blk.Str("BlockContent"));
+                std::string t = TrimUtf8(blk.Str("BlockContent"));
                 if (t.empty()) continue;
                 lines.push_back(OcrLine{std::move(t), ParseAliOcrRect(blk.Field("BlockPoints"))});
             }
@@ -1056,7 +1214,7 @@ std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
     }
 
     std::string text = OcrLine::Paragraphs(lines);
-    if (text.empty()) text = Trim(data.Str("Content"));
+    if (text.empty()) text = TrimUtf8(data.Str("Content"));
     if (text.empty()) throw AppError("选区中没有识别到文字。");
     return text;
 }
@@ -1232,7 +1390,11 @@ JsonValue AliyunService::SendSigned(const Operation& op,
             throw BuildAliyunServiceError(details, *code);
         }
     } catch (const JsonError&) {}
-    throw AppError("阿里云请求失败（HTTP " + std::to_string(resp.statusCode) + "）。");
+    std::string httpErrMsg = "阿里云请求失败（HTTP " + std::to_string(resp.statusCode) + "）。";
+    if (resp.statusCode >= 400 && resp.statusCode < 500) {
+        throw CloudRejectedError(httpErrMsg);
+    }
+    throw AppError(httpErrMsg);
 }
 
 // ======================== CloudServices Router ========================

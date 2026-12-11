@@ -38,6 +38,7 @@ public:
 
     static JsonValue Array(ArrayType items = {}) { return JsonValue(std::move(items)); }
     static JsonValue Object(ObjectType fields = {}) { return JsonValue(std::move(fields)); }
+    static JsonValue FromParsedNumber(double v, std::string_view raw);
     static const JsonValue& NullSingleton() noexcept;
 
     [[nodiscard]] JsonKind Kind() const noexcept { return kind_; }

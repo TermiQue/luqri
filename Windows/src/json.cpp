@@ -253,8 +253,7 @@ private:
         if (ec != std::errc{} && ec != std::errc::result_out_of_range) {
             throw JsonError("Failed to parse JSON number.");
         }
-        JsonValue val(d);
-        return val;
+        return JsonValue::FromParsedNumber(d, raw);
     }
 
     JsonValue ParseValue(int depth) {
@@ -322,6 +321,14 @@ JsonValue::JsonValue(double v) : kind_(JsonKind::Number), numVal_(v) {
     }
 }
 
+JsonValue JsonValue::FromParsedNumber(double v, std::string_view raw) {
+    JsonValue val;
+    val.kind_ = JsonKind::Number;
+    val.numVal_ = v;
+    val.strVal_.assign(raw);
+    return val;
+}
+
 const JsonValue& JsonValue::NullSingleton() noexcept {
     static const JsonValue kNull;
     return kNull;
@@ -333,6 +340,9 @@ int64_t JsonValue::AsInt64(int64_t fallback) const noexcept {
         int64_t out = 0;
         auto [ptr, ec] = std::from_chars(strVal_.data(), strVal_.data() + strVal_.size(), out);
         if (ec == std::errc{} && ptr == strVal_.data() + strVal_.size()) return out;
+    }
+    if (!std::isfinite(numVal_) || numVal_ < -9223372036854775808.0 || numVal_ >= 9223372036854775808.0) {
+        return fallback;
     }
     return static_cast<int64_t>(numVal_);
 }

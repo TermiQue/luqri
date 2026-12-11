@@ -9,6 +9,11 @@ struct ScreenRegion {
     POINT anchor{};
 };
 
+struct CapturedSelection {
+    ScreenRegion region;
+    RawBitmap frozenImage;
+};
+
 class ScreenCapture {
 public:
     ScreenCapture();
@@ -17,8 +22,10 @@ public:
     ScreenCapture(const ScreenCapture&) = delete;
     ScreenCapture& operator=(const ScreenCapture&) = delete;
 
-    // Runs a modal/nested message loop across all monitors until user selects a region or presses Esc / right-clicks.
-    std::optional<ScreenRegion> SelectRegion(bool restoreFocus = true);
+    // Pre-freezes a static full-screen snapshot across all monitors before displaying the selection
+    // overlay (preserving hover/context menus), then runs a modal loop until selection or Esc/right-click.
+    std::optional<CapturedSelection> SelectRegion(bool restoreFocus = true,
+                                                  int maxDimension = OcrImage::kMaximumDimension);
 
     void Cancel() noexcept;
 
@@ -29,13 +36,14 @@ public:
 private:
     struct OverlayWindow;
 
-    void Finish(std::optional<ScreenRegion> result) noexcept;
+    void Finish(std::optional<CapturedSelection> result) noexcept;
     static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     std::vector<std::unique_ptr<OverlayWindow>> overlays_;
-    std::optional<ScreenRegion> result_;
+    std::optional<CapturedSelection> result_;
     HWND previousWindow_ = nullptr;
     bool restoreFocus_ = true;
+    int maxDimension_ = OcrImage::kMaximumDimension;
     bool active_ = false;
     bool finished_ = false;
 };

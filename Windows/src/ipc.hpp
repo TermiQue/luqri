@@ -78,7 +78,8 @@ private:
         std::mutex mutex;
         std::condition_variable cv;
         bool completed = false;
-        bool aborted = false;
+        bool cancelled = false;
+        bool disconnected = false;
         WindowMessage reply;
     };
 

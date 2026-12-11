@@ -1,4 +1,5 @@
 #include "frontend_app.hpp"
+#include "providers.hpp"
 
 namespace luqri {
 
@@ -9,6 +10,7 @@ constexpr wchar_t kFrontendMsgWndClass[] = L"Luqri.FrontendMsgWindow";
 constexpr UINT WM_APP_PIPE_MSG      = WM_APP + 60;
 constexpr UINT WM_APP_PIPE_CLOSED   = WM_APP + 61;
 constexpr UINT WM_APP_OCR_COMPLETED = WM_APP + 62;
+constexpr UINT WM_APP_DEFERRED_MSG  = WM_APP + 63;
 
 constexpr UINT_PTR kTimerIdlePoll = 1;
 
@@ -18,6 +20,8 @@ FrontendApp::FrontendApp()
     : preferences_(Preferences::Load()) {}
 
 FrontendApp::~FrontendApp() {
+    CancelActiveWork();
+    screenCapture_.Cancel();
     ToastOverlay::CloseActive();
     PopupMenu::DismissActive();
     translationWindow_.reset();
@@ -29,6 +33,35 @@ FrontendApp::~FrontendApp() {
         DestroyWindow(msgHwnd_);
         msgHwnd_ = nullptr;
     }
+}
+
+void FrontendApp::CancelActiveWork() noexcept {
+    ++activeWorkId_;
+    if (activeWorkCancel_) {
+        activeWorkCancel_->Cancel();
+        activeWorkCancel_.reset();
+    }
+}
+
+void FrontendApp::HideAllWindows() {
+    CancelActiveWork();
+    screenCapture_.Cancel();
+    ToastOverlay::CloseActive();
+    PopupMenu::DismissActive();
+    if (translationWindow_) translationWindow_->Dismiss();
+    if (settingsWindow_) settingsWindow_->Dismiss();
+}
+
+void FrontendApp::RequestQuitApp() {
+    CancelActiveWork();
+    screenCapture_.Cancel();
+    if (session_) {
+        WindowMessage quitMsg;
+        quitMsg.action = WindowAction::Quit;
+        session_->TrySend(quitMsg);
+    }
+    shuttingDown_ = true;
+    PostQuitMessage(0);
 }
 
 bool FrontendApp::InitMessageWindow() {
@@ -59,7 +92,9 @@ SettingsWindow& FrontendApp::EnsureSettingsWindow() {
                         translationWindow_->RefreshPreferences();
                     }
                 }
-            });
+            },
+            [this]() { HideAllWindows(); },
+            [this]() { RequestQuitApp(); });
     }
     return *settingsWindow_;
 }
@@ -70,18 +105,12 @@ TranslationWindow& FrontendApp::EnsureTranslationWindow() {
             session_,
             [this]() -> Preferences { return preferences_; },
             [this]() {
-                busyGraceUntilTick_ = TickMs() + 2000;
+                busyGraceUntilTick_ = TickMs() + 1500;
                 EnsureSettingsWindow().Present();
             },
-            [this]() {
-                if (session_) {
-                    WindowMessage quitMsg;
-                    quitMsg.action = WindowAction::Quit;
-                    session_->TrySend(quitMsg);
-                }
-                shuttingDown_ = true;
-                PostQuitMessage(0);
-            });
+            [this]() { HideAllWindows(); },
+            [this]() { RequestQuitApp(); },
+            [this]() { CancelActiveWork(); });
     }
     return *translationWindow_;
 }
@@ -137,15 +166,34 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
             break;
 
         case WindowAction::Settings:
+            if (msg.sequence != 0) sequence_ = msg.sequence;
             idleSent_ = false;
-            busyGraceUntilTick_ = TickMs() + 2000;
+            busyGraceUntilTick_ = TickMs() + 1500;
+            if (screenCapture_.IsSelecting()) {
+                screenCapture_.Cancel();
+                auto* deferred = new WindowMessage(msg);
+                if (!msgHwnd_ || !PostMessageW(msgHwnd_, WM_APP_DEFERRED_MSG, 0, reinterpret_cast<LPARAM>(deferred))) {
+                    delete deferred;
+                }
+                return;
+            }
             preferences_ = Preferences::Load();
             EnsureSettingsWindow().Present();
             break;
 
         case WindowAction::Command: {
+            if (msg.sequence != 0) sequence_ = msg.sequence;
             idleSent_ = false;
-            busyGraceUntilTick_ = TickMs() + 2000;
+            busyGraceUntilTick_ = TickMs() + 1500;
+            if (screenCapture_.IsSelecting()) {
+                CancelActiveWork();
+                screenCapture_.Cancel();
+                auto* deferred = new WindowMessage(msg);
+                if (!msgHwnd_ || !PostMessageW(msgHwnd_, WM_APP_DEFERRED_MSG, 0, reinterpret_cast<LPARAM>(deferred))) {
+                    delete deferred;
+                }
+                return;
+            }
             preferences_ = Preferences::Load();
             POINT anchor{msg.x, msg.y};
             ExecuteCommand(msg.command, anchor, msg.text);
@@ -154,6 +202,8 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
 
         case WindowAction::Quit:
             shuttingDown_ = true;
+            CancelActiveWork();
+            screenCapture_.Cancel();
             ToastOverlay::CloseActive();
             PopupMenu::DismissActive();
             if (translationWindow_) translationWindow_->Destroy();
@@ -167,12 +217,20 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
 }
 
 void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::string> selectedText) {
+    CancelActiveWork();
+    ToastOverlay::CloseActive();
+    PopupMenu::DismissActive();
+
     if (cmd == Command::Translate) {
+        if (translationWindow_) {
+            translationWindow_->Dismiss();
+        }
         auto& trWin = EnsureTranslationWindow();
         if (selectedText.has_value() && HasNonWhitespace(*selectedText)) {
             trWin.PresentText(*selectedText, true, false, anchor);
         } else {
-            trWin.PresentText("", true, true, anchor);
+            // Strict parity with original Windows & macOS: never auto-read or upload clipboard on empty selection
+            trWin.PresentText("", false, false, anchor);
         }
         return;
     }
@@ -183,7 +241,9 @@ void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::s
 }
 
 void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
-    if (screenCapture_.IsSelecting()) return;
+    if (translationWindow_) {
+        translationWindow_->Dismiss();
+    }
 
     auto activeOcr = preferences_.ActiveOcrProvider();
     if (!activeOcr.has_value()) {
@@ -201,67 +261,53 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
         return;
     }
 
-    bool hidTranslationForCapture = false;
-    if (translationWindow_ && translationWindow_->IsVisible()) {
-        SetWindowCloaked(translationWindow_->Handle(), true);
-        hidTranslationForCapture = true;
-    }
+    auto cancelSrc = std::make_shared<CancellationSource>();
+    activeWorkCancel_ = cancelSrc;
+    uint64_t workId = activeWorkId_;
+    CancellationToken workToken = cancelSrc->Token();
 
-    auto region = screenCapture_.SelectRegion(cmd == Command::Recognize);
-
-    if (hidTranslationForCapture && translationWindow_ && translationWindow_->Handle()) {
-        SetWindowCloaked(translationWindow_->Handle(), false);
-    }
-
-    if (!region.has_value()) {
+    auto captured = screenCapture_.SelectRegion(cmd == Command::Recognize);
+    if (!captured.has_value() || workToken.IsCancelled()) {
         busyGraceUntilTick_ = TickMs() + 600;
         return;
     }
 
-    RawBitmap bitmap;
-    try {
-        bitmap = ScreenCapture::Capture(*region);
-    } catch (const std::exception& ex) {
-        ToastOverlay::Show(ToWide(ex.what()), region->anchor, ThemePalette::Detect(), 3600);
-        return;
-    }
-
+    RawBitmap bitmap = std::move(captured->frozenImage);
+    POINT resultAnchor = captured->region.anchor;
     if (bitmap.Empty()) {
-        ToastOverlay::Show(L"未能截取所选屏幕区域。", region->anchor, ThemePalette::Detect(), 3200);
+        ToastOverlay::Show(L"未能截取所选屏幕区域。", resultAnchor, ThemePalette::Detect(), 4000);
         return;
     }
 
     int loadingSeq = 0;
     if (cmd == Command::ScreenshotTranslate) {
-        loadingSeq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
-    } else {
-        ToastOverlay::Show(L"正在识别文字…", region->anchor, ThemePalette::Detect(), 15000);
-        busyGraceUntilTick_ = TickMs() + 16000;
+        loadingSeq = EnsureTranslationWindow().BeginLoadingInput(resultAnchor);
     }
 
     ++activeOcrJobs_;
     HWND hostHwnd = msgHwnd_;
     auto session = session_;
-    POINT resultAnchor = region->anchor;
 
     static std::atomic<uint64_t> s_ocrSeq{1};
     std::string reqId = "ocr-" + std::to_string(s_ocrSeq.fetch_add(1));
 
-    std::thread([session, hostHwnd, cmd, loadingSeq, resultAnchor, ocrProvider, reqId,
+    std::thread([session, hostHwnd, cmd, workId, loadingSeq, resultAnchor, ocrProvider, reqId, workToken,
                  bmp = std::move(bitmap)]() {
         ComInitializer comInit(COINIT_MULTITHREADED);
         auto* out = new OcrCompletionPayload();
         out->command = cmd;
+        out->workId = workId;
         out->loadingSequence = loadingSeq;
         out->anchor = resultAnchor;
 
         try {
             std::vector<uint8_t> encoded = (ocrProvider == CloudProvider::Aliyun)
-                ? OcrImage::EncodeAliyunJpeg(bmp)
-                : OcrImage::EncodeVolcengineForm(bmp);
+                ? OcrImage::EncodeAliyunJpeg(bmp, workToken)
+                : OcrImage::EncodeVolcengineForm(bmp, workToken);
 
+            workToken.ThrowIfCancelled();
             if (!session) {
-                out->errorText = "后台服务连接已断开。";
+                out->errorText = "Luqri 后台进程已断开。";
             } else {
                 WindowMessage req;
                 req.action = WindowAction::Recognize;
@@ -269,15 +315,29 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
                 req.provider = ocrProvider;
                 req.payload = std::move(encoded);
 
-                WindowMessage reply = session->Request(std::move(req));
-                if (reply.error.has_value() && !reply.error->empty()) {
+                WindowMessage reply = session->Request(std::move(req), workToken);
+                if (workToken.IsCancelled()) {
+                    out->cancelled = true;
+                } else if (reply.error.has_value() && !reply.error->empty()) {
                     out->errorText = *reply.error;
                 } else if (reply.text.has_value()) {
-                    out->recognizedText = Trim(*reply.text);
+                    out->recognizedText = TrimUtf8(*reply.text);
+                } else {
+                    out->errorText = "OCR 未返回文字。";
                 }
             }
+        } catch (const OperationCancelledError&) {
+            if (workToken.IsCancelled()) {
+                out->cancelled = true;
+            } else {
+                out->errorText = "请求超时，请重试。";
+            }
         } catch (const std::exception& ex) {
-            out->errorText = ex.what();
+            if (workToken.IsCancelled()) {
+                out->cancelled = true;
+            } else {
+                out->errorText = CloudServices::DescribeError(CloudProviderName(ocrProvider), ex);
+            }
         }
 
         if (!IsWindow(hostHwnd) ||
@@ -289,31 +349,29 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
 
 void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
     if (activeOcrJobs_ > 0) --activeOcrJobs_;
+    if (payload.cancelled || payload.workId != activeWorkId_) {
+        return;
+    }
 
     if (payload.command == Command::ScreenshotTranslate) {
         if (!translationWindow_) return;
         if (!payload.errorText.empty()) {
             translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, payload.errorText);
         } else if (!HasNonWhitespace(payload.recognizedText)) {
-            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, "未在所选区域识别出文字。");
+            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, "选区中没有识别到文字。");
         } else {
             translationWindow_->CompleteLoadingInput(payload.loadingSequence, payload.recognizedText, true);
         }
         return;
     }
 
-    // Command::Recognize (copy directly to clipboard + non-activating toast)
-    ThemePalette pal = ThemePalette::Detect();
+    // Command::Recognize: silent copy to clipboard, show non-activating toast ONLY on error (matching original Windows & macOS)
     if (!payload.errorText.empty()) {
-        ToastOverlay::Show(ToWide(payload.errorText), payload.anchor, pal, 4200);
-        busyGraceUntilTick_ = TickMs() + 4500;
+        ToastOverlay::Show(ToWide(payload.errorText), payload.anchor, ThemePalette::Detect(), 4000);
     } else if (!HasNonWhitespace(payload.recognizedText)) {
-        ToastOverlay::Show(L"未识别出文字", payload.anchor, pal, 2800);
-        busyGraceUntilTick_ = TickMs() + 3100;
+        ToastOverlay::Show(L"选区中没有识别到文字。", payload.anchor, ThemePalette::Detect(), 4000);
     } else {
         WriteClipboardText(msgHwnd_, ToWide(payload.recognizedText));
-        ToastOverlay::Show(L"已复制识别结果到剪贴板", payload.anchor, pal, 2400);
-        busyGraceUntilTick_ = TickMs() + 2700;
     }
 }
 
@@ -323,6 +381,7 @@ bool FrontendApp::IsIdle() const noexcept {
     if (screenCapture_.IsSelecting()) return false;
     if (activeOcrJobs_ > 0) return false;
     if (PopupMenu::IsOpen()) return false;
+    if (ToastOverlay::IsVisible()) return false;
     if (settingsWindow_ && settingsWindow_->Handle() != nullptr) return false;
     if (translationWindow_ && translationWindow_->Handle() != nullptr) return false;
     return true;
@@ -337,6 +396,7 @@ void FrontendApp::CheckIdle() noexcept {
         idleSent_ = true;
         WindowMessage idleMsg;
         idleMsg.action = WindowAction::Idle;
+        idleMsg.sequence = sequence_;
         session_->TrySend(idleMsg);
     }
 }
@@ -354,7 +414,8 @@ LRESULT CALLBACK FrontendApp::MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
-        case WM_APP_PIPE_MSG: {
+        case WM_APP_PIPE_MSG:
+        case WM_APP_DEFERRED_MSG: {
             std::unique_ptr<WindowMessage> incoming(reinterpret_cast<WindowMessage*>(lParam));
             if (incoming) {
                 self->HandleIncomingMessage(*incoming);
@@ -384,8 +445,8 @@ LRESULT CALLBACK FrontendApp::MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_NCDESTROY: {
             MSG queued{};
-            while (PeekMessageW(&queued, hwnd, WM_APP_PIPE_MSG, WM_APP_OCR_COMPLETED, PM_REMOVE)) {
-                if (queued.message == WM_APP_PIPE_MSG) {
+            while (PeekMessageW(&queued, hwnd, WM_APP_PIPE_MSG, WM_APP_DEFERRED_MSG, PM_REMOVE)) {
+                if (queued.message == WM_APP_PIPE_MSG || queued.message == WM_APP_DEFERRED_MSG) {
                     delete reinterpret_cast<WindowMessage*>(queued.lParam);
                 } else if (queued.message == WM_APP_OCR_COMPLETED) {
                     delete reinterpret_cast<OcrCompletionPayload*>(queued.lParam);

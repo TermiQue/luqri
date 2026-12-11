@@ -13,10 +13,12 @@ uint32_t WpfKeyToVk(int wpfKey) noexcept {
     if (wpfKey >= 44 && wpfKey <= 69) return static_cast<uint32_t>('A' + (wpfKey - 44));
     if (wpfKey >= 74 && wpfKey <= 83) return static_cast<uint32_t>(VK_NUMPAD0 + (wpfKey - 74));
     if (wpfKey >= 90 && wpfKey <= 113) return static_cast<uint32_t>(VK_F1 + (wpfKey - 90));
+    if (wpfKey >= 122 && wpfKey <= 139) return static_cast<uint32_t>(VK_BROWSER_BACK + (wpfKey - 122));
     switch (wpfKey) {
         case 1:   return VK_CANCEL;
         case 2:   return VK_BACK;
         case 3:   return VK_TAB;
+        case 5:   return VK_CLEAR;
         case 6:   return VK_RETURN;
         case 7:   return VK_PAUSE;
         case 8:   return VK_CAPITAL;
@@ -36,6 +38,7 @@ uint32_t WpfKeyToVk(int wpfKey) noexcept {
         case 72:  return VK_APPS;
         case 84:  return VK_MULTIPLY;
         case 85:  return VK_ADD;
+        case 86:  return VK_SEPARATOR;
         case 87:  return VK_SUBTRACT;
         case 88:  return VK_DECIMAL;
         case 89:  return VK_DIVIDE;
@@ -52,6 +55,8 @@ uint32_t WpfKeyToVk(int wpfKey) noexcept {
         case 150: return VK_OEM_5;
         case 151: return VK_OEM_6;
         case 152: return VK_OEM_7;
+        case 153: return VK_OEM_8;
+        case 154: return VK_OEM_102;
         default:  return 0;
     }
 }
@@ -208,7 +213,10 @@ bool Shortcut::IsValid() const noexcept {
         return modifiers != 0 || IsStandaloneVk(vk) || vk == VK_CAPITAL;
     }
     if (modifiers == 0) {
-        return IsStandaloneVk(vk);
+        return vk != VK_F12 && IsStandaloneVk(vk);
+    }
+    if (modifiers == kModShift && !IsStandaloneVk(vk)) {
+        return false;
     }
     return !IsReservedSingleCtrlShortcut(modifiers, vk);
 }
@@ -369,7 +377,7 @@ const TranslationLanguage* TranslationLanguage::Find(std::string_view code) noex
 }
 
 const TranslationLanguage* TranslationLanguage::Detect(std::string_view utf8Text) {
-    std::wstring wide = ToWide(utf8Text);
+    std::wstring wide = TrimWide(ToWide(utf8Text));
     if (wide.empty()) return nullptr;
     if (wide.size() > 512) {
         size_t cut = 512;
@@ -388,14 +396,34 @@ const TranslationLanguage* TranslationLanguage::Detect(std::string_view utf8Text
         if (allAscii && hasAlpha) return &All()[2]; // en
     }
 
-    std::string elsCode = DetectWithEls(wide);
-    if (!elsCode.empty() && elsCode != "und" && elsCode != "unknown") {
+    std::wstring normalized = wide;
+    int normLen = NormalizeString(NormalizationC, wide.data(), static_cast<int>(wide.size()), nullptr, 0);
+    if (normLen > 0) {
+        std::wstring buf(static_cast<size_t>(normLen), L'\0');
+        int actual = NormalizeString(NormalizationC, wide.data(), static_cast<int>(wide.size()), buf.data(), normLen);
+        if (actual > 0) {
+            buf.resize(static_cast<size_t>(actual));
+            normalized = std::move(buf);
+        }
+    }
+
+    std::string elsCode = DetectWithEls(normalized);
+    if (!elsCode.empty() && !EqualsIgnoreCase(elsCode, "und") && !EqualsIgnoreCase(elsCode, "unknown")) {
         if (const auto* match = Find(elsCode)) return match;
         if (StartsWithIgnoreCase(elsCode, "zh-Hant") || StartsWithIgnoreCase(elsCode, "zh-TW") ||
-            StartsWithIgnoreCase(elsCode, "zh-HK")) {
+            StartsWithIgnoreCase(elsCode, "zh-HK") || StartsWithIgnoreCase(elsCode, "zh-MO")) {
             return &All()[1];
         }
         if (StartsWithIgnoreCase(elsCode, "zh")) return &All()[0];
+        size_t sep = elsCode.find_first_of("-_");
+        if (sep != std::string::npos) {
+            std::string primary = ToLowerAscii(elsCode.substr(0, sep));
+            if (const auto* match = Find(primary)) return match;
+        }
+        // Matches original Preferences.cs: when ELS explicitly identified another language
+        // outside the 12 built-in languages (e.g. Thai, Vietnamese, Dutch), return nullptr
+        // immediately rather than falling through to naive script heuristics.
+        return nullptr;
     }
 
     bool hasOtherScript = false;
@@ -536,12 +564,38 @@ Preferences Preferences::CreateDefault() {
 }
 
 Preferences Preferences::Load() {
+    const bool hasVolcCreds = HasStoredCredentials(CloudProvider::Volcengine);
+    const bool hasAliCreds  = HasStoredCredentials(CloudProvider::Aliyun);
+
+    auto createInitialOrLegacyCreds = [&]() -> Preferences {
+        if (!hasVolcCreds && !hasAliCreds) {
+            return CreateDefault();
+        }
+        // Upgrading v1.0.x user who saved Volcengine/Aliyun keys without generating settings.json:
+        // preserve their configured provider(s) and also offer an unchecked bilibili entry.
+        Preferences p;
+        if (hasVolcCreds) {
+            p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
+            p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
+            p.ocrProvider = CloudProvider::Volcengine;
+        }
+        if (hasAliCreds) {
+            p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
+            if (!hasVolcCreds) {
+                p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
+                p.ocrProvider = CloudProvider::Aliyun;
+            }
+        }
+        p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
+        return p;
+    };
+
     auto bytes = TryReadFileBytes(SettingsFilePath());
-    if (!bytes) return CreateDefault();
+    if (!bytes) return createInitialOrLegacyCreds();
 
     try {
         JsonValue root = JsonValue::Parse(*bytes);
-        if (!root.IsObject()) return CreateDefault();
+        if (!root.IsObject()) return createInitialOrLegacyCreds();
 
         Preferences p;
         p.source = root.Str("Source");
@@ -585,8 +639,7 @@ Preferences Preferences::Load() {
                 p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
             }
         } else {
-            // Migrate from older settings.json schemas seamlessly.
-            p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
+            // Migrate from older v1.0.x settings.json schemas seamlessly.
             std::vector<int> legacyProviders;
             bool hasLegacyList = false;
             if (root.Field("TranslationProviders").IsArray()) {
@@ -599,14 +652,28 @@ Preferences Preferences::Load() {
                 if (root.Field("TranslationEnabled").AsBool(true)) {
                     legacyProviders.push_back(root.Field("TranslationProvider").AsInt(0));
                 }
+            } else {
+                // Original Preferences.cs defaulted TranslationProviders to [Volcengine].
+                if (hasVolcCreds) {
+                    hasLegacyList = true;
+                    legacyProviders.push_back(static_cast<int>(CloudProvider::Volcengine));
+                } else if (hasAliCreds) {
+                    hasLegacyList = true;
+                    legacyProviders.push_back(static_cast<int>(CloudProvider::Aliyun));
+                }
             }
 
             auto hasLegacy = [&](CloudProvider cp) {
                 return std::find(legacyProviders.begin(), legacyProviders.end(), static_cast<int>(cp)) != legacyProviders.end();
             };
 
-            if (!hasLegacyList || hasLegacy(CloudProvider::Bilibili)) {
-                p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
+            if (hasVolcCreds || hasLegacy(CloudProvider::Volcengine)) {
+                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
+                if (hasLegacy(CloudProvider::Volcengine)) p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
+            }
+            if (hasAliCreds || hasLegacy(CloudProvider::Aliyun)) {
+                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
+                if (hasLegacy(CloudProvider::Aliyun)) p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
             }
             if (hasLegacy(CloudProvider::Google)) {
                 p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Google));
@@ -630,13 +697,10 @@ Preferences Preferences::Load() {
                 if (hasLegacy(CloudProvider::OpenAiCompatible)) p.enabledTranslationIds.push_back(custom.id);
                 p.suppliers.push_back(std::move(custom));
             }
-            if (HasStoredCredentials(CloudProvider::Volcengine) || hasLegacy(CloudProvider::Volcengine)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
-                if (hasLegacy(CloudProvider::Volcengine)) p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
-            }
-            if (HasStoredCredentials(CloudProvider::Aliyun) || hasLegacy(CloudProvider::Aliyun)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
-                if (hasLegacy(CloudProvider::Aliyun)) p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
+            // Also attach an unchecked bilibili supplier (or enabled if no legacy provider was configured).
+            p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
+            if (!hasLegacyList || hasLegacy(CloudProvider::Bilibili)) {
+                p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
             }
         }
 
@@ -645,7 +709,7 @@ Preferences Preferences::Load() {
         }
         return p;
     } catch (...) {
-        return CreateDefault();
+        return createInitialOrLegacyCreds();
     }
 }
 

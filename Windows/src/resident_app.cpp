@@ -1,6 +1,7 @@
 #include "resident_app.hpp"
 #include "resources.hpp"
 
+#include <commctrl.h>
 #include <shellapi.h>
 
 namespace luqri {
@@ -62,28 +63,40 @@ ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch)
 ResidentApp::~ResidentApp() {
     shutdownCancel_.Cancel();
     CancelAllCloudRequests();
+    CancelActiveSelection();
 
     if (settingsWaitHandle_) {
         UnregisterWaitEx(settingsWaitHandle_, INVALID_HANDLE_VALUE);
         settingsWaitHandle_ = nullptr;
     }
 
-    {
-        std::lock_guard lock(selectionCancelMutex_);
-        if (activeSelectionCancel_) {
-            activeSelectionCancel_->Cancel();
-            activeSelectionCancel_.reset();
-        }
-    }
-
     shortcuts_.reset();
     CloseFrontendSession(true);
+
+    {
+        std::unique_lock lock(workersMutex_);
+        workersCv_.wait(lock, [this]() { return activeWorkers_ == 0; });
+    }
+
     RemoveTrayIcon();
 
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+}
+
+void ResidentApp::OnWorkerStarted() noexcept {
+    std::lock_guard lock(workersMutex_);
+    ++activeWorkers_;
+}
+
+void ResidentApp::OnWorkerFinished() noexcept {
+    {
+        std::lock_guard lock(workersMutex_);
+        if (activeWorkers_ > 0) --activeWorkers_;
+    }
+    workersCv_.notify_all();
 }
 
 bool ResidentApp::InitHostWindow() {
@@ -113,13 +126,34 @@ bool ResidentApp::InitHostWindow() {
 
 void ResidentApp::AddTrayIcon() noexcept {
     if (!hwnd_) return;
+    if (ownsTrayIcon_ && trayIcon_) {
+        DestroyIcon(trayIcon_);
+        trayIcon_ = nullptr;
+        ownsTrayIcon_ = false;
+    }
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HICON smallIcon = nullptr;
+    if (SUCCEEDED(LoadIconMetric(hInst, MAKEINTRESOURCEW(IDI_LUQRI_APP), LIM_SMALL, &smallIcon)) && smallIcon) {
+        trayIcon_ = smallIcon;
+        ownsTrayIcon_ = true;
+    } else {
+        trayIcon_ = static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(IDI_LUQRI_APP), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (!trayIcon_) {
+            trayIcon_ = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_LUQRI_APP));
+        }
+        ownsTrayIcon_ = false;
+    }
+
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = kTrayIconId;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY_ICON;
-    nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_LUQRI_APP));
+    nid.hIcon = trayIcon_;
     wcscpy_s(nid.szTip, L"Luqri");
 
     if (trayAdded_) {
@@ -130,18 +164,77 @@ void ResidentApp::AddTrayIcon() noexcept {
 }
 
 void ResidentApp::RemoveTrayIcon() noexcept {
+    if (trayAdded_ && hwnd_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = kTrayIconId;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        trayAdded_ = false;
+    }
+    if (ownsTrayIcon_ && trayIcon_) {
+        DestroyIcon(trayIcon_);
+    }
+    trayIcon_ = nullptr;
+    ownsTrayIcon_ = false;
+}
+
+void ResidentApp::ShowTrayBalloon(const wchar_t* title, const wchar_t* info) noexcept {
     if (!trayAdded_ || !hwnd_) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = kTrayIconId;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
-    trayAdded_ = false;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(nid.szInfoTitle, title ? title : L"Luqri");
+    wcscpy_s(nid.szInfo, info ? info : L"");
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+bool ResidentApp::IsExternalWindow(HWND wnd) const noexcept {
+    if (!wnd || !IsWindow(wnd) || wnd == hwnd_) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(wnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId() || (frontendPid_ != 0 && pid == frontendPid_)) {
+        return false;
+    }
+    wchar_t cls[64]{};
+    if (GetClassNameW(wnd, cls, 64) > 0) {
+        if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ResidentApp::CaptureExternalForeground() noexcept {
+    HWND fg = GetForegroundWindow();
+    if (IsExternalWindow(fg)) {
+        trayForeground_ = fg;
+    }
+}
+
+void ResidentApp::ReloadPreferencesPreservingBindings() {
+    auto savedBindings = preferences_.bindings;
+    preferences_ = Preferences::Load();
+    preferences_.bindings = std::move(savedBindings);
+}
+
+void ResidentApp::CancelActiveSelection() noexcept {
+    std::lock_guard lock(selectionCancelMutex_);
+    if (activeSelectionCancel_) {
+        activeSelectionCancel_->Cancel();
+        activeSelectionCancel_.reset();
+    }
 }
 
 void ResidentApp::ShowTrayContextMenu() noexcept {
     if (!hwnd_) return;
-    preferences_ = Preferences::Load();
+    CaptureExternalForeground();
+    ReloadPreferencesPreservingBindings();
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -149,7 +242,10 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     auto appendCmdItem = [&](UINT menuId, Command cmdId) {
         const CommandInfo* info = CommandInfo::Find(cmdId);
         if (!info) return;
-        std::wstring text = ToWide(info->title) + L"\t" + preferences_.Binding(*info).ToWide();
+        std::wstring text = ToWide(info->title);
+        if (!shortcuts_ || !shortcuts_->IsUnavailable(cmdId)) {
+            text += L"\t" + preferences_.Binding(*info).ToWide();
+        }
         AppendMenuW(menu, MF_STRING, menuId, text.c_str());
     };
 
@@ -169,20 +265,29 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
+    auto runTrayCommand = [&](Command cmd) {
+        HWND target = (trayForeground_ && IsExternalWindow(trayForeground_)) ? trayForeground_ : nullptr;
+        if (target) {
+            SetForegroundWindow(target);
+        }
+        TriggerCommand(cmd, target, pt);
+    };
+
     switch (chosen) {
         case kMenuIdTranslate:
-            DispatchCommandToFrontend(Command::Translate, pt, std::nullopt);
+            runTrayCommand(Command::Translate);
             break;
         case kMenuIdRecognize:
-            DispatchCommandToFrontend(Command::Recognize, pt, std::nullopt);
+            runTrayCommand(Command::Recognize);
             break;
         case kMenuIdScreenshotTranslate:
-            DispatchCommandToFrontend(Command::ScreenshotTranslate, pt, std::nullopt);
+            runTrayCommand(Command::ScreenshotTranslate);
             break;
         case kMenuIdSettings:
             OpenSettings();
             break;
         case kMenuIdQuit:
+            CloseFrontendSession(true);
             PostQuitMessage(0);
             break;
         default:
@@ -240,30 +345,29 @@ void ResidentApp::OnShortcutTriggered(Command cmd) {
     POINT cursorPt{};
     GetCursorPos(&cursorPt);
     HWND fgWnd = GetForegroundWindow();
+    TriggerCommand(cmd, fgWnd, cursorPt);
+}
 
-    DWORD fgPid = 0;
-    if (fgWnd) {
-        GetWindowThreadProcessId(fgWnd, &fgPid);
-    }
-    bool isExternalForeground = (fgWnd != nullptr &&
-                                 fgPid != 0 &&
-                                 fgPid != GetCurrentProcessId() &&
-                                 (frontendPid_ == 0 || fgPid != frontendPid_));
+void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
+    CancelActiveSelection();
 
-    if (cmd == Command::Translate && isExternalForeground) {
+    if (cmd == Command::Translate && IsExternalWindow(fgWnd)) {
         auto cancelSrc = std::make_shared<CancellationSource>();
         {
             std::lock_guard lock(selectionCancelMutex_);
-            if (activeSelectionCancel_) {
-                activeSelectionCancel_->Cancel();
-            }
             activeSelectionCancel_ = cancelSrc;
         }
 
         CancellationToken token = cancelSrc->Token();
         HWND hostHwnd = hwnd_;
 
+        OnWorkerStarted();
         std::thread([this, hostHwnd, fgWnd, cursorPt, token]() {
+            struct Guard {
+                ResidentApp* app;
+                ~Guard() { app->OnWorkerFinished(); }
+            } guard{this};
+
             ComInitializer comInit(COINIT_APARTMENTTHREADED);
             std::optional<std::string> selected;
             try {
@@ -271,6 +375,9 @@ void ResidentApp::OnShortcutTriggered(Command cmd) {
             } catch (...) {}
 
             if (token.IsCancelled()) return;
+            if (GetForegroundWindow() != fgWnd) {
+                selected = std::nullopt;
+            }
 
             auto* payload = new PendingCommandDispatch();
             payload->command = Command::Translate;
@@ -295,28 +402,35 @@ void ResidentApp::DispatchCommandToFrontend(Command cmd, POINT anchor, std::opti
     if (frontendPid_ != 0) {
         AllowSetForegroundWindow(frontendPid_);
     }
-    lastFrontendWakeTick_ = TickMs();
 
     WindowMessage msg;
     msg.action = WindowAction::Command;
     msg.command = cmd;
     msg.x = anchor.x;
     msg.y = anchor.y;
+    msg.sequence = ++frontendSequence_;
     msg.text = std::move(selectedText);
     session->TrySend(msg);
 }
 
 void ResidentApp::OpenSettings() {
+    CancelActiveSelection();
+
     auto session = EnsureFrontendSession();
     if (!session) return;
 
     if (frontendPid_ != 0) {
         AllowSetForegroundWindow(frontendPid_);
     }
-    lastFrontendWakeTick_ = TickMs();
+
+    POINT pt{};
+    GetCursorPos(&pt);
 
     WindowMessage msg;
     msg.action = WindowAction::Settings;
+    msg.x = pt.x;
+    msg.y = pt.y;
+    msg.sequence = ++frontendSequence_;
     session->TrySend(msg);
 }
 
@@ -380,6 +494,7 @@ std::shared_ptr<WindowSession> ResidentApp::EnsureFrontendSession() {
     if (!spawned) {
         CloseHandle(parentRead);
         CloseHandle(parentWrite);
+        ShowTrayBalloon(L"Luqri", L"无法启动 Luqri 界面进程。");
         return nullptr;
     }
 
@@ -417,14 +532,18 @@ std::shared_ptr<WindowSession> ResidentApp::EnsureFrontendSession() {
 }
 
 void ResidentApp::CloseFrontendSession(bool sendQuit) noexcept {
+    if (shortcuts_) {
+        shortcuts_->Resume();
+    }
     if (frontendSession_) {
-        if (sendQuit && !frontendSession_->IsClosed()) {
+        auto oldSession = std::move(frontendSession_);
+        CancelSessionCloudRequests(oldSession);
+        if (sendQuit && !oldSession->IsClosed()) {
             WindowMessage quitMsg;
             quitMsg.action = WindowAction::Quit;
-            frontendSession_->TrySend(quitMsg);
+            oldSession->TrySend(quitMsg);
         }
-        frontendSession_->Close();
-        frontendSession_.reset();
+        oldSession->Close();
     }
     frontendProcess_.Reset();
     frontendPid_ = 0;
@@ -466,38 +585,65 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
             break;
 
         case WindowAction::ChangeShortcut: {
-            preferences_ = Preferences::Load();
+            ReloadPreferencesPreservingBindings();
             WindowMessage reply;
             reply.action = WindowAction::Reply;
             reply.id = msg.id;
 
-            if (shortcuts_ && msg.binding.has_value()) {
-                if (const auto* cmdInfo = CommandInfo::Find(msg.command)) {
-                    std::string err = shortcuts_->Change(*cmdInfo, *msg.binding);
-                    if (!err.empty()) reply.error = err;
+            try {
+                if (shortcuts_ && msg.binding.has_value()) {
+                    if (const auto* cmdInfo = CommandInfo::Find(msg.command)) {
+                        std::string err = shortcuts_->Change(*cmdInfo, *msg.binding);
+                        if (!err.empty()) reply.error = err;
+                    }
+                    reply.unavailable = shortcuts_->Unavailable();
                 }
-                reply.unavailable = shortcuts_->Unavailable();
+            } catch (const std::exception& ex) {
+                reply.error = ex.what();
+                if (shortcuts_) reply.unavailable = shortcuts_->Unavailable();
             }
-            if (session) session->TrySend(reply);
+
+            if (session) {
+                if (shortcuts_) {
+                    WindowMessage scMsg;
+                    scMsg.action = WindowAction::Shortcuts;
+                    scMsg.unavailable = shortcuts_->Unavailable();
+                    session->TrySend(scMsg);
+                }
+                session->TrySend(reply);
+            }
             break;
         }
 
         case WindowAction::RestoreShortcuts: {
-            preferences_ = Preferences::Load();
+            ReloadPreferencesPreservingBindings();
             WindowMessage reply;
             reply.action = WindowAction::Reply;
             reply.id = msg.id;
-            if (shortcuts_) {
-                shortcuts_->RestoreDefaults();
-                reply.unavailable = shortcuts_->Unavailable();
+            try {
+                if (shortcuts_) {
+                    shortcuts_->RestoreDefaults();
+                    reply.unavailable = shortcuts_->Unavailable();
+                }
+            } catch (const std::exception& ex) {
+                reply.error = ex.what();
+                if (shortcuts_) reply.unavailable = shortcuts_->Unavailable();
             }
-            if (session) session->TrySend(reply);
+            if (session) {
+                if (shortcuts_) {
+                    WindowMessage scMsg;
+                    scMsg.action = WindowAction::Shortcuts;
+                    scMsg.unavailable = shortcuts_->Unavailable();
+                    session->TrySend(scMsg);
+                }
+                session->TrySend(reply);
+            }
             break;
         }
 
         case WindowAction::Idle: {
-            // Only retire this frontend session if it matches current active session and wasn't just re-awakened
-            if (session && session == frontendSession_ && (TickMs() - lastFrontendWakeTick_) > 400) {
+            // Only retire this frontend session if its sequence matches the latest dispatched message
+            if (session && session == frontendSession_ && msg.sequence == frontendSequence_) {
                 CloseFrontendSession(true);
             }
             break;
@@ -517,13 +663,19 @@ void ResidentApp::SpawnCloudRequest(const std::shared_ptr<WindowSession>& sessio
     auto cancelSrc = std::make_shared<CancellationSource>();
     if (!req.id.empty()) {
         std::lock_guard lock(requestsMutex_);
-        inFlightRequests_[req.id] = cancelSrc;
+        inFlightRequests_[req.id] = InFlightRequest{session, cancelSrc};
     }
 
     CancellationToken token = cancelSrc->Token();
     std::string reqId = req.id;
 
+    OnWorkerStarted();
     std::thread([this, session, req = std::move(req), reqId, token]() {
+        struct Guard {
+            ResidentApp* app;
+            ~Guard() { app->OnWorkerFinished(); }
+        } guard{this};
+
         WindowMessage reply;
         reply.action = WindowAction::Reply;
         reply.id = reqId;
@@ -561,13 +713,15 @@ void ResidentApp::SpawnCloudRequest(const std::shared_ptr<WindowSession>& sessio
                     reply.note = snap->note;
                 }
             }
-        } catch (const OperationCancelledError&) {
-            // Do not bother sending error if explicitly cancelled by caller
-            if (!reqId.empty()) {
-                std::lock_guard lock(requestsMutex_);
-                inFlightRequests_.erase(reqId);
+        } catch (const OperationCancelledError& ex) {
+            if (token.IsCancelled()) {
+                if (!reqId.empty()) {
+                    std::lock_guard lock(requestsMutex_);
+                    inFlightRequests_.erase(reqId);
+                }
+                return;
             }
-            return;
+            reply.error = CloudServices::DescribeError(serviceTitle, ex);
         } catch (const std::exception& ex) {
             reply.error = CloudServices::DescribeError(serviceTitle, ex);
         }
@@ -590,12 +744,32 @@ void ResidentApp::CancelCloudRequest(const std::string& requestId) {
         std::lock_guard lock(requestsMutex_);
         auto it = inFlightRequests_.find(requestId);
         if (it != inFlightRequests_.end()) {
-            target = it->second;
+            target = it->second.cancel;
             inFlightRequests_.erase(it);
         }
     }
     if (target) {
         target->Cancel();
+    }
+}
+
+void ResidentApp::CancelSessionCloudRequests(const std::shared_ptr<WindowSession>& session) {
+    if (!session) return;
+    std::vector<std::shared_ptr<CancellationSource>> toCancel;
+    {
+        std::lock_guard lock(requestsMutex_);
+        for (auto it = inFlightRequests_.begin(); it != inFlightRequests_.end();) {
+            auto owner = it->second.session.lock();
+            if (!owner || owner == session) {
+                toCancel.push_back(std::move(it->second.cancel));
+                it = inFlightRequests_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& src : toCancel) {
+        if (src) src->Cancel();
     }
 }
 
@@ -605,7 +779,7 @@ void ResidentApp::CancelAllCloudRequests() {
         std::lock_guard lock(requestsMutex_);
         all.reserve(inFlightRequests_.size());
         for (auto& kv : inFlightRequests_) {
-            all.push_back(std::move(kv.second));
+            all.push_back(std::move(kv.second.cancel));
         }
         inFlightRequests_.clear();
     }
@@ -623,7 +797,13 @@ void ResidentApp::TriggerBackgroundVolcOcrSync() {
     if (!volcAuditRunning_.compare_exchange_strong(expected, true)) return;
 
     CancellationToken token = shutdownCancel_.Token();
+    OnWorkerStarted();
     std::thread([this, token]() {
+        struct Guard {
+            ResidentApp* app;
+            ~Guard() { app->OnWorkerFinished(); }
+        } guard{this};
+
         try {
             cloudServices_.ReadUsage(CloudProvider::Volcengine, true, false, token);
         } catch (...) {}
@@ -652,6 +832,10 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     switch (msg) {
         case WM_APP_TRAY_ICON:
+            if (lParam == WM_LBUTTONDOWN || lParam == WM_RBUTTONDOWN) {
+                self->CaptureExternalForeground();
+                return 0;
+            }
             if (lParam == WM_LBUTTONUP) {
                 self->OpenSettings();
                 return 0;
@@ -702,9 +886,21 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             break;
 
+        case WM_CLOSE:
+            self->CloseFrontendSession(true);
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                self->CloseFrontendSession(true);
+            }
+            return 0;
+
         case WM_DESTROY:
             self->RemoveTrayIcon();
-            break;
+            PostQuitMessage(0);
+            return 0;
 
         case WM_NCDESTROY: {
             MSG queued{};

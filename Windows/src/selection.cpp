@@ -10,12 +10,46 @@ namespace luqri {
 
 namespace {
 
+struct TargetProcesses {
+    DWORD primaryPid = 0;
+    DWORD childPid = 0;
+
+    [[nodiscard]] bool Matches(DWORD pid) const noexcept {
+        return pid != 0 && (pid == primaryPid || (childPid != 0 && pid == childPid));
+    }
+};
+
+TargetProcesses ResolveTargetProcesses(HWND window) noexcept {
+    TargetProcesses out{};
+    if (!window) return out;
+    GetWindowThreadProcessId(window, &out.primaryPid);
+
+    wchar_t cls[64]{};
+    if (GetClassNameW(window, cls, 64) > 0 && _wcsicmp(cls, L"ApplicationFrameWindow") == 0) {
+        EnumChildWindows(window, [](HWND child, LPARAM param) -> BOOL {
+            wchar_t childCls[64]{};
+            if (GetClassNameW(child, childCls, 64) > 0 &&
+                _wcsicmp(childCls, L"Windows.UI.Core.CoreWindow") == 0) {
+                DWORD cpid = 0;
+                GetWindowThreadProcessId(child, &cpid);
+                auto* dst = reinterpret_cast<TargetProcesses*>(param);
+                if (cpid != 0 && cpid != dst->primaryPid) {
+                    dst->childPid = cpid;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&out));
+    }
+    return out;
+}
+
 struct AutomationResult {
     std::optional<std::string> text;
     bool isProtected = false;
 };
 
-AutomationResult ReadViaUiAutomation(DWORD targetPid) {
+AutomationResult ReadViaUiAutomation(TargetProcesses targets) {
     ComInitializer com(COINIT_MULTITHREADED);
     AutomationResult result;
 
@@ -30,7 +64,7 @@ AutomationResult ReadViaUiAutomation(DWORD targetPid) {
     }
 
     int elemPid = 0;
-    if (FAILED(element->get_CurrentProcessId(&elemPid)) || static_cast<DWORD>(elemPid) != targetPid) {
+    if (FAILED(element->get_CurrentProcessId(&elemPid)) || !targets.Matches(static_cast<DWORD>(elemPid))) {
         return result;
     }
 
@@ -76,7 +110,7 @@ AutomationResult ReadViaUiAutomation(DWORD targetPid) {
         ComPtr<IUIAutomationElement> parent;
         if (FAILED(walker->GetParentElement(element.Get(), &parent)) || !parent) break;
         int parentPid = 0;
-        if (FAILED(parent->get_CurrentProcessId(&parentPid)) || static_cast<DWORD>(parentPid) != targetPid) break;
+        if (FAILED(parent->get_CurrentProcessId(&parentPid)) || !targets.Matches(static_cast<DWORD>(parentPid))) break;
         element = std::move(parent);
     }
 
@@ -100,13 +134,143 @@ bool SendCtrlCKeystroke() noexcept {
     return SendInput(4, inputs, sizeof(INPUT)) == 4;
 }
 
-bool ClipboardOwnedByProcess(DWORD targetPid) noexcept {
+bool ClipboardOwnedByTargets(TargetProcesses targets) noexcept {
     HWND owner = GetClipboardOwner();
     if (!owner) return false;
     DWORD ownerPid = 0;
     GetWindowThreadProcessId(owner, &ownerPid);
-    return ownerPid == targetPid;
+    return targets.Matches(ownerPid);
 }
+
+bool IsNonGlobalClipboardFormat(UINT fmt) noexcept {
+    if (fmt == CF_BITMAP || fmt == CF_METAFILEPICT || fmt == CF_PALETTE || fmt == CF_ENHMETAFILE ||
+        fmt == CF_DSPBITMAP || fmt == CF_DSPMETAFILEPICT || fmt == CF_DSPENHMETAFILE) {
+        return true;
+    }
+    if (fmt >= CF_GDIOBJFIRST && fmt <= CF_GDIOBJLAST) return true;
+    if (fmt >= CF_PRIVATEFIRST && fmt <= CF_PRIVATELAST) return true;
+    return false;
+}
+
+struct ClipboardDeepSnapshot {
+    struct GlobalEntry {
+        UINT format = 0;
+        std::vector<uint8_t> bytes;
+    };
+
+    static constexpr size_t kMaxSnapshotBytes = 16 * 1024 * 1024;
+
+    bool capturedDeep = false;
+    std::vector<GlobalEntry> entries;
+    HBITMAP clonedBitmap = nullptr;
+    ComPtr<IDataObject> oleFallback;
+
+    ~ClipboardDeepSnapshot() {
+        for (auto& e : entries) {
+            if (!e.bytes.empty()) SecureZeroMemory(e.bytes.data(), e.bytes.size());
+        }
+        if (clonedBitmap) {
+            DeleteObject(clonedBitmap);
+            clonedBitmap = nullptr;
+        }
+    }
+
+    bool Capture() {
+        if (OpenClipboard(nullptr)) {
+            size_t totalBytes = 0;
+            bool overflow = false;
+            bool hasDib = (IsClipboardFormatAvailable(CF_DIB) != FALSE ||
+                           IsClipboardFormatAvailable(CF_DIBV5) != FALSE);
+            bool hasUnicode = (IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE);
+
+            UINT fmt = 0;
+            while ((fmt = EnumClipboardFormats(fmt)) != 0) {
+                // Skip auto-synthesized ANSI/OEM text when CF_UNICODETEXT is present.
+                if (hasUnicode && (fmt == CF_TEXT || fmt == CF_OEMTEXT)) continue;
+
+                if (fmt == CF_BITMAP && !hasDib) {
+                    HBITMAP srcBmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+                    if (srcBmp && !clonedBitmap) {
+                        clonedBitmap = static_cast<HBITMAP>(
+                            CopyImage(srcBmp, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+                    }
+                    continue;
+                }
+
+                if (IsNonGlobalClipboardFormat(fmt)) continue;
+
+                HANDLE hData = GetClipboardData(fmt);
+                if (!hData) continue;
+                SIZE_T sz = GlobalSize(hData);
+                if (sz == 0) continue;
+                if (sz > kMaxSnapshotBytes || totalBytes + sz > kMaxSnapshotBytes) {
+                    overflow = true;
+                    break;
+                }
+                const void* ptr = GlobalLock(hData);
+                if (!ptr) continue;
+                GlobalEntry entry;
+                entry.format = fmt;
+                entry.bytes.resize(static_cast<size_t>(sz));
+                std::memcpy(entry.bytes.data(), ptr, static_cast<size_t>(sz));
+                GlobalUnlock(hData);
+
+                totalBytes += entry.bytes.size();
+                entries.push_back(std::move(entry));
+            }
+            CloseClipboard();
+
+            if (!overflow) {
+                capturedDeep = true;
+                return true;
+            }
+            for (auto& e : entries) {
+                if (!e.bytes.empty()) SecureZeroMemory(e.bytes.data(), e.bytes.size());
+            }
+            entries.clear();
+            if (clonedBitmap) {
+                DeleteObject(clonedBitmap);
+                clonedBitmap = nullptr;
+            }
+        }
+
+        return SUCCEEDED(OleGetClipboard(&oleFallback));
+    }
+
+    void Restore() noexcept {
+        if (capturedDeep) {
+            if (!OpenClipboard(nullptr)) return;
+            EmptyClipboard();
+            for (const auto& e : entries) {
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, e.bytes.size());
+                if (!hMem) continue;
+                void* dst = GlobalLock(hMem);
+                if (!dst) {
+                    GlobalFree(hMem);
+                    continue;
+                }
+                std::memcpy(dst, e.bytes.data(), e.bytes.size());
+                GlobalUnlock(hMem);
+                if (!SetClipboardData(e.format, hMem)) {
+                    GlobalFree(hMem);
+                }
+            }
+            if (clonedBitmap) {
+                if (SetClipboardData(CF_BITMAP, clonedBitmap)) {
+                    clonedBitmap = nullptr; // System clipboard now owns the HBITMAP
+                }
+            }
+            CloseClipboard();
+            return;
+        }
+
+        if (oleFallback) {
+            if (SUCCEEDED(OleSetClipboard(oleFallback.Get()))) {
+                OleFlushClipboard();
+            }
+        }
+    }
+};
 
 std::optional<std::wstring> ReadClipboardUnicodeText(HWND hwndForOpen = nullptr) noexcept {
     if (!OpenClipboard(hwndForOpen)) return std::nullopt;
@@ -123,8 +287,8 @@ std::optional<std::wstring> ReadClipboardUnicodeText(HWND hwndForOpen = nullptr)
     return out;
 }
 
-std::optional<std::string> ReadViaClipboardCopy(HWND window, DWORD processId, const CancellationToken& token) {
-    uint64_t until = TickMs() + 600;
+std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses targets, const CancellationToken& token) {
+    uint64_t until = TickMs() + 900;
     while (QueryAsyncModifiers() != 0 && TickMs() < until) {
         token.ThrowIfCancelled();
         Sleep(20);
@@ -140,37 +304,48 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, DWORD processId, co
     } oleGuard{oleHr};
 
     DWORD origSeq = GetClipboardSequenceNumber();
-    ComPtr<IDataObject> snapshot;
-    if (FAILED(OleGetClipboard(&snapshot)) || GetClipboardSequenceNumber() != origSeq) {
+    ClipboardDeepSnapshot snapshot;
+    if (!snapshot.Capture() || GetClipboardSequenceNumber() != origSeq) {
         return std::nullopt;
     }
 
-    std::optional<DWORD> copySeq;
+    bool sentKeystroke = false;
+    std::optional<DWORD> observedCopySeq;
     struct RestoreGuard {
-        std::optional<DWORD>& seq;
-        DWORD targetPid;
-        ComPtr<IDataObject>& snap;
+        bool& sent;
+        DWORD origSeq;
+        std::optional<DWORD>& observedSeq;
+        TargetProcesses targets;
+        ClipboardDeepSnapshot& snap;
         ~RestoreGuard() {
-            if (seq && *seq == GetClipboardSequenceNumber() && ClipboardOwnedByProcess(targetPid)) {
-                if (SUCCEEDED(OleSetClipboard(snap.Get())) && snap) {
-                    OleFlushClipboard();
-                }
+            if (!sent) return;
+            DWORD curSeq = GetClipboardSequenceNumber();
+            if ((observedSeq && *observedSeq == curSeq) ||
+                (curSeq != origSeq && ClipboardOwnedByTargets(targets))) {
+                snap.Restore();
             }
         }
-    } restore{copySeq, processId, snapshot};
+    } restore{sentKeystroke, origSeq, observedCopySeq, targets, snapshot};
 
     token.ThrowIfCancelled();
     if (!SendCtrlCKeystroke()) return std::nullopt;
+    sentKeystroke = true;
 
+    // Once Ctrl+C has been sent, complete the short poll/restore window without throwing on token
+    // cancellation prematurely so the user's previous clipboard is reliably restored.
     std::optional<DWORD> changed;
     int stableChecks = 0;
     for (int retry = 0; retry < 24; ++retry) {
         Sleep(25);
-        token.ThrowIfCancelled();
         DWORD seq = GetClipboardSequenceNumber();
-        if (GetForegroundWindow() != window) return std::nullopt;
+        if (seq != origSeq && ClipboardOwnedByTargets(targets)) {
+            observedCopySeq = seq;
+        }
+        if (token.IsCancelled() || GetForegroundWindow() != window) {
+            return std::nullopt;
+        }
         if (seq == origSeq) continue;
-        if (!ClipboardOwnedByProcess(processId)) return std::nullopt;
+        if (!ClipboardOwnedByTargets(targets)) return std::nullopt;
         if (!changed || seq != *changed) {
             changed = seq;
             stableChecks = 0;
@@ -180,14 +355,13 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, DWORD processId, co
 
         auto textW = ReadClipboardUnicodeText();
         DWORD afterSeq = GetClipboardSequenceNumber();
-        if (!ClipboardOwnedByProcess(processId)) return std::nullopt;
-        copySeq = afterSeq;
-        if (GetForegroundWindow() == window && textW && !TrimWide(*textW).empty()) {
+        if (!ClipboardOwnedByTargets(targets)) return std::nullopt;
+        observedCopySeq = afterSeq;
+        if (!token.IsCancelled() && GetForegroundWindow() == window && textW && !TrimWide(*textW).empty()) {
             return ToUtf8(*textW);
         }
         return std::nullopt;
     }
-    copySeq = changed;
     return std::nullopt;
 }
 
@@ -195,27 +369,36 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, DWORD processId, co
 
 std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const CancellationToken& token) {
     if (!foregroundWindow) return std::nullopt;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(foregroundWindow, &pid);
-    if (pid == 0 || pid == GetCurrentProcessId()) return std::nullopt;
+    TargetProcesses targets = ResolveTargetProcesses(foregroundWindow);
+    if (targets.primaryPid == 0 || targets.primaryPid == GetCurrentProcessId()) return std::nullopt;
 
     std::lock_guard lock(mutex_);
     token.ThrowIfCancelled();
 
-    // Run UI Automation with a 350ms timeout so unresponsive apps cannot stall hotkey reaction.
-    auto promise = std::make_shared<std::promise<AutomationResult>>();
-    std::future<AutomationResult> fut = promise->get_future();
-    std::thread([promise, pid]() {
-        try {
-            promise->set_value(ReadViaUiAutomation(pid));
-        } catch (...) {
-            promise->set_value(AutomationResult{});
-        }
-    }).detach();
-
+    // Single-flight UI Automation with a 350ms timeout so unresponsive apps neither stall hotkey
+    // reaction nor accumulate hung detached threads on repeated presses.
     AutomationResult uiaResult;
-    if (fut.wait_for(std::chrono::milliseconds(350)) == std::future_status::ready) {
-        uiaResult = fut.get();
+    bool expected = false;
+    if (uiaRunning_->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        auto runningFlag = uiaRunning_;
+        auto promise = std::make_shared<std::promise<AutomationResult>>();
+        std::future<AutomationResult> fut = promise->get_future();
+        std::thread([promise, runningFlag, targets]() {
+            struct FlagReset {
+                std::shared_ptr<std::atomic<bool>> flag;
+                ~FlagReset() { flag->store(false, std::memory_order_release); }
+            } reset{runningFlag};
+
+            try {
+                promise->set_value(ReadViaUiAutomation(targets));
+            } catch (...) {
+                promise->set_value(AutomationResult{});
+            }
+        }).detach();
+
+        if (fut.wait_for(std::chrono::milliseconds(350)) == std::future_status::ready) {
+            uiaResult = fut.get();
+        }
     }
 
     token.ThrowIfCancelled();
@@ -224,7 +407,7 @@ std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const Ca
     }
     if (uiaResult.text) return uiaResult.text;
 
-    return ReadViaClipboardCopy(foregroundWindow, pid, token);
+    return ReadViaClipboardCopy(foregroundWindow, targets, token);
 }
 
 } // namespace luqri

@@ -39,15 +39,30 @@ bool IsEastAsian(uint32_t cp) noexcept {
            (cp >= 0x20000 && cp <= 0x323AF);
 }
 
+bool IsUnicodeNumberChar(wchar_t ch) noexcept {
+    if ((ch >= L'0' && ch <= L'9') || (ch >= 0xFF10 && ch <= 0xFF19)) return true;
+    if ((ch >= 0x2160 && ch <= 0x2188) || (ch >= 0x2460 && ch <= 0x249B) ||
+        (ch >= 0x24EA && ch <= 0x24FF) || (ch >= 0x00B2 && ch <= 0x00BE)) {
+        return true;
+    }
+    WORD ctype = 0;
+    if (GetStringTypeW(CT_CTYPE1, &ch, 1, &ctype) && (ctype & C1_DIGIT) != 0) {
+        return true;
+    }
+    return false;
+}
+
 bool IsListItem(std::wstring_view w) noexcept {
     if (w.empty()) return false;
     if (w[0] == L'\u2022' || w[0] == L'\u30FB') return true;
     if (w.size() >= 2 && w[0] == L'-' && w[1] == L' ') return true;
-    if (w[0] >= L'0' && w[0] <= L'9') {
+    if (IsUnicodeNumberChar(w[0])) {
+        // Enclosed/period numbers like ①..⑳ or ⒈..⒛ already carry their own delimiter
+        if (w[0] >= 0x2460 && w[0] <= 0x249B) return true;
         size_t lim = std::min<size_t>(5, w.size());
         for (size_t i = 0; i < lim; ++i) {
             wchar_t c = w[i];
-            if (c == L'.' || c == L'\u3001' || c == L')' || c == L'\uFF09') return true;
+            if (c == L'.' || c == L'\uFF0E' || c == L'\u3001' || c == L')' || c == L'\uFF09') return true;
         }
     }
     return false;
@@ -88,7 +103,32 @@ std::string LineSeparator(const OcrLine& previous, const OcrLine& next) {
     return " ";
 }
 
-RawBitmap PrepareCanvas(IWICImagingFactory* factory, const RawBitmap& src) {
+RawBitmap FlattenOntoWhite(const RawBitmap& src) {
+    bool needsFlatten = false;
+    for (size_t i = 3; i < src.bgra.size(); i += 4) {
+        if (src.bgra[i] != 0xFF) {
+            needsFlatten = true;
+            break;
+        }
+    }
+    if (!needsFlatten) return src;
+
+    RawBitmap out = src;
+    for (size_t i = 0; i + 3 < out.bgra.size(); i += 4) {
+        uint32_t a = out.bgra[i + 3];
+        if (a < 255) {
+            uint32_t inv = 255 - a;
+            out.bgra[i + 0] = static_cast<uint8_t>((out.bgra[i + 0] * a + 255 * inv + 127) / 255);
+            out.bgra[i + 1] = static_cast<uint8_t>((out.bgra[i + 1] * a + 255 * inv + 127) / 255);
+            out.bgra[i + 2] = static_cast<uint8_t>((out.bgra[i + 2] * a + 255 * inv + 127) / 255);
+            out.bgra[i + 3] = 0xFF;
+        }
+    }
+    return out;
+}
+
+RawBitmap PrepareCanvas(IWICImagingFactory* factory, const RawBitmap& rawSrc) {
+    RawBitmap src = FlattenOntoWhite(rawSrc);
     auto [scaledW, scaledH] = OcrImage::Fit(src.width, src.height);
     int targetW = std::max(kMinimumDimension, scaledW);
     int targetH = std::max(kMinimumDimension, scaledH);
@@ -109,7 +149,7 @@ RawBitmap PrepareCanvas(IWICImagingFactory* factory, const RawBitmap& src) {
         ComPtr<IWICBitmap> wicSrc;
         HRESULT hr = factory->CreateBitmapFromMemory(
             static_cast<UINT>(src.width), static_cast<UINT>(src.height),
-            GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppBGR,
             static_cast<UINT>(src.width * 4),
             static_cast<UINT>(src.bgra.size()),
             const_cast<BYTE*>(src.bgra.data()),
@@ -180,11 +220,11 @@ std::vector<uint8_t> EncodeJpegWithQuality(IWICImagingFactory* factory, const Ra
     WICPixelFormatGUID pixelFormat = GUID_WICPixelFormat24bppBGR;
     frame->SetPixelFormat(&pixelFormat);
 
-    // Provide 32bppBGRA via WIC format converter if encoder requested 24bppBGR.
+    // Provide opaque 32bppBGR source to WIC JPEG encoder.
     ComPtr<IWICBitmap> wicBitmap;
     if (FAILED(factory->CreateBitmapFromMemory(
             static_cast<UINT>(img.width), static_cast<UINT>(img.height),
-            GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppBGR,
             static_cast<UINT>(img.width * 4),
             static_cast<UINT>(img.bgra.size()),
             const_cast<BYTE*>(img.bgra.data()),

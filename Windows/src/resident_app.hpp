@@ -30,12 +30,23 @@ private:
         WindowMessage message;
     };
 
+    struct InFlightRequest {
+        std::weak_ptr<WindowSession> session;
+        std::shared_ptr<CancellationSource> cancel;
+    };
+
     bool InitHostWindow();
     void AddTrayIcon() noexcept;
     void RemoveTrayIcon() noexcept;
+    void ShowTrayBalloon(const wchar_t* title, const wchar_t* info) noexcept;
     void ShowTrayContextMenu() noexcept;
+    void CaptureExternalForeground() noexcept;
+    bool IsExternalWindow(HWND wnd) const noexcept;
+    void ReloadPreferencesPreservingBindings();
+    void CancelActiveSelection() noexcept;
 
     void OnShortcutTriggered(Command cmd);
+    void TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt);
     void DispatchCommandToFrontend(Command cmd, POINT anchor, std::optional<std::string> selectedText);
     void OpenSettings();
 
@@ -47,8 +58,12 @@ private:
 
     void SpawnCloudRequest(const std::shared_ptr<WindowSession>& session, WindowMessage req);
     void CancelCloudRequest(const std::string& requestId);
+    void CancelSessionCloudRequests(const std::shared_ptr<WindowSession>& session);
     void CancelAllCloudRequests();
     void TriggerBackgroundVolcOcrSync();
+
+    void OnWorkerStarted() noexcept;
+    void OnWorkerFinished() noexcept;
 
     static VOID CALLBACK OnSettingsEventSignaled(PVOID context, BOOLEAN timerOrWaitFired);
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -63,21 +78,28 @@ private:
     std::unique_ptr<GlobalShortcuts> shortcuts_;
 
     HWND hwnd_ = nullptr;
+    HWND trayForeground_ = nullptr;
+    HICON trayIcon_ = nullptr;
+    bool ownsTrayIcon_ = false;
     UINT wmTaskbarCreated_ = 0;
     bool trayAdded_ = false;
 
     std::shared_ptr<WindowSession> frontendSession_;
     UniqueHandle frontendProcess_;
     DWORD frontendPid_ = 0;
-    uint64_t lastFrontendWakeTick_ = 0;
+    int frontendSequence_ = 0;
 
     std::mutex selectionCancelMutex_;
     std::shared_ptr<CancellationSource> activeSelectionCancel_;
 
     std::mutex requestsMutex_;
-    std::unordered_map<std::string, std::shared_ptr<CancellationSource>> inFlightRequests_;
+    std::unordered_map<std::string, InFlightRequest> inFlightRequests_;
     std::atomic<bool> volcAuditRunning_{false};
     CancellationSource shutdownCancel_;
+
+    std::mutex workersMutex_;
+    std::condition_variable workersCv_;
+    size_t activeWorkers_ = 0;
 };
 
 } // namespace luqri

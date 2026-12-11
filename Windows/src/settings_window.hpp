@@ -21,7 +21,9 @@ public:
     SettingsWindow(std::shared_ptr<WindowSession> session,
                    Preferences initialPreferences,
                    std::vector<Command> initialUnavailable,
-                   std::function<void(const Preferences&)> onPreferencesChanged);
+                   std::function<void(const Preferences&)> onPreferencesChanged,
+                   std::function<void()> onHideAllWindows = nullptr,
+                   std::function<void()> onQuitApp = nullptr);
     ~SettingsWindow();
 
     SettingsWindow(const SettingsWindow&) = delete;
@@ -76,10 +78,17 @@ private:
         std::wstring tooltip;
     };
 
+    struct SupplierDraft {
+        std::array<std::wstring, 5> fields{};
+        bool allowKeyless = false;
+    };
+
     struct UsageSlotState {
+        uint64_t version = 0;
         bool loading = false;
-        bool hasData = false;
-        double used = 0.0;
+        bool loaded = false;
+        bool liveAttempted = false;
+        std::optional<double> used;
         double limit = 1.0;
         std::optional<int64_t> checkedAt;
         std::string note;
@@ -88,8 +97,9 @@ private:
 
     struct AsyncUsagePayload {
         int slotIndex = 0;
-        bool hasSnapshot = false;
-        double used = 0.0;
+        uint64_t version = 0;
+        bool liveAttempted = false;
+        std::optional<double> used;
         std::optional<int64_t> checkedAt;
         std::string note;
         std::string error;
@@ -97,12 +107,17 @@ private:
 
     struct AsyncShortcutPayload {
         uint64_t seq = 0;
+        bool isRestore = false;
+        Command command = Command::Translate;
+        Shortcut binding{};
         std::vector<Command> unavailable;
+        std::string error;
     };
 
     bool EnsureWindow();
     void ApplyThemeAndBackdrop();
     void SaveAndNotify();
+    void ReadStartupSetting();
 
     // Layout & rendering
     void BuildLayout();
@@ -116,6 +131,7 @@ private:
     void UpdateActiveSectionFromScroll() noexcept;
 
     // Supplier inline editor
+    void SyncCurrentDraft();
     void ToggleExpandSupplier(const std::string& supplierId);
     void LoadEditorForSupplier(const SupplierConfig& sup);
     void SaveExpandedSupplier();
@@ -130,8 +146,11 @@ private:
 
     // Async cloud quota querying
     static int UsageSlotIndex(CloudProvider provider, bool ocr) noexcept;
-    void RefreshUsageRings(bool cachedOnly);
-    void RequestSingleUsage(CloudProvider provider, bool ocr, bool cached);
+    static std::pair<CloudProvider, bool> UsageSlotProvider(int slot) noexcept;
+    bool IsUsageSlotVisible(CloudProvider provider, bool ocr) const noexcept;
+    void InvalidateUsageSlot(CloudProvider provider, bool ocr) noexcept;
+    void RefreshVisibleUsageRings();
+    void StartUsageQuery(CloudProvider provider, bool ocr, bool restart, bool requested);
     std::wstring FormatUsageTooltip(CloudProvider provider, bool ocr) const;
 
     // Shortcut recorder
@@ -157,6 +176,8 @@ private:
     Preferences preferences_;
     std::vector<Command> unavailableCommands_;
     std::function<void(const Preferences&)> onPreferencesChanged_;
+    std::function<void()> onHideAllWindows_;
+    std::function<void()> onQuitApp_;
 
     HWND hwnd_ = nullptr;
     D2DRenderer renderer_;
@@ -164,9 +185,12 @@ private:
     ThemePalette palette_;
     bool frostedActive_ = false;
     bool startupEnabled_ = false;
+    std::wstring startupStatus_;
 
     float winWidthDip_ = 780.0f;
     float winHeightDip_ = 590.0f;
+    float lastMouseDipX_ = -1.0f;
+    float lastMouseDipY_ = -1.0f;
 
     // Scroll & section spy state
     Section activeSection_ = Section::Translation;
@@ -189,6 +213,8 @@ private:
     int focusedField_ = -1;
     bool draggingFieldText_ = false;
     bool editorAllowKeyless_ = false;
+    bool editorDirty_ = false;
+    std::unordered_map<std::string, SupplierDraft> drafts_;
     std::wstring editorFeedback_;
     bool editorFeedbackIsError_ = false;
     uint64_t editorFeedbackUntilTick_ = 0;
@@ -196,14 +222,18 @@ private:
 
     // Quota usage slots: 0=VolcTrans, 1=AliTrans, 2=VolcOcr, 3=AliOcr
     std::array<UsageSlotState, 4> usageSlots_{};
+    std::string billingMonth_;
 
     // Shortcut recorder state
     std::optional<Command> recordingCommand_;
+    bool changingShortcut_ = false;
     uint32_t recPeakMods_ = 0;
     bool recSawNonModifier_ = false;
     std::optional<Shortcut> recPendingShortcut_;
     uint64_t recLastReleaseTick_ = 0;
     std::wstring recPromptOverride_;
+    std::wstring shortcutStatus_;
+    bool shortcutStatusIsError_ = false;
     uint64_t shortcutReqSeq_ = 0;
 
     // Hit regions & interaction state

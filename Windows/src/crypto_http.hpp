@@ -9,6 +9,12 @@ public:
     using AppError::AppError;
 };
 
+class TimeoutError : public NetworkError {
+public:
+    TimeoutError() : NetworkError("请求超时，请重试。") {}
+    explicit TimeoutError(const std::string& message) : NetworkError(message) {}
+};
+
 // Cryptography & encoding utilities (100% OS built-in BCrypt + DPAPI).
 std::array<uint8_t, 32> Sha256(std::span<const uint8_t> data);
 std::array<uint8_t, 32> Sha256(std::string_view text);
@@ -43,7 +49,7 @@ struct HttpRequest {
     std::string url;
     std::vector<std::pair<std::string, std::string>> headers;
     std::vector<uint8_t> body;
-    int timeoutMs = 35000;
+    int timeoutMs = 20000;
 
     void SetJsonBody(std::string_view json) {
         body.assign(reinterpret_cast<const uint8_t*>(json.data()),

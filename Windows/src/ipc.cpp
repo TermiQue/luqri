@@ -82,6 +82,15 @@ WindowSession::~WindowSession() {
             readerThread_.join();
         }
     }
+    HANDLE inH = nullptr;
+    {
+        std::lock_guard lock(handleMutex_);
+        inH = input_;
+        input_ = nullptr;
+    }
+    if (ownsHandles_ && inH && inH != INVALID_HANDLE_VALUE) {
+        CloseHandle(inH);
+    }
 }
 
 void WindowSession::StartListening(std::function<void(WindowMessage)> onReceive,
@@ -228,7 +237,7 @@ WindowMessage WindowSession::Request(WindowMessage message, const CancellationTo
     token.ThrowIfCancelled();
     if (IsClosed()) throw AppError("Luqri 后台进程已断开。");
 
-    std::string reqId = NewUuidString();
+    std::string reqId = message.id.empty() ? NewUuidString() : message.id;
     message.id = reqId;
     auto waiter = std::make_shared<PendingReply>();
 
@@ -246,10 +255,10 @@ WindowMessage WindowSession::Request(WindowMessage message, const CancellationTo
         }
     } cleanup{this, reqId};
 
-    token.OnCancel([waiter]() {
+    auto cancelReg = token.RegisterCancel([waiter]() {
         {
             std::lock_guard lock(waiter->mutex);
-            waiter->aborted = true;
+            waiter->cancelled = true;
         }
         waiter->cv.notify_all();
     });
@@ -260,9 +269,9 @@ WindowMessage WindowSession::Request(WindowMessage message, const CancellationTo
     {
         std::unique_lock lock(waiter->mutex);
         waiter->cv.wait(lock, [&]() {
-            return waiter->completed || waiter->aborted || IsClosed() || token.IsCancelled();
+            return waiter->completed || waiter->cancelled || waiter->disconnected || IsClosed() || token.IsCancelled();
         });
-        if (token.IsCancelled() || waiter->aborted) {
+        if (token.IsCancelled() || waiter->cancelled) {
             lock.unlock();
             WindowMessage cancelMsg;
             cancelMsg.action = WindowAction::Cancel;
@@ -285,22 +294,31 @@ WindowMessage WindowSession::Request(WindowMessage message, const CancellationTo
 void WindowSession::Close() noexcept {
     if (closed_.exchange(true, std::memory_order_acq_rel)) return;
 
-    HANDLE inH = nullptr;
     HANDLE outH = nullptr;
     {
-        std::lock_guard lock(handleMutex_);
-        inH = input_;
+        std::lock_guard wlock(writeMutex_);
+        std::lock_guard hlock(handleMutex_);
         outH = output_;
-        input_ = nullptr;
         output_ = nullptr;
-    }
-    if (inH && inH != INVALID_HANDLE_VALUE) {
-        CancelIoEx(inH, nullptr);
-        if (ownsHandles_) CloseHandle(inH);
     }
     if (outH && outH != INVALID_HANDLE_VALUE) {
         CancelIoEx(outH, nullptr);
         if (ownsHandles_) CloseHandle(outH);
+    }
+
+    HANDLE inH = nullptr;
+    bool closeInNow = false;
+    {
+        std::lock_guard hlock(handleMutex_);
+        inH = input_;
+        if (!readerThread_.joinable() || readerThread_.get_id() == std::this_thread::get_id()) {
+            input_ = nullptr;
+            closeInNow = true;
+        }
+    }
+    if (inH && inH != INVALID_HANDLE_VALUE) {
+        CancelIoEx(inH, nullptr);
+        if (closeInNow && ownsHandles_) CloseHandle(inH);
     }
 
     std::vector<std::shared_ptr<PendingReply>> pending;
@@ -311,7 +329,7 @@ void WindowSession::Close() noexcept {
     for (auto& w : pending) {
         {
             std::lock_guard lock(w->mutex);
-            w->aborted = true;
+            w->disconnected = true;
         }
         w->cv.notify_all();
     }

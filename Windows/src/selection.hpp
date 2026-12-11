@@ -13,6 +13,7 @@ public:
 
 private:
     std::mutex mutex_;
+    std::shared_ptr<std::atomic<bool>> uiaRunning_{std::make_shared<std::atomic<bool>>(false)};
 };
 
 } // namespace luqri

@@ -58,6 +58,8 @@ RECT GetMonitorBounds(POINT screenPt) noexcept;
 void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners = true) noexcept;
 bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx = -1) noexcept;
 void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
+bool IsWindows11OrGreater() noexcept;
+bool IsClientAnimationEnabled() noexcept;
 
 bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept;
 bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept;
@@ -82,6 +84,7 @@ public:
     [[nodiscard]] float DpiScale() const noexcept { return dpi_ / 96.0f; }
 
     void Clear(const D2D1_COLOR_F& color);
+    void SetClearTypeText(bool clearType) noexcept;
     void PushAxisAlignedClip(const D2D1_RECT_F& rect);
     void PopAxisAlignedClip();
 
@@ -193,6 +196,8 @@ private:
     float XForIndex(D2DRenderer& r, size_t index) const;
     void ReplaceSelection(std::wstring_view inserted);
     void EnsureCaretVisible(D2DRenderer& r);
+
+    mutable float lastCaretOffsetDip_ = 0.0f;
 };
 
 // Floating DWM-rounded Direct2D popup menu for ComboBoxes and "+ 添加供应商" menu.
@@ -214,9 +219,11 @@ public:
                      std::vector<PopupMenuItem> items,
                      const ThemePalette& palette,
                      std::function<void(int selectedId)> onChosen,
-                     std::function<void()> onDismissed = nullptr);
+                     std::function<void()> onDismissed = nullptr,
+                     int controlTag = 0);
     static void DismissActive() noexcept;
     static bool IsOpen() noexcept;
+    static bool WasJustDismissedFor(HWND owner, int controlTag) noexcept;
 };
 
 // Floating non-activating Direct2D toast window for OCR / runtime feedback.
@@ -225,6 +232,7 @@ public:
     static void Show(std::wstring_view message, POINT screenAnchor, const ThemePalette& palette,
                      UINT durationMs = 4000);
     static void CloseActive() noexcept;
+    static bool IsVisible() noexcept;
 };
 
 // Native Win32 Hover Tooltip helper (TOOLTIPS_CLASS) for icon buttons & quota rings.

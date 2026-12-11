@@ -21,15 +21,20 @@ public:
 private:
     struct OcrCompletionPayload {
         Command command = Command::Recognize;
+        uint64_t workId = 0;
         int loadingSequence = 0;
         POINT anchor{};
         std::string recognizedText;
         std::string errorText;
+        bool cancelled = false;
     };
 
     bool InitMessageWindow();
     SettingsWindow& EnsureSettingsWindow();
     TranslationWindow& EnsureTranslationWindow();
+    void CancelActiveWork() noexcept;
+    void HideAllWindows();
+    void RequestQuitApp();
 
     void HandleIncomingMessage(const WindowMessage& msg);
     void ExecuteCommand(Command cmd, POINT anchor, std::optional<std::string> selectedText);
@@ -50,6 +55,9 @@ private:
     std::unique_ptr<TranslationWindow> translationWindow_;
     ScreenCapture screenCapture_;
 
+    int sequence_ = 0;
+    uint64_t activeWorkId_ = 0;
+    std::shared_ptr<CancellationSource> activeWorkCancel_;
     int activeOcrJobs_ = 0;
     uint64_t busyGraceUntilTick_ = 0;
     bool idleSent_ = false;

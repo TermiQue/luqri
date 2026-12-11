@@ -13,8 +13,10 @@ struct UsageSnapshot {
 class MonthlyQuota {
 public:
     using QueryFn = std::function<double(const Credentials&, int64_t nowUnix, const CancellationToken&)>;
+    using ErrorFormatterFn = std::function<std::string(const std::exception&)>;
 
-    MonthlyQuota(std::string filePrefix, std::string title, double limit, std::string unit);
+    MonthlyQuota(std::string filePrefix, std::string title, double limit, std::string unit,
+                 ErrorFormatterFn formatError = {});
 
     std::optional<UsageSnapshot> Read(const Credentials& credentials, int64_t nowUnix, bool cached,
                                       const QueryFn& query, const CancellationToken& token);
@@ -30,10 +32,12 @@ public:
             try {
                 Refresh(st, credentials, now, query, token);
             } catch (const OperationCancelledError&) {
-                throw;
+                if (token.IsCancelled()) throw;
+                throw AppError("无法确认" + title_ + "额度，已跳过请求。请求超时，请重试。");
             } catch (const std::exception& e) {
                 if (token.IsCancelled()) throw OperationCancelledError();
-                throw AppError("无法确认" + title_ + "额度，已跳过请求。" + e.what());
+                std::string detail = formatError_ ? formatError_(e) : std::string(e.what());
+                throw AppError("无法确认" + title_ + "额度，已跳过请求。" + detail);
             }
             if (st.month != BillingMonth(NowUnixSeconds())) continue;
             token.ThrowIfCancelled();
@@ -69,6 +73,7 @@ private:
     std::string title_;
     double limit_ = 0.0;
     std::string unit_;
+    ErrorFormatterFn formatError_;
     std::mutex mutex_;
     std::unordered_map<std::wstring, State> states_;
 };
@@ -78,8 +83,9 @@ public:
     static constexpr int kLimit = 5000;
     using AuditMap = std::unordered_map<std::string, int64_t>;
     using QueryFn = std::function<AuditMap(const Credentials&, int64_t beginUnix, int64_t endUnix, const CancellationToken&)>;
+    using ErrorFormatterFn = std::function<std::string(const std::exception&)>;
 
-    explicit VolcengineOcrUsage(QueryFn query);
+    explicit VolcengineOcrUsage(QueryFn query, ErrorFormatterFn formatError = {});
 
     std::optional<UsageSnapshot> Read(const Credentials& credentials, int64_t nowUnix, bool cached,
                                       const CancellationToken& token);
@@ -111,6 +117,7 @@ private:
     State& GetState(const Credentials& credentials, int64_t nowUnix);
 
     QueryFn query_;
+    ErrorFormatterFn formatError_;
     std::mutex mutex_;
     std::unique_ptr<State> activeState_;
 };
