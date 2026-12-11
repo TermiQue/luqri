@@ -14,6 +14,7 @@ constexpr wchar_t kSettingsWndClass[] = L"Luqri.SettingsWindow";
 
 constexpr UINT WM_APP_USAGE_RESULT    = WM_APP + 40;
 constexpr UINT WM_APP_SHORTCUT_RESULT = WM_APP + 41;
+constexpr UINT WM_APP_DESTROY_SELF    = WM_APP + 42;
 
 constexpr UINT_PTR kTimerUiAnim         = 1;
 constexpr UINT_PTR kTimerShortcutCommit = 2;
@@ -217,6 +218,7 @@ void SettingsWindow::Dismiss() {
         timerRunning_ = false;
     }
     ShowWindow(hwnd_, SW_HIDE);
+    PostMessageW(hwnd_, WM_APP_DESTROY_SELF, 0, 0);
 }
 
 void SettingsWindow::Destroy() noexcept {
@@ -2575,6 +2577,10 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             return 0;
         }
+
+        case WM_APP_DESTROY_SELF:
+            self->Destroy();
+            return 0;
 
         case WM_CLOSE:
             self->Dismiss();

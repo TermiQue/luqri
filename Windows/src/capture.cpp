@@ -247,6 +247,8 @@ struct ScreenCapture::OverlayWindow {
     }
 };
 
+ScreenCapture::ScreenCapture() = default;
+
 ScreenCapture::~ScreenCapture() {
     Cancel();
 }

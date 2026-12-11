@@ -1,0 +1,405 @@
+#include "frontend_app.hpp"
+
+namespace luqri {
+
+namespace {
+
+constexpr wchar_t kFrontendMsgWndClass[] = L"Luqri.FrontendMsgWindow";
+
+constexpr UINT WM_APP_PIPE_MSG      = WM_APP + 60;
+constexpr UINT WM_APP_PIPE_CLOSED   = WM_APP + 61;
+constexpr UINT WM_APP_OCR_COMPLETED = WM_APP + 62;
+
+constexpr UINT_PTR kTimerIdlePoll = 1;
+
+} // namespace
+
+FrontendApp::FrontendApp()
+    : preferences_(Preferences::Load()) {}
+
+FrontendApp::~FrontendApp() {
+    ToastOverlay::CloseActive();
+    PopupMenu::DismissActive();
+    translationWindow_.reset();
+    settingsWindow_.reset();
+    if (session_) {
+        session_->Close();
+    }
+    if (msgHwnd_ && IsWindow(msgHwnd_)) {
+        DestroyWindow(msgHwnd_);
+        msgHwnd_ = nullptr;
+    }
+}
+
+bool FrontendApp::InitMessageWindow() {
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = &FrontendApp::MsgWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kFrontendMsgWndClass;
+    RegisterClassExW(&wc);
+
+    msgHwnd_ = CreateWindowExW(0, kFrontendMsgWndClass, L"LuqriFrontendHost",
+                               0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, this);
+    return msgHwnd_ != nullptr;
+}
+
+SettingsWindow& FrontendApp::EnsureSettingsWindow() {
+    if (!settingsWindow_) {
+        settingsWindow_ = std::make_unique<SettingsWindow>(
+            session_,
+            preferences_,
+            unavailableCommands_,
+            [this](const Preferences& updated) {
+                preferences_ = updated;
+                if (translationWindow_) {
+                    if (preferences_.lightweightMode && !translationWindow_->IsVisible()) {
+                        translationWindow_->Destroy();
+                    } else {
+                        translationWindow_->RefreshPreferences();
+                    }
+                }
+            });
+    }
+    return *settingsWindow_;
+}
+
+TranslationWindow& FrontendApp::EnsureTranslationWindow() {
+    if (!translationWindow_) {
+        translationWindow_ = std::make_unique<TranslationWindow>(
+            session_,
+            [this]() -> Preferences { return preferences_; },
+            [this]() {
+                busyGraceUntilTick_ = TickMs() + 2000;
+                EnsureSettingsWindow().Present();
+            },
+            [this]() {
+                if (session_) {
+                    WindowMessage quitMsg;
+                    quitMsg.action = WindowAction::Quit;
+                    session_->TrySend(quitMsg);
+                }
+                shuttingDown_ = true;
+                PostQuitMessage(0);
+            });
+    }
+    return *translationWindow_;
+}
+
+int FrontendApp::Run() {
+    HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hIn || hIn == INVALID_HANDLE_VALUE || !hOut || hOut == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+
+    if (!InitMessageWindow()) {
+        return 1;
+    }
+
+    busyGraceUntilTick_ = TickMs() + 3000;
+    session_ = std::make_shared<WindowSession>(hIn, hOut, false);
+    HWND hostHwnd = msgHwnd_;
+
+    session_->StartListening(
+        [hostHwnd](WindowMessage msg) {
+            auto* heapMsg = new WindowMessage(std::move(msg));
+            if (!IsWindow(hostHwnd) ||
+                !PostMessageW(hostHwnd, WM_APP_PIPE_MSG, 0, reinterpret_cast<LPARAM>(heapMsg))) {
+                delete heapMsg;
+            }
+        },
+        [hostHwnd]() {
+            if (IsWindow(hostHwnd)) {
+                PostMessageW(hostHwnd, WM_APP_PIPE_CLOSED, 0, 0);
+            }
+        });
+
+    SetTimer(msgHwnd_, kTimerIdlePoll, 500, nullptr);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    KillTimer(msgHwnd_, kTimerIdlePoll);
+    return static_cast<int>(msg.wParam);
+}
+
+void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
+    switch (msg.action) {
+        case WindowAction::Shortcuts:
+            unavailableCommands_ = msg.unavailable;
+            if (settingsWindow_) {
+                settingsWindow_->UpdateUnavailableShortcuts(unavailableCommands_);
+            }
+            break;
+
+        case WindowAction::Settings:
+            idleSent_ = false;
+            busyGraceUntilTick_ = TickMs() + 2000;
+            preferences_ = Preferences::Load();
+            EnsureSettingsWindow().Present();
+            break;
+
+        case WindowAction::Command: {
+            idleSent_ = false;
+            busyGraceUntilTick_ = TickMs() + 2000;
+            preferences_ = Preferences::Load();
+            POINT anchor{msg.x, msg.y};
+            ExecuteCommand(msg.command, anchor, msg.text);
+            break;
+        }
+
+        case WindowAction::Quit:
+            shuttingDown_ = true;
+            ToastOverlay::CloseActive();
+            PopupMenu::DismissActive();
+            if (translationWindow_) translationWindow_->Destroy();
+            if (settingsWindow_) settingsWindow_->Destroy();
+            PostQuitMessage(0);
+            break;
+
+        default:
+            break;
+    }
+}
+
+void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::string> selectedText) {
+    if (cmd == Command::Translate) {
+        auto& trWin = EnsureTranslationWindow();
+        if (selectedText.has_value() && HasNonWhitespace(*selectedText)) {
+            trWin.PresentText(*selectedText, true, false, anchor);
+        } else {
+            trWin.PresentText("", true, true, anchor);
+        }
+        return;
+    }
+
+    if (cmd == Command::Recognize || cmd == Command::ScreenshotTranslate) {
+        ExecuteOcrCommand(cmd, anchor);
+    }
+}
+
+void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
+    if (screenCapture_.IsSelecting()) return;
+
+    auto activeOcr = preferences_.ActiveOcrProvider();
+    if (!activeOcr.has_value()) {
+        ToastOverlay::Show(L"请先在「供应商」中添加火山引擎或阿里云以使用 OCR",
+                           anchor, ThemePalette::Detect(), 3800);
+        EnsureSettingsWindow().Present(SettingsWindow::Section::Suppliers);
+        return;
+    }
+
+    CloudProvider ocrProvider = *activeOcr;
+    if (!Preferences::HasStoredCredentials(ocrProvider)) {
+        std::wstring msg = L"请先配置" + ToWide(CloudProviderName(ocrProvider)) + L"的访问密钥";
+        ToastOverlay::Show(msg, anchor, ThemePalette::Detect(), 3800);
+        EnsureSettingsWindow().Present(SettingsWindow::Section::Suppliers);
+        return;
+    }
+
+    bool hidTranslationForCapture = false;
+    if (translationWindow_ && translationWindow_->IsVisible()) {
+        SetWindowCloaked(translationWindow_->Handle(), true);
+        hidTranslationForCapture = true;
+    }
+
+    auto region = screenCapture_.SelectRegion(cmd == Command::Recognize);
+
+    if (hidTranslationForCapture && translationWindow_ && translationWindow_->Handle()) {
+        SetWindowCloaked(translationWindow_->Handle(), false);
+    }
+
+    if (!region.has_value()) {
+        busyGraceUntilTick_ = TickMs() + 600;
+        return;
+    }
+
+    RawBitmap bitmap;
+    try {
+        bitmap = ScreenCapture::Capture(*region);
+    } catch (const std::exception& ex) {
+        ToastOverlay::Show(ToWide(ex.what()), region->anchor, ThemePalette::Detect(), 3600);
+        return;
+    }
+
+    if (bitmap.Empty()) {
+        ToastOverlay::Show(L"未能截取所选屏幕区域。", region->anchor, ThemePalette::Detect(), 3200);
+        return;
+    }
+
+    int loadingSeq = 0;
+    if (cmd == Command::ScreenshotTranslate) {
+        loadingSeq = EnsureTranslationWindow().BeginLoadingInput(region->anchor);
+    } else {
+        ToastOverlay::Show(L"正在识别文字…", region->anchor, ThemePalette::Detect(), 15000);
+        busyGraceUntilTick_ = TickMs() + 16000;
+    }
+
+    ++activeOcrJobs_;
+    HWND hostHwnd = msgHwnd_;
+    auto session = session_;
+    POINT resultAnchor = region->anchor;
+
+    static std::atomic<uint64_t> s_ocrSeq{1};
+    std::string reqId = "ocr-" + std::to_string(s_ocrSeq.fetch_add(1));
+
+    std::thread([session, hostHwnd, cmd, loadingSeq, resultAnchor, ocrProvider, reqId,
+                 bmp = std::move(bitmap)]() {
+        ComInitializer comInit(COINIT_MULTITHREADED);
+        auto* out = new OcrCompletionPayload();
+        out->command = cmd;
+        out->loadingSequence = loadingSeq;
+        out->anchor = resultAnchor;
+
+        try {
+            std::vector<uint8_t> encoded = (ocrProvider == CloudProvider::Aliyun)
+                ? OcrImage::EncodeAliyunJpeg(bmp)
+                : OcrImage::EncodeVolcengineForm(bmp);
+
+            if (!session) {
+                out->errorText = "后台服务连接已断开。";
+            } else {
+                WindowMessage req;
+                req.action = WindowAction::Recognize;
+                req.id = reqId;
+                req.provider = ocrProvider;
+                req.payload = std::move(encoded);
+
+                WindowMessage reply = session->Request(std::move(req));
+                if (reply.error.has_value() && !reply.error->empty()) {
+                    out->errorText = *reply.error;
+                } else if (reply.text.has_value()) {
+                    out->recognizedText = Trim(*reply.text);
+                }
+            }
+        } catch (const std::exception& ex) {
+            out->errorText = ex.what();
+        }
+
+        if (!IsWindow(hostHwnd) ||
+            !PostMessageW(hostHwnd, WM_APP_OCR_COMPLETED, 0, reinterpret_cast<LPARAM>(out))) {
+            delete out;
+        }
+    }).detach();
+}
+
+void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
+    if (activeOcrJobs_ > 0) --activeOcrJobs_;
+
+    if (payload.command == Command::ScreenshotTranslate) {
+        if (!translationWindow_) return;
+        if (!payload.errorText.empty()) {
+            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, payload.errorText);
+        } else if (!HasNonWhitespace(payload.recognizedText)) {
+            translationWindow_->CompleteLoadingInput(payload.loadingSequence, "", false, "未在所选区域识别出文字。");
+        } else {
+            translationWindow_->CompleteLoadingInput(payload.loadingSequence, payload.recognizedText, true);
+        }
+        return;
+    }
+
+    // Command::Recognize (copy directly to clipboard + non-activating toast)
+    ThemePalette pal = ThemePalette::Detect();
+    if (!payload.errorText.empty()) {
+        ToastOverlay::Show(ToWide(payload.errorText), payload.anchor, pal, 4200);
+        busyGraceUntilTick_ = TickMs() + 4500;
+    } else if (!HasNonWhitespace(payload.recognizedText)) {
+        ToastOverlay::Show(L"未识别出文字", payload.anchor, pal, 2800);
+        busyGraceUntilTick_ = TickMs() + 3100;
+    } else {
+        WriteClipboardText(msgHwnd_, ToWide(payload.recognizedText));
+        ToastOverlay::Show(L"已复制识别结果到剪贴板", payload.anchor, pal, 2400);
+        busyGraceUntilTick_ = TickMs() + 2700;
+    }
+}
+
+bool FrontendApp::IsIdle() const noexcept {
+    if (shuttingDown_) return false;
+    if (TickMs() < busyGraceUntilTick_) return false;
+    if (screenCapture_.IsSelecting()) return false;
+    if (activeOcrJobs_ > 0) return false;
+    if (PopupMenu::IsOpen()) return false;
+    if (settingsWindow_ && settingsWindow_->Handle() != nullptr) return false;
+    if (translationWindow_ && translationWindow_->Handle() != nullptr) return false;
+    return true;
+}
+
+void FrontendApp::CheckIdle() noexcept {
+    if (!IsIdle()) {
+        idleSent_ = false;
+        return;
+    }
+    if (!idleSent_ && session_) {
+        idleSent_ = true;
+        WindowMessage idleMsg;
+        idleMsg.action = WindowAction::Idle;
+        session_->TrySend(idleMsg);
+    }
+}
+
+LRESULT CALLBACK FrontendApp::MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    FrontendApp* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        self = static_cast<FrontendApp*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<FrontendApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_APP_PIPE_MSG: {
+            std::unique_ptr<WindowMessage> incoming(reinterpret_cast<WindowMessage*>(lParam));
+            if (incoming) {
+                self->HandleIncomingMessage(*incoming);
+            }
+            return 0;
+        }
+
+        case WM_APP_PIPE_CLOSED:
+            self->shuttingDown_ = true;
+            PostQuitMessage(0);
+            return 0;
+
+        case WM_APP_OCR_COMPLETED: {
+            std::unique_ptr<OcrCompletionPayload> payload(reinterpret_cast<OcrCompletionPayload*>(lParam));
+            if (payload) {
+                self->OnOcrCompleted(*payload);
+            }
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wParam == kTimerIdlePoll) {
+                self->CheckIdle();
+                return 0;
+            }
+            break;
+
+        case WM_NCDESTROY: {
+            MSG queued{};
+            while (PeekMessageW(&queued, hwnd, WM_APP_PIPE_MSG, WM_APP_OCR_COMPLETED, PM_REMOVE)) {
+                if (queued.message == WM_APP_PIPE_MSG) {
+                    delete reinterpret_cast<WindowMessage*>(queued.lParam);
+                } else if (queued.message == WM_APP_OCR_COMPLETED) {
+                    delete reinterpret_cast<OcrCompletionPayload*>(queued.lParam);
+                }
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            break;
+        }
+
+        default:
+            break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace luqri

@@ -11,7 +11,7 @@ struct ScreenRegion {
 
 class ScreenCapture {
 public:
-    ScreenCapture() = default;
+    ScreenCapture();
     ~ScreenCapture();
 
     ScreenCapture(const ScreenCapture&) = delete;
