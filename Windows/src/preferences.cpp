@@ -11,59 +11,6 @@ namespace luqri {
 
 namespace {
 
-uint32_t WpfKeyToVk(int wpfKey) noexcept {
-    if (wpfKey >= 34 && wpfKey <= 43) return static_cast<uint32_t>('0' + (wpfKey - 34));
-    if (wpfKey >= 44 && wpfKey <= 69) return static_cast<uint32_t>('A' + (wpfKey - 44));
-    if (wpfKey >= 74 && wpfKey <= 83) return static_cast<uint32_t>(VK_NUMPAD0 + (wpfKey - 74));
-    if (wpfKey >= 90 && wpfKey <= 113) return static_cast<uint32_t>(VK_F1 + (wpfKey - 90));
-    if (wpfKey >= 122 && wpfKey <= 139) return static_cast<uint32_t>(VK_BROWSER_BACK + (wpfKey - 122));
-    switch (wpfKey) {
-        case 1:   return VK_CANCEL;
-        case 2:   return VK_BACK;
-        case 3:   return VK_TAB;
-        case 5:   return VK_CLEAR;
-        case 6:   return VK_RETURN;
-        case 7:   return VK_PAUSE;
-        case 8:   return VK_CAPITAL;
-        case 13:  return VK_ESCAPE;
-        case 18:  return VK_SPACE;
-        case 19:  return VK_PRIOR;
-        case 20:  return VK_NEXT;
-        case 21:  return VK_END;
-        case 22:  return VK_HOME;
-        case 23:  return VK_LEFT;
-        case 24:  return VK_UP;
-        case 25:  return VK_RIGHT;
-        case 26:  return VK_DOWN;
-        case 30:  return VK_SNAPSHOT;
-        case 31:  return VK_INSERT;
-        case 32:  return VK_DELETE;
-        case 72:  return VK_APPS;
-        case 84:  return VK_MULTIPLY;
-        case 85:  return VK_ADD;
-        case 86:  return VK_SEPARATOR;
-        case 87:  return VK_SUBTRACT;
-        case 88:  return VK_DECIMAL;
-        case 89:  return VK_DIVIDE;
-        case 114: return VK_NUMLOCK;
-        case 115: return VK_SCROLL;
-        case 140: return VK_OEM_1;
-        case 141: return VK_OEM_PLUS;
-        case 142: return VK_OEM_COMMA;
-        case 143: return VK_OEM_MINUS;
-        case 144: return VK_OEM_PERIOD;
-        case 145: return VK_OEM_2;
-        case 146: return VK_OEM_3;
-        case 149: return VK_OEM_4;
-        case 150: return VK_OEM_5;
-        case 151: return VK_OEM_6;
-        case 152: return VK_OEM_7;
-        case 153: return VK_OEM_8;
-        case 154: return VK_OEM_102;
-        default:  return 0;
-    }
-}
-
 // Dynamic ELS (elscore.dll) language detection matching LanguageDetection.cs
 #pragma pack(push, 8)
 struct ElsEnumOptions {
@@ -325,11 +272,7 @@ Shortcut Shortcut::FromJson(const JsonValue& j) {
     Shortcut s;
     if (!j.IsObject()) return s;
     s.modifiers = static_cast<uint32_t>(j.Field("Modifiers").AsInt64(0));
-    if (j.HasField("Vk")) {
-        s.vk = static_cast<uint32_t>(j.Field("Vk").AsInt64(0));
-    } else if (j.HasField("Key")) {
-        s.vk = WpfKeyToVk(j.Field("Key").AsInt(0));
-    }
+    s.vk = static_cast<uint32_t>(j.Field("Vk").AsInt64(0));
     s.doubleTap = j.Field("DoubleTap").AsBool(false);
     s.mouseButton = static_cast<MouseShortcutButton>(j.Field("MouseButton").AsInt(0));
     return s;
@@ -634,8 +577,6 @@ struct CachedPreferencesState {
     bool fileExists = false;
     uint64_t writeTime = 0;
     uint64_t fileSize = 0;
-    bool hasVolcCreds = false;
-    bool hasAliCreds = false;
     Preferences prefs;
 };
 
@@ -672,24 +613,11 @@ Preferences Preferences::Load() {
     uint64_t fileSize = 0;
     const bool fileExists = StatFileSignature(settingsPath, writeTime, fileSize);
 
-    const bool hasVolcCreds = HasStoredCredentials(CloudProvider::Volcengine);
-    const bool hasAliCreds  = HasStoredCredentials(CloudProvider::Aliyun);
-
-    if (fileExists) {
+    {
         auto& cache = PrefsCache();
         std::lock_guard lk(cache.mutex);
-        if (cache.valid && cache.fileExists &&
-            cache.writeTime == writeTime && cache.fileSize == fileSize &&
-            cache.hasVolcCreds == hasVolcCreds && cache.hasAliCreds == hasAliCreds) {
-            return cache.prefs;
-        }
-    }
-
-    if (!fileExists) {
-        auto& cache = PrefsCache();
-        std::lock_guard lk(cache.mutex);
-        if (cache.valid && !cache.fileExists &&
-            cache.hasVolcCreds == hasVolcCreds && cache.hasAliCreds == hasAliCreds) {
+        if (cache.valid && cache.fileExists == fileExists &&
+            (!fileExists || (cache.writeTime == writeTime && cache.fileSize == fileSize))) {
             return cache.prefs;
         }
     }
@@ -701,41 +629,16 @@ Preferences Preferences::Load() {
         cache.fileExists = fileExists;
         cache.writeTime = writeTime;
         cache.fileSize = fileSize;
-        cache.hasVolcCreds = hasVolcCreds;
-        cache.hasAliCreds = hasAliCreds;
         cache.prefs = result;
         return result;
     };
 
-    auto createInitialOrLegacyCreds = [&]() -> Preferences {
-        if (!hasVolcCreds && !hasAliCreds) {
-            return CreateDefault();
-        }
-        // Upgrading v1.0.x user who saved Volcengine/Aliyun keys without generating settings.json:
-        // preserve their configured provider(s) and also offer an unchecked bilibili entry.
-        Preferences p;
-        p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
-        p.suppliers.push_back(SupplierConfig::CreateDefaultWindowsOcr());
-        p.ocrProvider = CloudProvider::WindowsOcr;
-        if (hasVolcCreds) {
-            p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
-            p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
-        }
-        if (hasAliCreds) {
-            p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
-            if (!hasVolcCreds) {
-                p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
-            }
-        }
-        return p;
-    };
-
     auto bytes = fileExists ? TryReadFileBytes(settingsPath) : std::nullopt;
-    if (!bytes) return storeAndReturn(createInitialOrLegacyCreds());
+    if (!bytes) return storeAndReturn(CreateDefault());
 
     try {
         JsonValue root = JsonValue::Parse(*bytes);
-        if (!root.IsObject()) return storeAndReturn(createInitialOrLegacyCreds());
+        if (!root.IsObject()) return storeAndReturn(CreateDefault());
 
         Preferences p;
         p.source = root.Str("Source");
@@ -749,24 +652,23 @@ Preferences Preferences::Load() {
             if (ocrSvc == "volcengine") p.ocrProvider = CloudProvider::Volcengine;
             else if (ocrSvc == "aliyun") p.ocrProvider = CloudProvider::Aliyun;
             else p.ocrProvider = CloudProvider::WindowsOcr;
-        } else if (root.Field("OcrProvider").AsInt(-1) == static_cast<int>(CloudProvider::WindowsOcr)) {
-            p.ocrProvider = CloudProvider::WindowsOcr;
         }
 
         const JsonValue& bindingsObj = root.Field("Bindings");
         if (bindingsObj.IsObject()) {
             for (const auto& [keyStr, val] : bindingsObj.AsObject()) {
                 Command cmdId{};
-                if (keyStr == "Translate" || keyStr == "1") cmdId = Command::Translate;
-                else if (keyStr == "Recognize" || keyStr == "2") cmdId = Command::Recognize;
-                else if (keyStr == "ScreenshotTranslate" || keyStr == "3") cmdId = Command::ScreenshotTranslate;
+                if (keyStr == "Translate") cmdId = Command::Translate;
+                else if (keyStr == "Recognize") cmdId = Command::Recognize;
+                else if (keyStr == "ScreenshotTranslate") cmdId = Command::ScreenshotTranslate;
                 else continue;
                 Shortcut sc = Shortcut::FromJson(val);
                 if (sc.IsValid()) p.bindings[cmdId] = sc;
             }
         }
 
-        if (root.HasField("Suppliers") && root.Field("Suppliers").IsArray()) {
+        const bool hasSuppliersArray = root.HasField("Suppliers") && root.Field("Suppliers").IsArray();
+        if (hasSuppliersArray) {
             std::unordered_set<std::string> validIds;
             for (const auto& item : root.Field("Suppliers").AsArray()) {
                 if (!item.IsObject()) continue;
@@ -783,82 +685,21 @@ Preferences Preferences::Load() {
                         }
                     }
                 }
-            } else if (validIds.contains(SupplierConfig::kBilibiliId)) {
-                p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
-            }
-        } else {
-            // Migrate from older v1.0.x settings.json schemas seamlessly.
-            std::vector<int> legacyProviders;
-            bool hasLegacyList = false;
-            if (root.Field("TranslationProviders").IsArray()) {
-                hasLegacyList = true;
-                for (const auto& v : root.Field("TranslationProviders").AsArray()) {
-                    legacyProviders.push_back(v.AsInt(-1));
-                }
-            } else if (root.HasField("TranslationEnabled") || root.HasField("TranslationProvider")) {
-                hasLegacyList = true;
-                if (root.Field("TranslationEnabled").AsBool(true)) {
-                    legacyProviders.push_back(root.Field("TranslationProvider").AsInt(0));
-                }
             } else {
-                // Original Preferences.cs defaulted TranslationProviders to [Volcengine].
-                if (hasVolcCreds) {
-                    hasLegacyList = true;
-                    legacyProviders.push_back(static_cast<int>(CloudProvider::Volcengine));
-                } else if (hasAliCreds) {
-                    hasLegacyList = true;
-                    legacyProviders.push_back(static_cast<int>(CloudProvider::Aliyun));
-                }
-            }
-
-            auto hasLegacy = [&](CloudProvider cp) {
-                return std::find(legacyProviders.begin(), legacyProviders.end(), static_cast<int>(cp)) != legacyProviders.end();
-            };
-
-            if (hasVolcCreds || hasLegacy(CloudProvider::Volcengine)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
-                if (hasLegacy(CloudProvider::Volcengine)) p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
-            }
-            if (hasAliCreds || hasLegacy(CloudProvider::Aliyun)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
-                if (hasLegacy(CloudProvider::Aliyun)) p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
-            }
-            if (hasLegacy(CloudProvider::Google)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Google));
-                p.enabledTranslationIds.push_back(SupplierConfig::kGoogleId);
-            }
-            if (hasLegacy(CloudProvider::Edge)) {
-                p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Edge));
-                p.enabledTranslationIds.push_back(SupplierConfig::kEdgeId);
-            }
-            const JsonValue& legacyOpenAi = root.Field("OpenAi");
-            if (legacyOpenAi.IsObject() && (!legacyOpenAi.Str("BaseUrl").empty() || !legacyOpenAi.Str("Model").empty())) {
-                SupplierConfig custom = SupplierConfig::Create(SupplierKind::OpenAiCompatible);
-                custom.baseUrl = legacyOpenAi.Str("BaseUrl");
-                custom.model = legacyOpenAi.Str("Model");
-                custom.allowKeyless = legacyOpenAi.Field("AllowKeyless").AsBool(false);
-                custom.userAgent = legacyOpenAi.Str("UserAgent");
-                auto oldKeyPath = AppDataDirectory() / L"openai.bin";
-                if (auto oldBytes = TryReadFileBytes(oldKeyPath)) {
-                    try { WriteFileAtomically(SupplierKeyFilePath(custom.id), *oldBytes); } catch (...) {}
-                }
-                if (hasLegacy(CloudProvider::OpenAiCompatible)) p.enabledTranslationIds.push_back(custom.id);
-                p.suppliers.push_back(std::move(custom));
-            }
-            // Also attach an unchecked bilibili supplier (or enabled if no legacy provider was configured).
-            p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
-            if (!hasLegacyList || hasLegacy(CloudProvider::Bilibili)) {
                 p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
             }
         }
 
         p.EnsureBuiltInSuppliers();
+        if (!hasSuppliersArray) {
+            p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
+        }
         if (auto activeOcr = p.ActiveOcrProvider()) {
             p.ocrProvider = *activeOcr;
         }
         return storeAndReturn(std::move(p));
     } catch (...) {
-        return storeAndReturn(createInitialOrLegacyCreds());
+        return storeAndReturn(CreateDefault());
     }
 }
 
@@ -881,7 +722,6 @@ void Preferences::Save() const {
     const char* ocrServiceStr = (ocrProvider == CloudProvider::Volcengine) ? "volcengine"
         : (ocrProvider == CloudProvider::Aliyun) ? "aliyun" : "windows";
     root.Set("OcrService", ocrServiceStr);
-    root.Set("OcrProvider", static_cast<int64_t>(ocrProvider));
 
     JsonValue bindObj = JsonValue::Object();
     for (const auto& cmd : CommandInfo::All()) {
@@ -900,16 +740,12 @@ void Preferences::Save() const {
     uint64_t wt = 0;
     uint64_t sz = 0;
     if (StatFileSignature(settingsPath, wt, sz)) {
-        const bool hasVolc = HasStoredCredentials(CloudProvider::Volcengine);
-        const bool hasAli  = HasStoredCredentials(CloudProvider::Aliyun);
         auto& cache = PrefsCache();
         std::lock_guard lk(cache.mutex);
         cache.valid = true;
         cache.fileExists = true;
         cache.writeTime = wt;
         cache.fileSize = sz;
-        cache.hasVolcCreds = hasVolc;
-        cache.hasAliCreds = hasAli;
         cache.prefs = *this;
     } else {
         InvalidatePrefsCache();
@@ -1082,40 +918,7 @@ namespace StartupRegistration {
 
 namespace {
 
-constexpr const wchar_t* kLegacyRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const wchar_t* kLegacyValueName  = L"Luqri";
 constexpr const wchar_t* kShortcutFileName = L"Luqri.lnk";
-
-bool HasCustomStartupDirOverride() noexcept {
-    wchar_t buf[8]{};
-    DWORD len = GetEnvironmentVariableW(L"LUQRI_STARTUP_DIR", buf, 8);
-    return len > 0;
-}
-
-bool HasLegacyRunRegistryEntry() noexcept {
-    if (HasCustomStartupDirOverride()) return false;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyRunKeyPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    wchar_t buf[512]{};
-    DWORD type = 0;
-    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
-    LSTATUS status = RegQueryValueExW(key, kLegacyValueName, nullptr, &type,
-                                      reinterpret_cast<LPBYTE>(buf), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
-    return !TrimWide(buf).empty();
-}
-
-void RemoveLegacyRunRegistryEntryIfPresent() noexcept {
-    if (!HasLegacyRunRegistryEntry()) return;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyRunKeyPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
-        RegDeleteValueW(key, kLegacyValueName);
-        RegCloseKey(key);
-    }
-}
 
 void WriteStartupShortcut(const std::filesystem::path& lnkPath, const std::filesystem::path& exePath) {
     if (lnkPath.empty() || exePath.empty()) {
@@ -1211,10 +1014,7 @@ std::filesystem::path ShortcutPath() {
 
 bool IsConfigured() {
     std::filesystem::path lnk = ShortcutPath();
-    if (!lnk.empty() && GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return true;
-    }
-    return HasLegacyRunRegistryEntry();
+    return !lnk.empty() && GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 void SetConfigured(bool enabled) {
@@ -1224,7 +1024,6 @@ void SetConfigured(bool enabled) {
     }
 
     if (!enabled) {
-        RemoveLegacyRunRegistryEntryIfPresent();
         if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) {
             if (!DeleteFileW(lnk.c_str())) {
                 DWORD err = GetLastError();
@@ -1241,7 +1040,6 @@ void SetConfigured(bool enabled) {
         throw AppError("无法读取当前 Luqri 可执行文件路径。");
     }
     WriteStartupShortcut(lnk, exe);
-    RemoveLegacyRunRegistryEntryIfPresent();
 }
 
 void ReconcileOnLaunch() noexcept {
@@ -1251,15 +1049,6 @@ void ReconcileOnLaunch() noexcept {
         if (lnk.empty() || exe.empty()) return;
 
         bool hasLnk = (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES);
-        if (HasLegacyRunRegistryEntry()) {
-            if (!hasLnk) {
-                WriteStartupShortcut(lnk, exe);
-                hasLnk = true;
-            }
-            RemoveLegacyRunRegistryEntryIfPresent();
-            return;
-        }
-
         if (hasLnk && !ShortcutMatchesExecutable(lnk, exe)) {
             WriteStartupShortcut(lnk, exe);
         }

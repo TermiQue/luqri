@@ -137,6 +137,23 @@ foreach ($exe in @($exes)) {
         }
     }
 
+    # 3. Standalone Legacy Cleanup & Migration Tool (kept separate from Luqri packages & latest.json)
+    $migrateSource = Join-Path $root ".build\Luqri-Migrate-$rid\Luqri-Migrate.exe"
+    if (Test-Path -LiteralPath $migrateSource) {
+        $migrateName = "Luqri-Migrate-$architecture.exe"
+        $releaseMigrate = Join-Path $releaseDir $migrateName
+        $migrateShaFile = "$releaseMigrate.sha256"
+        Remove-Item -LiteralPath $releaseMigrate, $migrateShaFile -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $migrateSource -Destination $releaseMigrate -Force
+        Write-Output $releaseMigrate
+
+        if ($Checksum) {
+            $migrateHash = (Get-FileHash -LiteralPath $releaseMigrate -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText($migrateShaFile, "$migrateHash  $migrateName`n")
+            Write-Output $migrateShaFile
+        }
+    }
+
     $windowsArchMap[$architecture] = $archEntry
 }
 

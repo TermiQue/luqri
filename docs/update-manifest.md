@@ -100,8 +100,9 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 - **便携版（Portable）**：解压 `Luqri-Portable-{arch}.zip` 即用，程序目录无 `.installed` 与 `unins000.exe`，不在程序所在目录生成额外配置文件夹。
 - **配置不随可执行文件移动**：两种形态的配置文件 `settings.json`、DPAPI 密钥 `*.bin`、额度缓存及临时更新目录均统一存储在系统用户目录 `%LOCALAPPDATA%\Luqri` 下。便携版可执行文件无论移动到桌面、下载目录或任意工具目录，程序同级目录始终保持干净，且原有配置与密钥不会因移动文件而丢失。
 
-### 4.2 自愈式开机自启（零注册表写入）
-- 两种形态统一通过 COM `IShellLinkW` + `IPersistFile` 在用户启动文件夹（`FOLDERID_Startup\Luqri.lnk`）创建携带 `--startup` 参数的快捷方式，完全不写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表（若检测到旧版本残留的注册表自启项，将在启动时自动迁移为 `.lnk` 并清理注册表项）。
+### 4.2 自愈式开机自启（零注册表读写）
+- 两种形态统一通过 COM `IShellLinkW` + `IPersistFile` 在用户启动文件夹（`FOLDERID_Startup\Luqri.lnk`）创建携带 `--startup` 参数的快捷方式，新版主程序与安装包均完全不读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表。
+- 旧版本（`.NET/WPF` 版或早期过渡版）的残留文件卸载清理、注册表开机自启迁移及旧版配置/密钥结构转换，已完全拆分至独立工具 `Luqri-Migrate-{arch}.exe`（源码位于 `Windows/tools/migrate/`），与新版运行逻辑彻底解耦。
 - 依赖 Windows NTFS 快捷方式分布式链接跟踪（Distributed Link Tracking），即使便携版文件夹被挪动后未曾手动打开便直接重启系统，Windows 仍能自动追踪启动 `Luqri.exe`；程序启动后 `StartupRegistration::ReconcileOnLaunch()` 会按需比对快捷方式目标路径与工作目录，仅在路径变化时静默自愈重写 `Luqri.lnk`。
 
 ### 4.3 热更新替换策略

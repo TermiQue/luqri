@@ -77,8 +77,10 @@ foreach ($rid in $Runtime) {
 
     $buildDir = Join-Path $root ".build\cmake-$rid"
     $outputDir = Join-Path $root ".build\Luqri-$rid"
+    $migrateOutputDir = Join-Path $root ".build\Luqri-Migrate-$rid"
     New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
     New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $migrateOutputDir -Force | Out-Null
 
     $cmakeArgs = @('-S', $root, '-B', $buildDir)
     if ($vsInfo.Generator) {
@@ -91,9 +93,12 @@ foreach ($rid in $Runtime) {
 
     foreach ($lockedCandidate in @(
         (Join-Path $buildDir "Release\Luqri.exe"),
-        (Join-Path $outputDir "Luqri.exe")
+        (Join-Path $outputDir "Luqri.exe"),
+        (Join-Path $buildDir "Release\Luqri-Migrate.exe"),
+        (Join-Path $migrateOutputDir "Luqri-Migrate.exe")
     )) {
-        Get-ChildItem -Path (Split-Path -Parent $lockedCandidate) -Filter "Luqri.exe.*.old" -Force -ErrorAction SilentlyContinue |
+        $candLeaf = Split-Path -Leaf $lockedCandidate
+        Get-ChildItem -Path (Split-Path -Parent $lockedCandidate) -Filter "$candLeaf.*.old" -Force -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $lockedCandidate) {
             try {
@@ -117,10 +122,24 @@ foreach ($rid in $Runtime) {
         throw "Expected built executable was not found at $builtExe."
     }
 
+    $builtMigrateExe = Join-Path $buildDir "Release\Luqri-Migrate.exe"
+    if (-not (Test-Path -LiteralPath $builtMigrateExe)) {
+        $builtMigrateExe = Join-Path $buildDir "Luqri-Migrate.exe"
+    }
+    if (-not (Test-Path -LiteralPath $builtMigrateExe)) {
+        throw "Expected migration tool executable was not found at $builtMigrateExe."
+    }
+
     Get-ChildItem -Path $outputDir -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike "Luqri.exe.*.old" } |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item -LiteralPath $builtExe -Destination (Join-Path $outputDir 'Luqri.exe') -Force
     Copy-Item -LiteralPath (Join-Path $root 'Lucide-LICENSE.txt') -Destination (Join-Path $outputDir 'Lucide-LICENSE.txt') -Force
+
+    Get-ChildItem -Path $migrateOutputDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike "Luqri-Migrate.exe.*.old" } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath $builtMigrateExe -Destination (Join-Path $migrateOutputDir 'Luqri-Migrate.exe') -Force
+
     Write-Output (Join-Path $outputDir 'Luqri.exe')
 }
