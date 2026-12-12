@@ -24,7 +24,8 @@ enum class CloudProvider : int {
     Bilibili = 2,
     Google = 3,
     Edge = 4,
-    OpenAiCompatible = 5
+    OpenAiCompatible = 5,
+    WindowsOcr = 6
 };
 
 enum class SupplierKind : int {
@@ -164,7 +165,7 @@ public:
     bool autoInstallUpdates = false;
     std::vector<SupplierConfig> suppliers;
     std::vector<std::string> enabledTranslationIds;
-    CloudProvider ocrProvider = CloudProvider::Volcengine;
+    CloudProvider ocrProvider = CloudProvider::WindowsOcr;
     std::unordered_map<Command, Shortcut> bindings;
 
     static Preferences CreateDefault();

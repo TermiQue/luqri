@@ -65,4 +65,5 @@ target_link_libraries(Luqri PRIVATE
     shcore
     shlwapi
     imm32
+    runtimeobject
 )

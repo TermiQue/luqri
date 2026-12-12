@@ -548,6 +548,7 @@ SupplierConfig SupplierConfig::FromJson(const JsonValue& j) {
 
 std::string CloudProviderName(CloudProvider provider) {
     switch (provider) {
+        case CloudProvider::WindowsOcr:       return "Windows";
         case CloudProvider::Bilibili:         return "bilibili";
         case CloudProvider::Google:           return "Google 翻译";
         case CloudProvider::Edge:             return "Edge 翻译";
@@ -563,6 +564,7 @@ Preferences Preferences::CreateDefault() {
     Preferences p;
     p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
     p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
+    p.ocrProvider = CloudProvider::WindowsOcr;
     return p;
 }
 
@@ -654,16 +656,15 @@ Preferences Preferences::Load() {
         // Upgrading v1.0.x user who saved Volcengine/Aliyun keys without generating settings.json:
         // preserve their configured provider(s) and also offer an unchecked bilibili entry.
         Preferences p;
+        p.ocrProvider = CloudProvider::WindowsOcr;
         if (hasVolcCreds) {
             p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
             p.enabledTranslationIds.push_back(SupplierConfig::kVolcengineId);
-            p.ocrProvider = CloudProvider::Volcengine;
         }
         if (hasAliCreds) {
             p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Aliyun));
             if (!hasVolcCreds) {
                 p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
-                p.ocrProvider = CloudProvider::Aliyun;
             }
         }
         p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
@@ -683,9 +684,15 @@ Preferences Preferences::Load() {
         p.lightweightMode = root.Field("LightweightMode").AsBool(false);
         p.autoCheckUpdates = root.Field("AutoCheckUpdates").AsBool(true);
         p.autoInstallUpdates = root.Field("AutoInstallUpdates").AsBool(false);
-        p.ocrProvider = root.Field("OcrProvider").AsInt(0) == static_cast<int>(CloudProvider::Aliyun)
-            ? CloudProvider::Aliyun
-            : CloudProvider::Volcengine;
+        p.ocrProvider = CloudProvider::WindowsOcr;
+        if (root.HasField("OcrService") && root.Field("OcrService").IsString()) {
+            std::string ocrSvc = ToLowerAscii(TrimView(root.Str("OcrService")));
+            if (ocrSvc == "volcengine") p.ocrProvider = CloudProvider::Volcengine;
+            else if (ocrSvc == "aliyun") p.ocrProvider = CloudProvider::Aliyun;
+            else p.ocrProvider = CloudProvider::WindowsOcr;
+        } else if (root.Field("OcrProvider").AsInt(-1) == static_cast<int>(CloudProvider::WindowsOcr)) {
+            p.ocrProvider = CloudProvider::WindowsOcr;
+        }
 
         const JsonValue& bindingsObj = root.Field("Bindings");
         if (bindingsObj.IsObject()) {
@@ -811,6 +818,9 @@ void Preferences::Save() const {
     for (const auto& id : enabledTranslationIds) enabledArr.Push(id);
     root.Set("EnabledTranslationIds", std::move(enabledArr));
 
+    const char* ocrServiceStr = (ocrProvider == CloudProvider::Volcengine) ? "volcengine"
+        : (ocrProvider == CloudProvider::Aliyun) ? "aliyun" : "windows";
+    root.Set("OcrService", ocrServiceStr);
     root.Set("OcrProvider", static_cast<int64_t>(ocrProvider));
 
     JsonValue bindObj = JsonValue::Object();
@@ -868,6 +878,7 @@ SupplierConfig* Preferences::FindSupplierMut(std::string_view id) noexcept {
 }
 
 const SupplierConfig* Preferences::FindSupplier(CloudProvider provider) const noexcept {
+    if (provider == CloudProvider::WindowsOcr) return nullptr;
     SupplierKind expected = SupplierKind::Volcengine;
     switch (provider) {
         case CloudProvider::Bilibili:         expected = SupplierKind::Bilibili; break;
@@ -876,6 +887,7 @@ const SupplierConfig* Preferences::FindSupplier(CloudProvider provider) const no
         case CloudProvider::Volcengine:       expected = SupplierKind::Volcengine; break;
         case CloudProvider::Aliyun:           expected = SupplierKind::Aliyun; break;
         case CloudProvider::OpenAiCompatible: expected = SupplierKind::OpenAiCompatible; break;
+        case CloudProvider::WindowsOcr:       return nullptr;
     }
     for (const auto& s : suppliers) {
         if (s.kind == expected) return &s;
@@ -899,6 +911,7 @@ std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
 
 std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
     std::vector<CloudProvider> out;
+    out.push_back(CloudProvider::WindowsOcr);
     for (const auto& s : suppliers) {
         if (auto mp = s.MeteredProvider()) {
             if (std::find(out.begin(), out.end(), *mp) == out.end()) {
@@ -911,18 +924,17 @@ std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
 
 std::optional<CloudProvider> Preferences::ActiveOcrProvider() const {
     auto avail = AvailableOcrProviders();
-    if (avail.empty()) return std::nullopt;
-    bool preferredInAvail = std::find(avail.begin(), avail.end(), ocrProvider) != avail.end();
-    if (preferredInAvail && HasStoredCredentials(ocrProvider)) {
+    if (avail.empty()) return CloudProvider::WindowsOcr;
+    if (std::find(avail.begin(), avail.end(), ocrProvider) != avail.end()) {
         return ocrProvider;
     }
-    for (CloudProvider cp : avail) {
-        if (HasStoredCredentials(cp)) return cp;
-    }
-    return preferredInAvail ? ocrProvider : avail.front();
+    return CloudProvider::WindowsOcr;
 }
 
 bool Preferences::HasStoredCredentials(CloudProvider provider) noexcept {
+    if (provider != CloudProvider::Volcengine && provider != CloudProvider::Aliyun) {
+        return false;
+    }
     return GetFileAttributesW(CredentialsFilePath(provider).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 

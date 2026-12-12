@@ -1,4 +1,5 @@
 #include "providers.hpp"
+#include "windows_ocr.hpp"
 
 #include <charconv>
 #include <map>
@@ -1453,6 +1454,9 @@ std::string CloudServices::Recognize(CloudProvider provider,
                                      std::span<const uint8_t> payload,
                                      const CancellationToken& token) {
     Preferences prefs = Preferences::Load();
+    if (provider == CloudProvider::WindowsOcr) {
+        return WindowsOcr::RecognizeEncoded(payload, prefs.source, token);
+    }
     auto avail = prefs.AvailableOcrProviders();
     if (std::find(avail.begin(), avail.end(), provider) == avail.end()) {
         throw AppError("请先在设置「供应商」中添加" + CloudProviderName(provider) + "。");

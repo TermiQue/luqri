@@ -1,5 +1,6 @@
 #include "frontend_app.hpp"
 #include "providers.hpp"
+#include "windows_ocr.hpp"
 
 namespace luqri {
 
@@ -294,7 +295,11 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     CancellationToken workToken = cancelSrc->Token();
 
     bool isTranslate = (cmd == Command::ScreenshotTranslate);
-    auto captured = screenCapture_.SelectRegion(!isTranslate);
+    CloudProvider activeOcrPref = preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+    int maxCaptureDim = (activeOcrPref == CloudProvider::WindowsOcr)
+                            ? WindowsOcr::kMaximumDimension
+                            : OcrImage::kMaximumDimension;
+    auto captured = screenCapture_.SelectRegion(!isTranslate, maxCaptureDim);
 
     if (!captured.has_value() || workToken.IsCancelled()) {
         if (cloakedPinnedTranslation && translationWindow_ && translationWindow_->Handle()) {
@@ -334,6 +339,7 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     }
 
     CloudProvider ocrProvider = *activeOcr;
+    std::string sourceLangHint = preferences_.source;
     int loadingSeq = 0;
     if (isTranslate) {
         loadingSeq = EnsureTranslationWindow().BeginLoadingInput(resultAnchor);
@@ -348,7 +354,8 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
     static std::atomic<uint64_t> s_ocrSeq{1};
     std::string reqId = "ocr-" + std::to_string(s_ocrSeq.fetch_add(1));
 
-    std::thread([session, hostHwnd, cmd, workId, loadingSeq, resultAnchor, ocrProvider, reqId, workToken,
+    std::thread([session, hostHwnd, cmd, workId, loadingSeq, resultAnchor, ocrProvider,
+                 sourceLangHint = std::move(sourceLangHint), reqId, workToken,
                  bmp = std::move(bitmap)]() {
         ComInitializer comInit(COINIT_MULTITHREADED);
         auto* out = new OcrCompletionPayload();
@@ -358,29 +365,36 @@ void FrontendApp::ExecuteOcrCommand(Command cmd, POINT anchor) {
         out->anchor = resultAnchor;
 
         try {
-            std::vector<uint8_t> encoded = (ocrProvider == CloudProvider::Aliyun)
-                ? OcrImage::EncodeAliyunJpeg(bmp, workToken)
-                : OcrImage::EncodeVolcengineForm(bmp, workToken);
-
-            workToken.ThrowIfCancelled();
-            if (!session) {
-                out->errorText = "Luqri 后台进程已断开。";
-            } else {
-                WindowMessage req;
-                req.action = WindowAction::Recognize;
-                req.id = reqId;
-                req.provider = ocrProvider;
-                req.payload = std::move(encoded);
-
-                WindowMessage reply = session->Request(std::move(req), workToken);
+            if (ocrProvider == CloudProvider::WindowsOcr) {
+                out->recognizedText = TrimUtf8(WindowsOcr::Recognize(bmp, sourceLangHint, workToken));
                 if (workToken.IsCancelled()) {
                     out->cancelled = true;
-                } else if (reply.error.has_value() && !reply.error->empty()) {
-                    out->errorText = *reply.error;
-                } else if (reply.text.has_value()) {
-                    out->recognizedText = TrimUtf8(*reply.text);
+                }
+            } else {
+                std::vector<uint8_t> encoded = (ocrProvider == CloudProvider::Aliyun)
+                    ? OcrImage::EncodeAliyunJpeg(bmp, workToken)
+                    : OcrImage::EncodeVolcengineForm(bmp, workToken);
+
+                workToken.ThrowIfCancelled();
+                if (!session) {
+                    out->errorText = "Luqri 后台进程已断开。";
                 } else {
-                    out->errorText = "OCR 未返回文字。";
+                    WindowMessage req;
+                    req.action = WindowAction::Recognize;
+                    req.id = reqId;
+                    req.provider = ocrProvider;
+                    req.payload = std::move(encoded);
+
+                    WindowMessage reply = session->Request(std::move(req), workToken);
+                    if (workToken.IsCancelled()) {
+                        out->cancelled = true;
+                    } else if (reply.error.has_value() && !reply.error->empty()) {
+                        out->errorText = *reply.error;
+                    } else if (reply.text.has_value()) {
+                        out->recognizedText = TrimUtf8(*reply.text);
+                    } else {
+                        out->errorText = "OCR 未返回文字。";
+                    }
                 }
             }
         } catch (const OperationCancelledError&) {

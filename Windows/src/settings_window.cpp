@@ -796,7 +796,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 drawInlineLink(lx, midY, L"开通", L"https://console.volcengine.com/ai/ability/info/78");
                 drawInlineLink(lx, midY, L"计费",
                                L"https://docs.volcengine.com/docs/large-model-of-image-generation/ability-to-introduce-1");
-            } else {
+            } else if (activeOcr == CloudProvider::Aliyun) {
                 drawInlineLink(lx, midY, L"开通", L"https://ocr.console.aliyun.com/overview");
                 drawInlineLink(lx, midY, L"计费",
                                L"https://help.aliyun.com/zh/ocr/product-overview/pay-as-you-go");
@@ -804,7 +804,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
             std::wstring ocrLabel = ToWide(CloudProviderName(activeOcr));
             D2D1_RECT_F ocrCombo = measureComboRect(y, ocrLabel);
-            drawUsageRingWidget(ocrCombo.left - 14.0f, midY, activeOcr, true);
+            if (CloudServices::HasQuota(activeOcr)) {
+                drawUsageRingWidget(ocrCombo.left - 14.0f, midY, activeOcr, true);
+            }
 
             auto cFb = registerHit(ControlKind::OcrProviderCombo, ocrCombo, true);
             drawOriginalCombo(ocrCombo, ocrLabel, cFb);
@@ -1959,7 +1961,8 @@ void SettingsWindow::SaveExpandedSupplier() {
             }
 
             Preferences::SaveCredentials(*mp, Credentials{ak, sk});
-            if (preferences_.ocrProvider != *mp &&
+            if (preferences_.ocrProvider != CloudProvider::WindowsOcr &&
+                preferences_.ocrProvider != *mp &&
                 !Preferences::HasStoredCredentials(preferences_.ocrProvider)) {
                 preferences_.ocrProvider = *mp;
             }
@@ -2102,18 +2105,12 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
 
             SupplierConfig created = SupplierConfig::Create(kind, customName);
             std::string newId = created.id;
-            bool hadOcrBefore = !preferences_.AvailableOcrProviders().empty();
 
             preferences_.suppliers.push_back(std::move(created));
             if (std::find(preferences_.enabledTranslationIds.begin(),
                           preferences_.enabledTranslationIds.end(), newId) ==
                 preferences_.enabledTranslationIds.end()) {
                 preferences_.enabledTranslationIds.push_back(newId);
-            }
-
-            if (!hadOcrBefore) {
-                if (kind == SupplierKind::Volcengine) preferences_.ocrProvider = CloudProvider::Volcengine;
-                if (kind == SupplierKind::Aliyun) preferences_.ocrProvider = CloudProvider::Aliyun;
             }
 
             SaveAndNotify();
