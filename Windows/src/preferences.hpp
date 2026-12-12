@@ -194,8 +194,10 @@ public:
 
 namespace StartupRegistration {
     inline constexpr const wchar_t* kArgument = L"--startup";
+    std::filesystem::path ShortcutPath();
     bool IsConfigured();
     void SetConfigured(bool enabled);
+    void ReconcileOnLaunch() noexcept;
 }
 
 } // namespace luqri

@@ -326,6 +326,8 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
 }
 
 int ResidentApp::Run() {
+    StartupRegistration::ReconcileOnLaunch();
+
     if (!InitHostWindow()) {
         return 1;
     }

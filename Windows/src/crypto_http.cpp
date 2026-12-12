@@ -280,7 +280,25 @@ std::string FormUrlEncode(const std::vector<std::pair<std::string, std::string>>
     return out;
 }
 
-std::filesystem::path AppDataDirectory() {
+std::filesystem::path ExecutablePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return std::filesystem::path(std::move(buf));
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+std::filesystem::path ExecutableDirectory() {
+    std::filesystem::path exe = ExecutablePath();
+    return exe.empty() ? std::filesystem::path{} : exe.parent_path();
+}
+
+std::filesystem::path LocalAppDataLuqriDirectory() {
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &rawPath)) && rawPath) {
         std::filesystem::path p(rawPath);
@@ -293,6 +311,50 @@ std::filesystem::path AppDataDirectory() {
         return std::filesystem::path(envBuf) / L"Luqri";
     }
     return std::filesystem::temp_directory_path() / L"Luqri";
+}
+
+AppEdition DetectAppEdition() noexcept {
+    try {
+        std::filesystem::path dir = ExecutableDirectory();
+        if (dir.empty()) return AppEdition::Installed;
+        std::filesystem::path marker = dir / L".installed";
+        if (GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return AppEdition::Installed;
+        }
+        std::filesystem::path unins = dir / L"unins000.exe";
+        if (GetFileAttributesW(unins.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return AppEdition::Installed;
+        }
+        return AppEdition::Portable;
+    } catch (...) {
+        return AppEdition::Installed;
+    }
+}
+
+std::filesystem::path AppDataDirectory() {
+    if (DetectAppEdition() == AppEdition::Portable) {
+        static std::filesystem::path cachedPortableDir = []() -> std::filesystem::path {
+            std::filesystem::path dir = ExecutableDirectory();
+            if (dir.empty()) return LocalAppDataLuqriDirectory();
+            std::filesystem::path dataDir = dir / L"data";
+            std::error_code ec;
+            std::filesystem::create_directories(dataDir, ec);
+            DWORD attrs = GetFileAttributesW(dataDir.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                std::filesystem::path probe = dataDir / L".write_probe.tmp";
+                UniqueHandle h(CreateFileW(probe.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                           nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                                           nullptr));
+                if (h.IsValid()) {
+                    return dataDir;
+                }
+            }
+            return LocalAppDataLuqriDirectory();
+        }();
+        return cachedPortableDir;
+    }
+    return LocalAppDataLuqriDirectory();
 }
 
 std::optional<std::vector<uint8_t>> TryReadFileBytes(const std::filesystem::path& path) {

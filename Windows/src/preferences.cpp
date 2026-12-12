@@ -3,6 +3,9 @@
 #include "resources.hpp"
 
 #include <bit>
+#include <objidl.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 
 namespace luqri {
 
@@ -893,56 +896,186 @@ std::filesystem::path Preferences::QuotaPath(std::string_view fileName) {
 namespace StartupRegistration {
 
 namespace {
-constexpr const wchar_t* kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const wchar_t* kValueName  = L"Luqri";
+
+constexpr const wchar_t* kLegacyRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* kLegacyValueName  = L"Luqri";
+constexpr const wchar_t* kShortcutFileName = L"Luqri.lnk";
+
+bool HasCustomStartupDirOverride() noexcept {
+    wchar_t buf[8]{};
+    DWORD len = GetEnvironmentVariableW(L"LUQRI_STARTUP_DIR", buf, 8);
+    return len > 0;
 }
 
-bool IsConfigured() {
+bool HasLegacyRunRegistryEntry() noexcept {
+    if (HasCustomStartupDirOverride()) return false;
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyRunKeyPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
         return false;
     }
     wchar_t buf[512]{};
     DWORD type = 0;
     DWORD bytes = sizeof(buf) - sizeof(wchar_t);
-    LSTATUS status = RegQueryValueExW(key, kValueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes);
+    LSTATUS status = RegQueryValueExW(key, kLegacyValueName, nullptr, &type,
+                                      reinterpret_cast<LPBYTE>(buf), &bytes);
     RegCloseKey(key);
     if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
     return !TrimWide(buf).empty();
 }
 
+void RemoveLegacyRunRegistryEntryIfPresent() noexcept {
+    if (!HasLegacyRunRegistryEntry()) return;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyRunKeyPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, kLegacyValueName);
+        RegCloseKey(key);
+    }
+}
+
+void WriteStartupShortcut(const std::filesystem::path& lnkPath, const std::filesystem::path& exePath) {
+    if (lnkPath.empty() || exePath.empty()) {
+        throw AppError("无法定位 Windows 启动文件夹或程序路径。");
+    }
+
+    ComInitializer comGuard(COINIT_APARTMENTTHREADED);
+    ComPtr<IShellLinkW> shellLink;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shellLink));
+    if (FAILED(hr) || !shellLink) {
+        throw AppError("无法初始化 Windows 快捷方式接口 (IShellLinkW)。");
+    }
+
+    std::wstring exeStr = exePath.wstring();
+    std::wstring dirStr = exePath.parent_path().wstring();
+    if (FAILED(shellLink->SetPath(exeStr.c_str())) ||
+        FAILED(shellLink->SetArguments(kArgument)) ||
+        FAILED(shellLink->SetWorkingDirectory(dirStr.c_str()))) {
+        throw AppError("无法配置开机自启快捷方式属性。");
+    }
+    shellLink->SetIconLocation(exeStr.c_str(), 0);
+    shellLink->SetDescription(L"Luqri");
+
+    ComPtr<IPersistFile> persistFile;
+    if (FAILED(shellLink.As(&persistFile)) || !persistFile) {
+        throw AppError("无法获取快捷方式保存接口 (IPersistFile)。");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(lnkPath.parent_path(), ec);
+    if (FAILED(persistFile->Save(lnkPath.c_str(), TRUE))) {
+        throw AppError("无法写入启动文件夹快捷方式 Luqri.lnk。");
+    }
+}
+
+bool ShortcutMatchesExecutable(const std::filesystem::path& lnkPath,
+                               const std::filesystem::path& exePath) noexcept {
+    if (lnkPath.empty() || exePath.empty()) return false;
+
+    ComInitializer comGuard(COINIT_APARTMENTTHREADED);
+    ComPtr<IShellLinkW> shellLink;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shellLink))) ||
+        !shellLink) {
+        return false;
+    }
+    ComPtr<IPersistFile> persistFile;
+    if (FAILED(shellLink.As(&persistFile)) || !persistFile) return false;
+    if (FAILED(persistFile->Load(lnkPath.c_str(), STGM_READ))) return false;
+
+    wchar_t targetBuf[1024]{};
+    if (FAILED(shellLink->GetPath(targetBuf, 1024, nullptr, SLGP_RAWPATH))) return false;
+
+    wchar_t dirBuf[1024]{};
+    if (FAILED(shellLink->GetWorkingDirectory(dirBuf, 1024))) return false;
+
+    wchar_t argBuf[256]{};
+    if (FAILED(shellLink->GetArguments(argBuf, 256))) return false;
+
+    std::wstring expectedExe = exePath.wstring();
+    std::wstring expectedDir = exePath.parent_path().wstring();
+    return (_wcsicmp(targetBuf, expectedExe.c_str()) == 0) &&
+           (_wcsicmp(dirBuf, expectedDir.c_str()) == 0) &&
+           (TrimWide(argBuf) == kArgument);
+}
+
+} // namespace
+
+std::filesystem::path ShortcutPath() {
+    wchar_t customDir[1024]{};
+    DWORD customLen = GetEnvironmentVariableW(L"LUQRI_STARTUP_DIR", customDir, 1024);
+    if (customLen > 0 && customLen < 1024) {
+        return std::filesystem::path(customDir) / kShortcutFileName;
+    }
+
+    PWSTR rawPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_CREATE, nullptr, &rawPath)) && rawPath) {
+        std::filesystem::path dir(rawPath);
+        CoTaskMemFree(rawPath);
+        return dir / kShortcutFileName;
+    }
+
+    wchar_t appData[MAX_PATH]{};
+    DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::filesystem::path(appData) /
+               L"Microsoft\\Windows\\Start Menu\\Programs\\Startup" / kShortcutFileName;
+    }
+    return {};
+}
+
+bool IsConfigured() {
+    std::filesystem::path lnk = ShortcutPath();
+    if (!lnk.empty() && GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    return HasLegacyRunRegistryEntry();
+}
+
 void SetConfigured(bool enabled) {
+    std::filesystem::path lnk = ShortcutPath();
+    if (lnk.empty()) {
+        throw AppError("无法定位 Windows 启动文件夹。");
+    }
+
     if (!enabled) {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
-            RegDeleteValueW(key, kValueName);
-            RegCloseKey(key);
+        RemoveLegacyRunRegistryEntryIfPresent();
+        if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!DeleteFileW(lnk.c_str())) {
+                DWORD err = GetLastError();
+                if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                    throw AppError("无法移除启动文件夹快捷方式 Luqri.lnk。");
+                }
+            }
         }
         return;
     }
 
-    wchar_t exePath[MAX_PATH + 8]{};
-    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH + 4);
-    if (len == 0 || len >= MAX_PATH) {
-        throw AppError("Luqri 的路径无效或过长，无法设置开机自启。");
+    std::filesystem::path exe = ExecutablePath();
+    if (exe.empty()) {
+        throw AppError("无法读取当前 Luqri 可执行文件路径。");
     }
-    std::wstring cmd = L"\"";
-    cmd.append(exePath, len);
-    cmd += L"\" ";
-    cmd += kArgument;
-    if (cmd.size() > 260) {
-        throw AppError("Luqri 的启动命令过长，无法设置开机自启。");
-    }
+    WriteStartupShortcut(lnk, exe);
+    RemoveLegacyRunRegistryEntryIfPresent();
+}
 
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
-        throw AppError("无法访问 Windows 启动应用注册表项。");
-    }
-    DWORD byteLen = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-    LSTATUS st = RegSetValueExW(key, kValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), byteLen);
-    RegCloseKey(key);
-    if (st != ERROR_SUCCESS) {
-        throw AppError("无法写入 Windows 开机自启设置。");
+void ReconcileOnLaunch() noexcept {
+    try {
+        std::filesystem::path lnk = ShortcutPath();
+        std::filesystem::path exe = ExecutablePath();
+        if (lnk.empty() || exe.empty()) return;
+
+        bool hasLnk = (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES);
+        if (HasLegacyRunRegistryEntry()) {
+            if (!hasLnk) {
+                WriteStartupShortcut(lnk, exe);
+                hasLnk = true;
+            }
+            RemoveLegacyRunRegistryEntryIfPresent();
+            return;
+        }
+
+        if (hasLnk && !ShortcutMatchesExecutable(lnk, exe)) {
+            WriteStartupShortcut(lnk, exe);
+        }
+    } catch (...) {
     }
 }
 
