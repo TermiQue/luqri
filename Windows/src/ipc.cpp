@@ -18,10 +18,12 @@ JsonValue WindowMessage::ToJson() const {
     if (x != 0) j.Set("X", static_cast<int64_t>(x));
     if (y != 0) j.Set("Y", static_cast<int64_t>(y));
     if (sequence != 0) j.Set("Sequence", static_cast<int64_t>(sequence));
+    if (jumpSection) j.Set("JumpSection", static_cast<int64_t>(*jumpSection));
     if (provider != CloudProvider::Volcengine) j.Set("Provider", static_cast<int64_t>(provider));
     if (!supplierId.empty()) j.Set("SupplierId", supplierId);
     if (ocr) j.Set("Ocr", true);
     if (cached) j.Set("Cached", true);
+    if (dormant) j.Set("Dormant", true);
     if (text) j.Set("Text", *text);
     if (!source.empty()) j.Set("Source", source);
     if (!target.empty()) j.Set("Target", target);
@@ -35,6 +37,7 @@ JsonValue WindowMessage::ToJson() const {
         for (auto cmd : unavailable) arr.Push(static_cast<int64_t>(cmd));
         j.Set("Unavailable", std::move(arr));
     }
+    if (updateStatus) j.Set("UpdateStatus", updateStatus->ToJson());
     return j;
 }
 
@@ -48,10 +51,14 @@ WindowMessage WindowMessage::FromJson(const JsonValue& j) {
     m.x = j.Field("X").AsInt(0);
     m.y = j.Field("Y").AsInt(0);
     m.sequence = j.Field("Sequence").AsInt(0);
+    if (j.HasField("JumpSection") && j.Field("JumpSection").IsNumber()) {
+        m.jumpSection = j.Field("JumpSection").AsInt(0);
+    }
     m.provider = static_cast<CloudProvider>(j.Field("Provider").AsInt(0));
     m.supplierId = j.Str("SupplierId");
     m.ocr = j.Field("Ocr").AsBool(false);
     m.cached = j.Field("Cached").AsBool(false);
+    m.dormant = j.Field("Dormant").AsBool(false);
     m.text = j.OptStr("Text");
     m.source = j.Str("Source");
     m.target = j.Str("Target");
@@ -66,6 +73,9 @@ WindowMessage WindowMessage::FromJson(const JsonValue& j) {
         for (const auto& item : j.Field("Unavailable").AsArray()) {
             m.unavailable.push_back(static_cast<luqri::Command>(item.AsInt(1)));
         }
+    }
+    if (j.HasField("UpdateStatus") && j.Field("UpdateStatus").IsObject()) {
+        m.updateStatus = UpdateStatusSnapshot::FromJson(j.Field("UpdateStatus"));
     }
     return m;
 }

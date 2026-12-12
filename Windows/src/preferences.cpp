@@ -604,6 +604,8 @@ Preferences Preferences::Load() {
         p.source = root.Str("Source");
         p.target = root.Str("Target");
         p.lightweightMode = root.Field("LightweightMode").AsBool(false);
+        p.autoCheckUpdates = root.Field("AutoCheckUpdates").AsBool(true);
+        p.autoInstallUpdates = root.Field("AutoInstallUpdates").AsBool(false);
         p.ocrProvider = root.Field("OcrProvider").AsInt(0) == static_cast<int>(CloudProvider::Aliyun)
             ? CloudProvider::Aliyun
             : CloudProvider::Volcengine;
@@ -721,6 +723,8 @@ void Preferences::Save() const {
     if (!source.empty()) root.Set("Source", source);
     if (!target.empty()) root.Set("Target", target);
     root.Set("LightweightMode", lightweightMode);
+    root.Set("AutoCheckUpdates", autoCheckUpdates);
+    root.Set("AutoInstallUpdates", autoInstallUpdates);
 
     JsonValue supArr = JsonValue::Array();
     for (const auto& s : suppliers) supArr.Push(s.ToJson());

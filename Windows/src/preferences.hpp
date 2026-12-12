@@ -160,6 +160,8 @@ public:
     std::string source; // empty = auto detect
     std::string target; // empty = auto select
     bool lightweightMode = false;
+    bool autoCheckUpdates = true;
+    bool autoInstallUpdates = false;
     std::vector<SupplierConfig> suppliers;
     std::vector<std::string> enabledTranslationIds;
     CloudProvider ocrProvider = CloudProvider::Volcengine;

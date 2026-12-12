@@ -1,6 +1,7 @@
 #pragma once
 
 #include "preferences.hpp"
+#include "updater.hpp"
 
 #include <condition_variable>
 
@@ -20,7 +21,13 @@ enum class WindowAction : int {
     Recognize = 10,
     ReadUsage = 11,
     Cancel = 12,
-    Reply = 13
+    Reply = 13,
+    UpdateStatus = 14,
+    CheckUpdate = 15,
+    ApplyUpdate = 16,
+    PreferencesUpdated = 17,
+    QueryUiDormant = 18,
+    UiDormantReply = 19
 };
 
 struct WindowMessage {
@@ -30,10 +37,12 @@ struct WindowMessage {
     int x = 0;
     int y = 0;
     int sequence = 0;
+    std::optional<int> jumpSection;
     CloudProvider provider = CloudProvider::Volcengine;
     std::string supplierId;
     bool ocr = false;
     bool cached = false;
+    bool dormant = false;
     std::optional<std::string> text;
     std::string source;
     std::string target;
@@ -44,6 +53,7 @@ struct WindowMessage {
     std::optional<std::string> error;
     std::optional<Shortcut> binding;
     std::vector<luqri::Command> unavailable;
+    std::optional<UpdateStatusSnapshot> updateStatus;
 
     [[nodiscard]] JsonValue ToJson() const;
     static WindowMessage FromJson(const JsonValue& j);

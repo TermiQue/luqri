@@ -42,6 +42,7 @@ private:
     void OnOcrCompleted(const OcrCompletionPayload& payload);
 
     bool IsIdle() const noexcept;
+    bool IsUiDormantForSilentUpdate() const noexcept;
     void CheckIdle() noexcept;
 
     static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -49,6 +50,7 @@ private:
     std::shared_ptr<WindowSession> session_;
     Preferences preferences_;
     std::vector<Command> unavailableCommands_;
+    UpdateStatusSnapshot updateStatus_;
 
     HWND msgHwnd_ = nullptr;
     std::unique_ptr<SettingsWindow> settingsWindow_;

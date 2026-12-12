@@ -96,6 +96,7 @@ SettingsWindow& FrontendApp::EnsureSettingsWindow() {
             },
             [this]() { HideAllWindows(); },
             [this]() { RequestQuitApp(); });
+        settingsWindow_->UpdateAutoUpdateStatus(updateStatus_);
     }
     return *settingsWindow_;
 }
@@ -166,7 +167,26 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
             }
             break;
 
-        case WindowAction::Settings:
+        case WindowAction::UpdateStatus:
+            if (msg.updateStatus.has_value()) {
+                updateStatus_ = *msg.updateStatus;
+                if (settingsWindow_) {
+                    settingsWindow_->UpdateAutoUpdateStatus(updateStatus_);
+                }
+            }
+            break;
+
+        case WindowAction::QueryUiDormant: {
+            if (session_) {
+                WindowMessage rep;
+                rep.action = WindowAction::UiDormantReply;
+                rep.dormant = IsUiDormantForSilentUpdate();
+                session_->TrySend(rep);
+            }
+            break;
+        }
+
+        case WindowAction::Settings: {
             if (msg.sequence != 0) sequence_ = msg.sequence;
             idleSent_ = false;
             busyGraceUntilTick_ = TickMs() + 1500;
@@ -179,8 +199,15 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
                 return;
             }
             preferences_ = Preferences::Load();
-            EnsureSettingsWindow().Present();
+            std::optional<SettingsWindow::Section> targetSec;
+            if (msg.jumpSection.has_value() &&
+                *msg.jumpSection >= 0 &&
+                *msg.jumpSection < static_cast<int>(SettingsWindow::Section::Count)) {
+                targetSec = static_cast<SettingsWindow::Section>(*msg.jumpSection);
+            }
+            EnsureSettingsWindow().Present(targetSec);
             break;
+        }
 
         case WindowAction::Command: {
             if (msg.sequence != 0) sequence_ = msg.sequence;
@@ -402,14 +429,21 @@ void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
 }
 
 bool FrontendApp::IsIdle() const noexcept {
+    if (!IsUiDormantForSilentUpdate()) return false;
+    if (settingsWindow_ && settingsWindow_->Handle() != nullptr) return false;
+    if (translationWindow_ && translationWindow_->Handle() != nullptr) return false;
+    return true;
+}
+
+bool FrontendApp::IsUiDormantForSilentUpdate() const noexcept {
     if (shuttingDown_) return false;
     if (TickMs() < busyGraceUntilTick_) return false;
     if (screenCapture_.IsSelecting()) return false;
     if (activeOcrJobs_ > 0) return false;
     if (PopupMenu::IsOpen()) return false;
     if (ToastOverlay::IsVisible()) return false;
-    if (settingsWindow_ && settingsWindow_->Handle() != nullptr) return false;
-    if (translationWindow_ && translationWindow_->Handle() != nullptr) return false;
+    if (settingsWindow_ && settingsWindow_->IsVisible()) return false;
+    if (translationWindow_ && translationWindow_->IsVisible()) return false;
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include "d2d_ui.hpp"
 #include "ipc.hpp"
 #include "preferences.hpp"
+#include "updater.hpp"
 
 namespace luqri {
 
@@ -35,6 +36,7 @@ public:
     void Destroy() noexcept;
 
     void UpdateUnavailableShortcuts(std::vector<Command> unavailable);
+    void UpdateAutoUpdateStatus(UpdateStatusSnapshot status);
 
     [[nodiscard]] bool IsVisible() const noexcept;
     [[nodiscard]] HWND Handle() const noexcept { return hwnd_; }
@@ -67,7 +69,11 @@ private:
         ShortcutRecordBtn,
         RestoreShortcutsBtn,
         StartupToggle,
-        LightweightToggle
+        LightweightToggle,
+        CheckUpdateBtn,
+        ApplyUpdateBtn,
+        AutoCheckUpdateToggle,
+        AutoInstallUpdateToggle
     };
 
     struct HitRegion {
@@ -228,6 +234,9 @@ private:
     std::wstring shortcutStatus_;
     bool shortcutStatusIsError_ = false;
     uint64_t shortcutReqSeq_ = 0;
+
+    // Auto-update UI state
+    UpdateStatusSnapshot updateStatus_{};
 
     // Hit regions & interaction state
     std::vector<HitRegion> hitRegions_;

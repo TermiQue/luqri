@@ -5,6 +5,9 @@
 #include "providers.hpp"
 #include "selection.hpp"
 #include "shortcuts.hpp"
+#include "updater.hpp"
+
+#include <shellapi.h>
 
 namespace luqri {
 
@@ -35,10 +38,22 @@ private:
         std::shared_ptr<CancellationSource> cancel;
     };
 
+    struct UpdateCheckPayload {
+        bool manual = false;
+        std::optional<UpdateCheckResult> result;
+        std::string error;
+    };
+
+    struct UpdateStagePayload {
+        std::optional<StagedUpdate> staged;
+        std::string error;
+    };
+
     bool InitHostWindow();
     void AddTrayIcon() noexcept;
     void RemoveTrayIcon() noexcept;
-    void ShowTrayBalloon(const wchar_t* title, const wchar_t* info) noexcept;
+    void ShowTrayBalloon(const wchar_t* title, const wchar_t* info, DWORD infoFlags = NIIF_WARNING,
+                         bool isUpdateBalloon = false) noexcept;
     void ShowTrayContextMenu() noexcept;
     void CaptureExternalForeground() noexcept;
     bool IsExternalWindow(HWND wnd) const noexcept;
@@ -48,7 +63,7 @@ private:
     void OnShortcutTriggered(Command cmd);
     void TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt);
     void DispatchCommandToFrontend(Command cmd, POINT anchor, std::optional<std::string> selectedText);
-    void OpenSettings();
+    void OpenSettings(std::optional<int> jumpSection = std::nullopt);
 
     std::shared_ptr<WindowSession> EnsureFrontendSession();
     void CloseFrontendSession(bool sendQuit) noexcept;
@@ -61,6 +76,17 @@ private:
     void CancelSessionCloudRequests(const std::shared_ptr<WindowSession>& session);
     void CancelAllCloudRequests();
     void TriggerBackgroundVolcOcrSync();
+
+    // Auto-check & hot-update lifecycle
+    void BroadcastUpdateStatus() noexcept;
+    void StartUpdateCheck(bool manual);
+    void OnUpdateCheckCompleted(const UpdateCheckPayload& payload);
+    void StartDownloadAndStage(bool immediateManualApply);
+    void OnUpdateStageProgress(UpdatePhase phase, int percent);
+    void OnUpdateStaged(UpdateStagePayload payload);
+    bool IsResidentIdleForSilentUpdate() const noexcept;
+    void TrySilentUpdateIfIdle();
+    void ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart);
 
     void OnWorkerStarted() noexcept;
     void OnWorkerFinished() noexcept;
@@ -84,6 +110,7 @@ private:
     bool ownsTrayIcon_ = false;
     UINT wmTaskbarCreated_ = 0;
     bool trayAdded_ = false;
+    bool balloonIsUpdateNotification_ = false;
 
     std::shared_ptr<WindowSession> frontendSession_;
     UniqueHandle frontendProcess_;
@@ -97,6 +124,16 @@ private:
     std::unordered_map<std::string, InFlightRequest> inFlightRequests_;
     std::atomic<bool> volcAuditRunning_{false};
     CancellationSource shutdownCancel_;
+
+    // Update manager state (owned by UI thread except atomic guard)
+    std::atomic<bool> updateWorkerRunning_{false};
+    UpdateStatusSnapshot updateStatus_;
+    std::optional<UpdateManifest> latestManifest_;
+    std::optional<StagedUpdate> stagedUpdate_;
+    std::string lastNotifiedVersion_;
+    bool pendingImmediateApply_ = false;
+    bool applyingHotUpdate_ = false;
+    bool silentApplyTimerRunning_ = false;
 
     std::mutex workersMutex_;
     std::condition_variable workersCv_;
