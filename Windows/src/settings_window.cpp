@@ -840,7 +840,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                     int linkRows = countConsoleLinkRows(sup.kind, fieldLeftBase, edRightBase);
                     totalRowsH += 146.0f + static_cast<float>(linkRows - 1) * 22.0f;
                 } else {
-                    totalRowsH += 72.0f;
+                    totalRowsH += 44.0f;
                 }
             }
         }
@@ -1098,22 +1098,11 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                     rowCursor += 146.0f + static_cast<float>(linkRows - 1) * 22.0f;
                 } else {
                     // Built-in keyless channels: bilibili / Google / Edge
-                    if (paint) {
-                        const wchar_t* desc = (sup.kind == SupplierKind::Bilibili)
-                            ? L"bilibili 默认翻译通道，无需填写访问密钥。"
-                            : ((sup.kind == SupplierKind::Google)
-                                   ? L"Google 免费翻译通道，无需填写访问密钥。"
-                                   : L"Microsoft Edge 免费翻译通道，无需填写访问密钥。");
-                        renderer_.DrawTextStr(desc,
-                                              toScreenY(D2D1::RectF(edLeft, ey, edRight, ey + 24.0f)),
-                                              12.5f, palette_.muted);
-                    }
-                    ey += 28.0f;
                     D2D1_RECT_F delBtn = D2D1::RectF(edLeft, ey, edLeft + 88.0f, ey + 26.0f);
                     auto delFb = registerHit(ControlKind::EditorDeleteBtn, delBtn, true, true, 0, sup.id);
                     drawFlatButton(delBtn, L"删除供应商", delFb, true, true);
 
-                    rowCursor += 72.0f;
+                    rowCursor += 44.0f;
                 }
             }
         }
@@ -1799,7 +1788,7 @@ void SettingsWindow::ToggleExpandSupplier(const std::string& supplierId) {
         if (hr.kind == ControlKind::SupplierRowHeader && hr.strId == supplierId) {
             float editorEstH = (sup->kind == SupplierKind::OpenAiCompatible)
                                    ? 294.0f
-                                   : (sup->HasQuota() ? 210.0f : 114.0f);
+                                   : (sup->HasQuota() ? 210.0f : 86.0f);
             float bottomInContent = (hr.rect.top - kCaptionHeightDip) + editorEstH;
             float viewH = std::max(100.0f, winHeightDip_ - kCaptionHeightDip);
             if (bottomInContent > scrollOffset_ + viewH - 16.0f) {
