@@ -2084,10 +2084,29 @@ void NativeTooltip::UpdateText(HWND owner, std::wstring_view tipText) {
         SendMessageW(tipHwnd_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
         registered_ = true;
     } else {
+        SendMessageW(tipHwnd_, TTM_POP, 0, 0);
+        SendMessageW(tipHwnd_, TTM_ACTIVATE, FALSE, 0);
         SendMessageW(tipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-        SendMessageW(tipHwnd_, TTM_UPDATE, 0, 0);
     }
-    SendMessageW(tipHwnd_, TTM_ACTIVATE, currentText_.empty() ? FALSE : TRUE, 0);
+
+    BOOL active = currentText_.empty() ? FALSE : TRUE;
+    SendMessageW(tipHwnd_, TTM_ACTIVATE, active, 0);
+    if (active) {
+        SendMessageW(tipHwnd_, TTM_UPDATE, 0, 0);
+        POINT screenPt{};
+        if (GetCursorPos(&screenPt)) {
+            POINT clientPt = screenPt;
+            ScreenToClient(owner, &clientPt);
+            MSG relayMsg{};
+            relayMsg.hwnd = owner;
+            relayMsg.message = WM_MOUSEMOVE;
+            relayMsg.wParam = 0;
+            relayMsg.lParam = MAKELPARAM(clientPt.x, clientPt.y);
+            relayMsg.time = GetTickCount();
+            relayMsg.pt = screenPt;
+            SendMessageW(tipHwnd_, TTM_RELAYEVENT, 0, reinterpret_cast<LPARAM>(&relayMsg));
+        }
+    }
 }
 
 void NativeTooltip::Hide() noexcept {

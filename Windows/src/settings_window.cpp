@@ -54,25 +54,6 @@ constexpr std::array<NavEntry, 7> kNavEntries{{
     {SettingsWindow::Section::About,       IDR_SVG_INFO,         L"关于"},
 }};
 
-struct LinkSpec {
-    const wchar_t* label;
-    const wchar_t* url;
-};
-
-constexpr std::array<LinkSpec, 4> kVolcConsoleLinks{{
-    {L"配置教程",     L"https://github.com/TermiQue/luqri/blob/main/docs/volcengine.md"},
-    {L"IAM 访问密钥", L"https://console.volcengine.com/iam/identitymanage/user"},
-    {L"开通翻译",     L"https://console.volcengine.com/translate"},
-    {L"开通 OCR",     L"https://console.volcengine.com/ai/ability/info/78"},
-}};
-
-constexpr std::array<LinkSpec, 4> kAliConsoleLinks{{
-    {L"配置教程",     L"https://github.com/TermiQue/luqri/blob/main/docs/aliyun.md"},
-    {L"RAM 访问密钥", L"https://ram.console.aliyun.com/users"},
-    {L"开通翻译",     L"https://mt.console.aliyun.com/service"},
-    {L"开通 OCR",     L"https://ocr.console.aliyun.com/overview"},
-}};
-
 bool OpenExternalUrl(HWND owner, const std::wstring& url) {
     if (url.empty()) return false;
     HINSTANCE res = ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -407,7 +388,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                        ? palette_.sidebarTint
                                        : palette_.sidebarFallback);
 
-        // Brand header: AppIcon + "Luqri" + [设置] badge
+        // Brand header: AppIcon + "Luqri" + version badge
         D2D1_RECT_F logoRc = D2D1::RectF(18.0f, 20.0f, 40.0f, 42.0f);
         renderer_.DrawAppIcon(logoRc);
 
@@ -418,10 +399,13 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                               D2D1::RectF(brandLeft, 17.0f, brandLeft + brandWidth + 6.0f, 45.0f),
                               15.5f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 
+        const std::wstring verBadgeText = L"v" LUQRI_VERSION_WSTR;
+        D2D1_SIZE_F verSz = renderer_.MeasureText(verBadgeText, 120.0f, 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
         float badgeLeft = brandLeft + brandWidth + 7.0f;
-        D2D1_RECT_F badgeRc = D2D1::RectF(badgeLeft, 22.5f, badgeLeft + 36.0f, 40.0f);
+        float badgeW = std::max(40.0f, std::ceil(verSz.width) + 12.0f);
+        D2D1_RECT_F badgeRc = D2D1::RectF(badgeLeft, 22.5f, badgeLeft + badgeW, 40.0f);
         renderer_.FillRounded(badgeRc, 4.0f, palette_.badgeFill);
-        renderer_.DrawTextStr(L"设置", badgeRc, 11.0f, palette_.muted,
+        renderer_.DrawTextStr(verBadgeText, badgeRc, 11.0f, palette_.muted,
                               DWRITE_FONT_WEIGHT_SEMI_BOLD,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
@@ -455,11 +439,35 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         navY += 38.0f;
     }
 
-    if (paint) {
-        renderer_.DrawTextStr(L"v" LUQRI_VERSION_WSTR,
-                              D2D1::RectF(18.0f, H - 36.0f, kSidebarWidthDip - 14.0f, H - 14.0f),
-                              11.5f, WithAlpha(palette_.muted, 0.8f));
+    const bool hasSidebarUpgrade =
+        updateStatus_.phase == UpdatePhase::Available ||
+        updateStatus_.phase == UpdatePhase::Downloading ||
+        updateStatus_.phase == UpdatePhase::Verifying ||
+        updateStatus_.phase == UpdatePhase::ReadyToApply ||
+        updateStatus_.phase == UpdatePhase::Applying;
+    if (hasSidebarUpgrade) {
+        D2D1_RECT_F upgRc = D2D1::RectF(14.0f, H - 44.0f, 44.0f, H - 14.0f);
+        std::wstring verLabel = updateStatus_.latestVersion.empty()
+                                    ? L"新版本"
+                                    : (L"v" + ToWide(updateStatus_.latestVersion));
+        std::wstring upgTip = (updateStatus_.phase == UpdatePhase::ReadyToApply)
+                                  ? (L"新版本 " + verLabel + L" 已就绪，点击前往热更新")
+                                  : (L"发现新版本 " + verLabel + L"，点击前往更新");
+        auto upgFb = registerHit(ControlKind::SidebarUpgradeBtn, upgRc, false, true, 0, {}, {}, upgTip);
+        if (paint) {
+            D2D1_COLOR_F pillBg = upgFb.pressed
+                                      ? palette_.navActive
+                                      : (upgFb.hovered ? palette_.navHover : WithAlpha(palette_.accent, 0.14f));
+            renderer_.FillRounded(upgRc, 6.0f, pillBg);
+            float cx = (upgRc.left + upgRc.right) * 0.5f;
+            float cy = (upgRc.top + upgRc.bottom) * 0.5f;
+            renderer_.DrawSvg(IDR_SVG_CIRCLE_ARROW_UP,
+                              D2D1::RectF(cx - 8.5f, cy - 8.5f, cx + 8.5f, cy + 8.5f),
+                              palette_.accent, 1.45f);
+        }
+    }
 
+    if (paint) {
         // Opaque right content background (switches to ClearType when drawing to non-premultiplied DC)
         D2D1_RECT_F rightBgRc = D2D1::RectF(kSidebarWidthDip, 0.0f, W, H);
         renderer_.FillRect(rightBgRc, palette_.surface);
@@ -614,21 +622,6 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             }
         }
         cursorX += w + 5.0f;
-    };
-
-    auto countConsoleLinkRows = [&](SupplierKind kind, float startX, float maxRight) -> int {
-        const auto& links = (kind == SupplierKind::Volcengine) ? kVolcConsoleLinks : kAliConsoleLinks;
-        float lx = startX;
-        int rows = 1;
-        for (const auto& lk : links) {
-            float w = measureInlineLinkWidth(lk.label, 12.0f);
-            if (lx > startX && lx + w > maxRight) {
-                ++rows;
-                lx = startX;
-            }
-            lx += w + 5.0f;
-        }
-        return rows;
     };
 
     // Original Windows 16x16 pure-blue Usage Ring (radius=6.5, stroke=3.0)
@@ -837,8 +830,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 if (sup.kind == SupplierKind::OpenAiCompatible) {
                     totalRowsH += 252.0f;
                 } else if (sup.HasQuota()) {
-                    int linkRows = countConsoleLinkRows(sup.kind, fieldLeftBase, edRightBase);
-                    totalRowsH += 146.0f + static_cast<float>(linkRows - 1) * 22.0f;
+                    totalRowsH += 118.0f;
                 } else {
                     totalRowsH += 44.0f;
                 }
@@ -864,7 +856,6 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
             std::wstring title = ToWide(sup.DisplayName());
             DWRITE_FONT_WEIGHT titleWeight = expanded ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
-            D2D1_SIZE_F tsz = renderer_.MeasureText(title, 240.0f, 13.5f, titleWeight, false);
 
             struct CapBadgeDraw {
                 D2D1_RECT_F rc{};
@@ -876,8 +867,10 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             bool anyCapHovered = false;
             bool anyCapPressed = false;
 
+            // Fixed 3-column capability alignment across all supplier rows: [0]=文本, [1]=OCR, [2]=图片
+            constexpr float kCapSlotStep = 24.0f;
+            const float capBaseX = std::min(colLeft + 168.0f, colRight - 182.0f);
             float rowMidContentY = rowCursor + kRowHeightDip * 0.5f;
-            float capX = colLeft + kCardPadXDip + 14.0f + 8.0f + std::ceil(tsz.width) + 8.0f;
 
             struct CapSpec {
                 bool supported;
@@ -890,14 +883,15 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 {sup.SupportsImageTranslation(), IDR_SVG_IMAGE,     L"支持图片翻译"},
             }};
 
-            for (const auto& cs : capSpecs) {
+            for (size_t slotIdx = 0; slotIdx < capSpecs.size(); ++slotIdx) {
+                const auto& cs = capSpecs[slotIdx];
                 if (!cs.supported) continue;
-                D2D1_RECT_F capRc = D2D1::RectF(capX, rowMidContentY - 9.0f, capX + 20.0f, rowMidContentY + 9.0f);
+                float slotX = capBaseX + static_cast<float>(slotIdx) * kCapSlotStep;
+                D2D1_RECT_F capRc = D2D1::RectF(slotX, rowMidContentY - 9.0f, slotX + 20.0f, rowMidContentY + 9.0f);
                 auto capFb = registerHit(ControlKind::SupplierCapIcon, capRc, true, true, 0, sup.id, {}, cs.tip);
                 anyCapHovered = anyCapHovered || capFb.hovered;
                 anyCapPressed = anyCapPressed || capFb.pressed;
                 capBadges[static_cast<size_t>(capCount++)] = {capRc, cs.iconId, capFb};
-                capX += 24.0f;
             }
 
             if (paint) {
@@ -917,8 +911,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
                 renderer_.DrawTextStr(title,
                                       D2D1::RectF(icRc.right + 8.0f, sh.top,
-                                                  icRc.right + 12.0f + std::ceil(tsz.width), sh.bottom),
-                                      13.5f, palette_.ink, titleWeight);
+                                                  capBaseX - 8.0f, sh.bottom),
+                                      13.5f, palette_.ink, titleWeight,
+                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
                 for (int ci = 0; ci < capCount; ++ci) {
                     const auto& cb = capBadges[static_cast<size_t>(ci)];
@@ -947,7 +942,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                     tag = Preferences::HasStoredCredentials(*mp) ? L"已配置密钥" : L"未配置密钥";
                 }
 
-                float tagLeft = std::min(sh.right - 32.0f, capX + 6.0f);
+                float tagLeft = std::min(sh.right - 32.0f, capBaseX + 3.0f * kCapSlotStep + 2.0f);
                 renderer_.DrawTextStr(tag,
                                       D2D1::RectF(tagLeft, sh.top, sh.right - 32.0f, sh.bottom),
                                       12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
@@ -1045,26 +1040,6 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
                     rowCursor += 252.0f;
                 } else if (sup.HasQuota()) {
-                    if (paint) {
-                        renderer_.DrawTextStr(L"快捷入口",
-                                              toScreenY(D2D1::RectF(edLeft, ey, fieldLeft - 6.0f, ey + 22.0f)),
-                                              12.5f, palette_.muted);
-                    }
-                    const auto& links = (sup.kind == SupplierKind::Volcengine) ? kVolcConsoleLinks : kAliConsoleLinks;
-                    float lx = fieldLeft;
-                    float linkMidY = ey + 11.0f;
-                    int linkRows = 1;
-                    for (const auto& lk : links) {
-                        float w = measureInlineLinkWidth(lk.label, 12.0f);
-                        if (lx > fieldLeft && lx + w > edRight) {
-                            ++linkRows;
-                            lx = fieldLeft;
-                            linkMidY += 22.0f;
-                        }
-                        drawInlineLink(lx, linkMidY, lk.label, lk.url, 12.0f);
-                    }
-                    ey += 28.0f + static_cast<float>(linkRows - 1) * 22.0f;
-
                     const wchar_t* secretTitle = (sup.kind == SupplierKind::Aliyun)
                                                      ? L"AccessKey Secret"
                                                      : L"Secret Access Key";
@@ -1095,7 +1070,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
                     }
 
-                    rowCursor += 146.0f + static_cast<float>(linkRows - 1) * 22.0f;
+                    rowCursor += 118.0f;
                 } else {
                     // Built-in keyless channels: bilibili / Google / Edge
                     D2D1_RECT_F delBtn = D2D1::RectF(edLeft, ey, edLeft + 88.0f, ey + 26.0f);
@@ -1669,6 +1644,38 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         drawCapBtn(maxRc, maxFb, 1);
         drawCapBtn(closeRc, closeFb, 2);
 
+        // Instant Direct2D hover tooltip for capability icons, upgrade badge, and action controls
+        if (hoveredHit_ >= 0 && hoveredHit_ < static_cast<int>(hitRegions_.size())) {
+            const auto& hhr = hitRegions_[static_cast<size_t>(hoveredHit_)];
+            bool suppressDuringRecord = (hhr.kind == ControlKind::ShortcutRecordBtn && recordingCommand_.has_value());
+            if (hhr.enabled && !hhr.tooltip.empty() && !suppressDuringRecord) {
+                D2D1_RECT_F anchorSc = hhr.scrollable ? toScreenY(hhr.rect) : hhr.rect;
+                bool visibleInPane = !hhr.scrollable ||
+                                     (anchorSc.bottom > kCaptionHeightDip && anchorSc.top < H);
+                if (visibleInPane) {
+                    D2D1_SIZE_F tsz = renderer_.MeasureText(hhr.tooltip, 280.0f, 12.0f,
+                                                            DWRITE_FONT_WEIGHT_NORMAL, true);
+                    float tipW = std::ceil(tsz.width) + 18.0f;
+                    float tipH = std::max(24.0f, std::ceil(tsz.height) + 10.0f);
+                    float anchorMidX = (anchorSc.left + anchorSc.right) * 0.5f;
+                    float tipLeft = std::clamp(anchorMidX - tipW * 0.5f, 6.0f, std::max(6.0f, W - tipW - 6.0f));
+                    float tipTop = anchorSc.top - tipH - 6.0f;
+                    if (tipTop < 6.0f || (hhr.scrollable && tipTop < kCaptionHeightDip + 2.0f)) {
+                        tipTop = std::min(H - tipH - 6.0f, anchorSc.bottom + 6.0f);
+                    }
+                    D2D1_RECT_F tipRc{tipLeft, tipTop, tipLeft + tipW, tipTop + tipH};
+                    renderer_.FillRounded(tipRc, 5.0f, palette_.surface);
+                    renderer_.StrokeRounded(tipRc, 5.0f, palette_.line, 1.0f);
+                    renderer_.DrawTextStr(hhr.tooltip,
+                                          D2D1::RectF(tipRc.left + 9.0f, tipRc.top + 4.0f,
+                                                      tipRc.right - 9.0f, tipRc.bottom - 4.0f),
+                                          12.0f, palette_.ink, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                          false, true);
+                }
+            }
+        }
+
         // Draw a 1px outer frame border on Windows 10 where DWM rounded border is absent
         if (!IsWindows11OrGreater() && (!hwnd_ || !IsZoomed(hwnd_))) {
             renderer_.StrokeRounded(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f),
@@ -1801,7 +1808,7 @@ void SettingsWindow::ToggleExpandSupplier(const std::string& supplierId) {
         if (hr.kind == ControlKind::SupplierRowHeader && hr.strId == supplierId) {
             float editorEstH = (sup->kind == SupplierKind::OpenAiCompatible)
                                    ? 294.0f
-                                   : (sup->HasQuota() ? 210.0f : 86.0f);
+                                   : (sup->HasQuota() ? 160.0f : 86.0f);
             float bottomInContent = (hr.rect.top - kCaptionHeightDip) + editorEstH;
             float viewH = std::max(100.0f, winHeightDip_ - kCaptionHeightDip);
             if (bottomInContent > scrollOffset_ + viewH - 16.0f) {
@@ -2764,7 +2771,6 @@ int SettingsWindow::HitTestRegion(float dipX, float dipY) const {
 
 void SettingsWindow::UpdateHover(float dipX, float dipY) {
     int hit = HitTestRegion(dipX, dipY);
-    std::wstring tip;
     bool ibeam = false;
     bool hand = false;
 
@@ -2777,8 +2783,6 @@ void SettingsWindow::UpdateHover(float dipX, float dipY) {
                 auto [prov, isOcr] = SlotToProviderAndMode(hr.index);
                 RequestUsage(prov, isOcr, true);
             }
-        } else if (hr.enabled) {
-            tip = hr.tooltip;
         }
 
         if (hr.kind == ControlKind::EditorTextField) {
@@ -2786,12 +2790,12 @@ void SettingsWindow::UpdateHover(float dipX, float dipY) {
             if (fIdx >= 0 && fIdx < editorFieldCount_ && editorFields_[static_cast<size_t>(fIdx)].enabled) {
                 ibeam = true;
             }
-        } else if (hr.kind == ControlKind::UrlLink && hr.enabled) {
+        } else if ((hr.kind == ControlKind::UrlLink || hr.kind == ControlKind::SidebarUpgradeBtn) && hr.enabled) {
             hand = true;
         }
     }
 
-    tooltip_.UpdateText(hwnd_, tip);
+    tooltip_.Hide();
     SetCursor(LoadCursorW(nullptr, ibeam ? IDC_IBEAM : (hand ? IDC_HAND : IDC_ARROW)));
 
     if (hit != hoveredHit_) {
@@ -2918,6 +2922,10 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
     switch (hr.kind) {
         case ControlKind::NavPill:
             ScrollToSection(static_cast<Section>(hr.index), true);
+            break;
+
+        case ControlKind::SidebarUpgradeBtn:
+            ScrollToSection(Section::About, true);
             break;
 
         case ControlKind::WinMinimize:

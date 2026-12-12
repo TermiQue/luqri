@@ -46,6 +46,7 @@ private:
     enum class ControlKind : int {
         None = 0,
         NavPill,
+        SidebarUpgradeBtn,
         WinMinimize,
         WinMaximize,
         WinClose,
