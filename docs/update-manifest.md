@@ -28,7 +28,7 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
   "tag": "v1.0.3",
   "publishedAt": "2026-12-12T00:00:00Z",
   "releaseUrl": "https://github.com/TermiQue/luqri/releases/tag/v1.0.3",
-  "notes": "1. 支持自动检查更新与双形态无感热更新\n2. 支持便携版 data 目录隔离与启动目录 Luqri.lnk 自愈式开机自启\n3. 优化全局滚轮与触控板平滑滚动",
+  "notes": "1. 支持自动检查更新与双形态无感热更新\n2. 支持便携版与启动目录 Luqri.lnk 自愈式开机自启\n3. 优化全局滚轮与触控板平滑滚动",
   "minSupportedVersion": "1.0.0",
   "windows": {
     "x64": {
@@ -95,9 +95,10 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 
 ## 4. 便携版与安装版双形态机制（仿 Everything）
 
-### 4.1 形态判别与数据目录隔离
-- **安装版（Setup）**：由 `Luqri-Setup-{arch}.exe` 安装，程序目录内包含 `.installed` 标记文件（同时兼容检测 `unins000.exe`）。配置文件 `settings.json`、DPAPI 密钥 `*.bin`、额度缓存及临时更新目录均存储在 `%LOCALAPPDATA%\Luqri`。
-- **便携版（Portable）**：解压 `Luqri-Portable-{arch}.zip` 即用，程序目录无 `.installed` 与 `unins000.exe`。所有配置与数据默认隔离存储在程序同级的 `data\` 目录下，整个文件夹可随意移动或拷贝而保持配置完整。
+### 4.1 形态判别与统一配置目录
+- **安装版（Setup）**：由 `Luqri-Setup-{arch}.exe` 安装，程序目录内包含 `.installed` 标记文件（同时兼容检测 `unins000.exe`）。
+- **便携版（Portable）**：解压 `Luqri-Portable-{arch}.zip` 即用，程序目录无 `.installed` 与 `unins000.exe`，不在程序所在目录生成额外配置文件夹。
+- **配置不随可执行文件移动**：两种形态的配置文件 `settings.json`、DPAPI 密钥 `*.bin`、额度缓存及临时更新目录均统一存储在系统用户目录 `%LOCALAPPDATA%\Luqri` 下。便携版可执行文件无论移动到桌面、下载目录或任意工具目录，程序同级目录始终保持干净，且原有配置与密钥不会因移动文件而丢失。
 
 ### 4.2 自愈式开机自启（零注册表写入）
 - 两种形态统一通过 COM `IShellLinkW` + `IPersistFile` 在用户启动文件夹（`FOLDERID_Startup\Luqri.lnk`）创建携带 `--startup` 参数的快捷方式，完全不写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表（若检测到旧版本残留的注册表自启项，将在启动时自动迁移为 `.lnk` 并清理注册表项）。

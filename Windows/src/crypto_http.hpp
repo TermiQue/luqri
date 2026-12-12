@@ -41,7 +41,7 @@ enum class AppEdition : int {
     Installed = 1
 };
 
-// Executable & data directory paths (Everything-style Portable vs Installed isolation)
+// Executable & user data directory paths (Portable vs Installed edition detection; unified %LOCALAPPDATA%\Luqri storage)
 std::filesystem::path ExecutablePath();
 std::filesystem::path ExecutableDirectory();
 std::filesystem::path LocalAppDataLuqriDirectory();

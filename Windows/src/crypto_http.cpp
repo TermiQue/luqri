@@ -332,28 +332,6 @@ AppEdition DetectAppEdition() noexcept {
 }
 
 std::filesystem::path AppDataDirectory() {
-    if (DetectAppEdition() == AppEdition::Portable) {
-        static std::filesystem::path cachedPortableDir = []() -> std::filesystem::path {
-            std::filesystem::path dir = ExecutableDirectory();
-            if (dir.empty()) return LocalAppDataLuqriDirectory();
-            std::filesystem::path dataDir = dir / L"data";
-            std::error_code ec;
-            std::filesystem::create_directories(dataDir, ec);
-            DWORD attrs = GetFileAttributesW(dataDir.c_str());
-            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                std::filesystem::path probe = dataDir / L".write_probe.tmp";
-                UniqueHandle h(CreateFileW(probe.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                                           nullptr, CREATE_ALWAYS,
-                                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                                           nullptr));
-                if (h.IsValid()) {
-                    return dataDir;
-                }
-            }
-            return LocalAppDataLuqriDirectory();
-        }();
-        return cachedPortableDir;
-    }
     return LocalAppDataLuqriDirectory();
 }
 
