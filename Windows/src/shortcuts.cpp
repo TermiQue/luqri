@@ -7,10 +7,16 @@ namespace luqri {
 namespace {
 
 constexpr UINT kWmHookShortcut = WM_APP + 0x51;
-constexpr uint64_t kSingleTapHoldLimitMs    = 400;
+constexpr WPARAM kHasPreCopySeqFlag = 0x10000u;
+constexpr uint64_t kSingleTapHoldLimitMs    = 450;
 constexpr uint64_t kPureModifierHoldLimitMs = 1000;
-constexpr uint64_t kDoubleTapIntervalMs     = 420;
+constexpr uint64_t kStaleKeyRepeatWindowMs  = 650;
 constexpr const wchar_t* kHotkeyWindowClass = L"Luqri.HotkeyMessageWindow";
+
+uint64_t EffectiveDoubleTapWindowMs() noexcept {
+    UINT sysMs = GetDoubleClickTime();
+    return std::clamp<uint64_t>(sysMs > 0 ? sysMs : 500u, 480ULL, 720ULL);
+}
 
 GlobalShortcuts* g_activeShortcuts = nullptr;
 
@@ -37,7 +43,7 @@ int PollAsyncMouseButtons() noexcept {
            static_cast<uint16_t>(GetAsyncKeyState(VK_XBUTTON2));
 }
 
-GlobalShortcuts::GlobalShortcuts(Preferences& preferences, std::function<void(Command)> onInvoked)
+GlobalShortcuts::GlobalShortcuts(Preferences& preferences, InvokeCallback onInvoked)
     : preferences_(preferences), onInvoked_(std::move(onInvoked)) {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
@@ -72,7 +78,12 @@ LRESULT CALLBACK GlobalShortcuts::WindowProc(HWND hwnd, UINT msg, WPARAM wParam,
     auto* self = reinterpret_cast<GlobalShortcuts*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self && (msg == WM_HOTKEY || msg == kWmHookShortcut)) {
         if (!self->suspended_ && self->onInvoked_) {
-            self->onInvoked_(static_cast<Command>(wParam));
+            Command cmd = static_cast<Command>(wParam & 0xFFFFu);
+            std::optional<DWORD> preCopySeq;
+            if (msg == kWmHookShortcut && (wParam & kHasPreCopySeqFlag) != 0) {
+                preCopySeq = static_cast<DWORD>(lParam);
+            }
+            self->onInvoked_(cmd, preCopySeq);
         }
         return 0;
     }
@@ -175,6 +186,7 @@ void GlobalShortcuts::RestoreDefaults() {
 void GlobalShortcuts::ApplyRegistrations() noexcept {
     UnregisterAllHotKeys();
     unavailable_.clear();
+    hookFallbackCommands_.clear();
     ResetHookState();
     if (suspended_) {
         RemoveHooks();
@@ -190,7 +202,9 @@ void GlobalShortcuts::ApplyRegistrations() noexcept {
         } else if (sc.UsesKeyboardHook()) {
             needsKbHook = true;
         } else if (!RegisterSingleHotKey(cmd.id, sc)) {
-            unavailable_.insert(cmd.id);
+            // Fall back to low-level keyboard hook when RegisterHotKey is already claimed by Explorer/overlays
+            hookFallbackCommands_.insert(cmd.id);
+            needsKbHook = true;
         }
     }
 
@@ -201,8 +215,11 @@ void GlobalShortcuts::ApplyRegistrations() noexcept {
         }
         if (!keyboardHook_) {
             for (const auto& cmd : CommandInfo::All()) {
-                if (preferences_.Binding(cmd).UsesKeyboardHook()) unavailable_.insert(cmd.id);
+                if (preferences_.Binding(cmd).UsesKeyboardHook() || hookFallbackCommands_.contains(cmd.id)) {
+                    unavailable_.insert(cmd.id);
+                }
             }
+            hookFallbackCommands_.clear();
         }
     } else if (keyboardHook_) {
         UnhookWindowsHookEx(keyboardHook_);
@@ -249,6 +266,7 @@ void GlobalShortcuts::RemoveHooks() noexcept {
 
 void GlobalShortcuts::ResetHookState() noexcept {
     keyDownState_.fill(false);
+    keyDownTick_.fill(0);
     chordPeakModifiers_ = 0;
     chordStartTick_ = 0;
     chordTainted_ = false;
@@ -258,8 +276,11 @@ void GlobalShortcuts::ResetHookState() noexcept {
     activeNonModifierVk_ = 0;
     activeKeyDownModifiers_ = 0;
     activeKeyDownTick_ = 0;
+    swallowedNonModifierVk_ = 0;
     lastKeyTap_.reset();
     lastKeyTapTick_ = 0;
+    activeCtrlCDownClipSeq_ = 0;
+    firstCtrlCTapClipSeq_.reset();
     swallowedMouseButton_ = MouseShortcutButton::None;
 }
 
@@ -272,14 +293,16 @@ LRESULT CALLBACK GlobalShortcuts::LowLevelKeyboardProc(int code, WPARAM wParam, 
             bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
             bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
             if (isDown || isUp) {
-                self->ProcessKeyboardEvent(info->vkCode, isDown);
+                if (self->ProcessKeyboardEvent(info->vkCode, isDown)) {
+                    return 1;
+                }
             }
         }
     }
     return CallNextHookEx(hook, code, wParam, lParam);
 }
 
-void GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
+bool GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
     static constexpr uint32_t kModVks[] = {
         VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN,
         VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU
@@ -290,16 +313,26 @@ void GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
         }
     }
 
+    uint64_t now = TickMs();
+    uint32_t normCheckVk = Shortcut::NormalizeVk(vk);
+
     if (vk < keyDownState_.size()) {
         if (isDown) {
-            if (keyDownState_[vk]) return; // Ignore auto-repeat
+            if (keyDownState_[vk]) {
+                // Distinguish active hardware auto-repeat from a key-up missed across UAC / Win+L lock screen
+                if ((now - keyDownTick_[vk]) <= kStaleKeyRepeatWindowMs) {
+                    keyDownTick_[vk] = now;
+                    return (normCheckVk != 0 && swallowedNonModifierVk_ == normCheckVk);
+                }
+            }
             keyDownState_[vk] = true;
+            keyDownTick_[vk] = now;
         } else {
             keyDownState_[vk] = false;
+            keyDownTick_[vk] = 0;
         }
     }
 
-    uint64_t now = TickMs();
     uint32_t currentMods = ComputeLiveModifiers(vk, isDown);
     uint32_t modBit = ModifierFromVk(vk);
 
@@ -326,7 +359,7 @@ void GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
                     if (TryDispatch(pure)) {
                         lastModifierTap_ = 0;
                         chordPeakModifiers_ = 0;
-                        return;
+                        return false;
                     }
                     HandleModifierTapCandidate(chordPeakModifiers_, now);
                 }
@@ -343,43 +376,97 @@ void GlobalShortcuts::ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept {
                 chordReleasedAny_ = false;
             }
         }
-        return;
+        return false;
     }
 
     // Non-modifier key
     chordTainted_ = true;
     lastModifierTap_ = 0;
-    uint32_t normVk = Shortcut::NormalizeVk(vk);
-    if (normVk == 0 || Shortcut::IsModifierVk(normVk)) return;
+    uint32_t normVk = normCheckVk;
+    if (normVk == 0 || Shortcut::IsModifierVk(normVk)) return false;
+
+    const uint64_t dblWindowMs = EffectiveDoubleTapWindowMs();
 
     if (isDown) {
+        // Check hook-fallback single-press hotkeys first (swallow on match just like RegisterHotKey)
+        if (!hookFallbackCommands_.empty()) {
+            Shortcut singleCandidate{currentMods, normVk, false, MouseShortcutButton::None};
+            for (Command fbCmd : hookFallbackCommands_) {
+                if (const auto* info = CommandInfo::Find(fbCmd);
+                    info && preferences_.Binding(*info) == singleCandidate) {
+                    lastKeyTap_.reset();
+                    activeNonModifierVk_ = 0;
+                    swallowedNonModifierVk_ = normVk;
+                    PostMessageW(hwnd_, kWmHookShortcut, static_cast<WPARAM>(fbCmd), 0);
+                    return true;
+                }
+            }
+        }
+
+        Shortcut dblCandidate{currentMods, normVk, true, MouseShortcutButton::None};
+        if (lastKeyTap_ && *lastKeyTap_ == dblCandidate && (now - lastKeyTapTick_) <= dblWindowMs) {
+            std::optional<DWORD> preCopySeq;
+            if (currentMods == kModCtrl && normVk == 'C') {
+                preCopySeq = firstCtrlCTapClipSeq_;
+            }
+            lastKeyTap_.reset();
+            firstCtrlCTapClipSeq_.reset();
+            activeNonModifierVk_ = 0;
+            TryDispatch(dblCandidate, preCopySeq);
+            return false;
+        }
+
+        if (lastKeyTap_ && (lastKeyTap_->vk != normVk || lastKeyTap_->modifiers != currentMods)) {
+            lastKeyTap_.reset();
+            firstCtrlCTapClipSeq_.reset();
+        }
+
         activeNonModifierVk_ = normVk;
         activeKeyDownModifiers_ = currentMods;
         activeKeyDownTick_ = now;
-        if (lastKeyTap_ && (lastKeyTap_->vk != normVk || lastKeyTap_->modifiers != currentMods)) {
-            lastKeyTap_.reset();
+        if (currentMods == kModCtrl && normVk == 'C') {
+            activeCtrlCDownClipSeq_ = GetClipboardSequenceNumber();
         }
-    } else if (activeNonModifierVk_ == normVk || normVk == VK_SNAPSHOT) {
+        return false;
+    }
+
+    // Key-up
+    if (swallowedNonModifierVk_ == normVk) {
+        swallowedNonModifierVk_ = 0;
+        return true;
+    }
+
+    if (activeNonModifierVk_ == normVk || normVk == VK_SNAPSHOT) {
         uint32_t mods = (activeNonModifierVk_ == normVk) ? activeKeyDownModifiers_ : currentMods;
-        bool withinHold = (activeNonModifierVk_ == normVk) ? ((now - activeKeyDownTick_) <= kSingleTapHoldLimitMs) : true;
+        bool withinHold = (activeNonModifierVk_ == normVk)
+                              ? ((now - activeKeyDownTick_) <= kSingleTapHoldLimitMs)
+                              : true;
         activeNonModifierVk_ = 0;
         if (withinHold) {
             Shortcut candidate{mods, normVk, true, MouseShortcutButton::None};
-            if (lastKeyTap_ && *lastKeyTap_ == candidate && (now - lastKeyTapTick_) <= kDoubleTapIntervalMs) {
+            if (normVk == VK_SNAPSHOT && lastKeyTap_ && *lastKeyTap_ == candidate &&
+                (now - lastKeyTapTick_) <= dblWindowMs) {
                 lastKeyTap_.reset();
                 TryDispatch(candidate);
             } else {
                 lastKeyTap_ = candidate;
                 lastKeyTapTick_ = now;
+                if (mods == kModCtrl && normVk == 'C') {
+                    firstCtrlCTapClipSeq_ = activeCtrlCDownClipSeq_;
+                } else {
+                    firstCtrlCTapClipSeq_.reset();
+                }
             }
         } else {
             lastKeyTap_.reset();
+            firstCtrlCTapClipSeq_.reset();
         }
     }
+    return false;
 }
 
 void GlobalShortcuts::HandleModifierTapCandidate(uint32_t mods, uint64_t nowMs) noexcept {
-    if (lastModifierTap_ == mods && (nowMs - lastModifierTapTick_) <= kDoubleTapIntervalMs) {
+    if (lastModifierTap_ == mods && (nowMs - lastModifierTapTick_) <= EffectiveDoubleTapWindowMs()) {
         lastModifierTap_ = 0;
         TryDispatch(Shortcut{mods, 0, true, MouseShortcutButton::None});
     } else {
@@ -442,11 +529,17 @@ LRESULT GlobalShortcuts::ProcessMouseEvent(UINT msg, const MSLLHOOKSTRUCT& info)
     return 0;
 }
 
-bool GlobalShortcuts::TryDispatch(const Shortcut& target) noexcept {
+bool GlobalShortcuts::TryDispatch(const Shortcut& target, std::optional<DWORD> preCopyClipSeq) noexcept {
     if (!hwnd_) return false;
     for (const auto& cmd : CommandInfo::All()) {
         if (preferences_.Binding(cmd) == target) {
-            PostMessageW(hwnd_, kWmHookShortcut, static_cast<WPARAM>(cmd.id), 0);
+            WPARAM wp = static_cast<WPARAM>(cmd.id);
+            LPARAM lp = 0;
+            if (preCopyClipSeq.has_value()) {
+                wp |= kHasPreCopySeqFlag;
+                lp = static_cast<LPARAM>(*preCopyClipSeq);
+            }
+            PostMessageW(hwnd_, kWmHookShortcut, wp, lp);
             return true;
         }
     }
@@ -463,24 +556,28 @@ uint32_t GlobalShortcuts::ModifierFromVk(uint32_t vk) noexcept {
     }
 }
 
-uint32_t GlobalShortcuts::ComputeLiveModifiers(uint32_t vk, bool isDown) noexcept {
+uint32_t GlobalShortcuts::ComputeLiveModifiers(uint32_t vk, bool isDown) const noexcept {
     uint32_t mods = 0;
     if (((vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) && isDown) ||
+        keyDownState_[VK_CONTROL] || keyDownState_[VK_LCONTROL] || keyDownState_[VK_RCONTROL] ||
         (vk != VK_LCONTROL && IsKeyDownAsync(VK_LCONTROL)) ||
         (vk != VK_RCONTROL && IsKeyDownAsync(VK_RCONTROL))) {
         mods |= kModCtrl;
     }
     if (((vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) && isDown) ||
+        keyDownState_[VK_MENU] || keyDownState_[VK_LMENU] || keyDownState_[VK_RMENU] ||
         (vk != VK_LMENU && IsKeyDownAsync(VK_LMENU)) ||
         (vk != VK_RMENU && IsKeyDownAsync(VK_RMENU))) {
         mods |= kModAlt;
     }
     if (((vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) && isDown) ||
+        keyDownState_[VK_SHIFT] || keyDownState_[VK_LSHIFT] || keyDownState_[VK_RSHIFT] ||
         (vk != VK_LSHIFT && IsKeyDownAsync(VK_LSHIFT)) ||
         (vk != VK_RSHIFT && IsKeyDownAsync(VK_RSHIFT))) {
         mods |= kModShift;
     }
     if (((vk == VK_LWIN || vk == VK_RWIN) && isDown) ||
+        keyDownState_[VK_LWIN] || keyDownState_[VK_RWIN] ||
         (vk != VK_LWIN && IsKeyDownAsync(VK_LWIN)) ||
         (vk != VK_RWIN && IsKeyDownAsync(VK_RWIN))) {
         mods |= kModWin;

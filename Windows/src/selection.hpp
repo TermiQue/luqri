@@ -13,7 +13,9 @@ public:
     SelectionReader& operator=(const SelectionReader&) = delete;
 
     // Reads selected text from foreground window (persistent pre-warmed UIA worker + fast Ctrl+C fallback).
-    std::optional<std::string> Read(HWND foregroundWindow, const CancellationToken& token = {});
+    std::optional<std::string> Read(HWND foregroundWindow,
+                                    const CancellationToken& token = {},
+                                    std::optional<DWORD> preCopyClipboardSeq = std::nullopt);
 
 private:
     struct UiaWorker;

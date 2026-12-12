@@ -60,8 +60,9 @@ private:
     void ReloadPreferencesPreservingBindings();
     void CancelActiveSelection() noexcept;
 
-    void OnShortcutTriggered(Command cmd);
-    void TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt);
+    void OnShortcutTriggered(Command cmd, std::optional<DWORD> preCopyClipboardSeq = std::nullopt);
+    void TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt,
+                        std::optional<DWORD> preCopyClipboardSeq = std::nullopt);
     void DispatchCommandToFrontend(Command cmd, POINT anchor, std::optional<std::string> selectedText);
     void OpenSettings(std::optional<int> jumpSection = std::nullopt);
 

@@ -9,7 +9,9 @@ int PollAsyncMouseButtons() noexcept;
 
 class GlobalShortcuts {
 public:
-    explicit GlobalShortcuts(Preferences& preferences, std::function<void(Command)> onInvoked);
+    using InvokeCallback = std::function<void(Command, std::optional<DWORD> preCopyClipboardSeq)>;
+
+    explicit GlobalShortcuts(Preferences& preferences, InvokeCallback onInvoked);
     ~GlobalShortcuts();
 
     GlobalShortcuts(const GlobalShortcuts&) = delete;
@@ -37,23 +39,25 @@ private:
     bool RegisterSingleHotKey(Command cmd, const Shortcut& sc) noexcept;
     void SaveBindings();
 
-    void ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept;
+    bool ProcessKeyboardEvent(uint32_t vk, bool isDown) noexcept;
     void HandleModifierTapCandidate(uint32_t mods, uint64_t nowMs) noexcept;
     LRESULT ProcessMouseEvent(UINT msg, const MSLLHOOKSTRUCT& info) noexcept;
-    bool TryDispatch(const Shortcut& target) noexcept;
+    bool TryDispatch(const Shortcut& target, std::optional<DWORD> preCopyClipSeq = std::nullopt) noexcept;
 
     static uint32_t ModifierFromVk(uint32_t vk) noexcept;
-    static uint32_t ComputeLiveModifiers(uint32_t vk, bool isDown) noexcept;
+    uint32_t ComputeLiveModifiers(uint32_t vk, bool isDown) const noexcept;
 
     Preferences& preferences_;
-    std::function<void(Command)> onInvoked_;
+    InvokeCallback onInvoked_;
     HWND hwnd_ = nullptr;
     HHOOK keyboardHook_ = nullptr;
     HHOOK mouseHook_ = nullptr;
     bool suspended_ = false;
     std::unordered_set<Command> unavailable_;
+    std::unordered_set<Command> hookFallbackCommands_;
 
     std::array<bool, 256> keyDownState_{};
+    std::array<uint64_t, 256> keyDownTick_{};
     uint32_t chordPeakModifiers_ = 0;
     uint64_t chordStartTick_ = 0;
     bool chordTainted_ = false;
@@ -65,9 +69,12 @@ private:
     uint32_t activeNonModifierVk_ = 0;
     uint32_t activeKeyDownModifiers_ = 0;
     uint64_t activeKeyDownTick_ = 0;
+    uint32_t swallowedNonModifierVk_ = 0;
 
     std::optional<Shortcut> lastKeyTap_;
     uint64_t lastKeyTapTick_ = 0;
+    DWORD activeCtrlCDownClipSeq_ = 0;
+    std::optional<DWORD> firstCtrlCTapClipSeq_;
 
     MouseShortcutButton swallowedMouseButton_ = MouseShortcutButton::None;
 };

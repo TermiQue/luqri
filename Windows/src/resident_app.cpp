@@ -400,9 +400,11 @@ int ResidentApp::Run() {
 
     AddTrayIcon();
 
-    shortcuts_ = std::make_unique<GlobalShortcuts>(preferences_, [this](Command cmd) {
-        OnShortcutTriggered(cmd);
-    });
+    shortcuts_ = std::make_unique<GlobalShortcuts>(
+        preferences_,
+        [this](Command cmd, std::optional<DWORD> preCopySeq) {
+            OnShortcutTriggered(cmd, preCopySeq);
+        });
 
     if (settingsEvent_) {
         RegisterWaitForSingleObject(&settingsWaitHandle_,
@@ -464,12 +466,12 @@ VOID CALLBACK ResidentApp::OnSettingsEventSignaled(PVOID context, BOOLEAN) {
     }
 }
 
-void ResidentApp::OnShortcutTriggered(Command cmd) {
+void ResidentApp::OnShortcutTriggered(Command cmd, std::optional<DWORD> preCopyClipboardSeq) {
     PopupMenu::DismissActive();
     POINT cursorPt{};
     GetCursorPos(&cursorPt);
     HWND fgWnd = GetForegroundWindow();
-    TriggerCommand(cmd, fgWnd, cursorPt);
+    TriggerCommand(cmd, fgWnd, cursorPt, preCopyClipboardSeq);
 }
 
 bool ResidentApp::HandoverIfExecutableReplaced(bool openSettingsAfterRestart) noexcept {
@@ -541,7 +543,8 @@ bool ResidentApp::HandoverIfExecutableReplaced(bool openSettingsAfterRestart) no
     return true;
 }
 
-void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
+void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt,
+                                 std::optional<DWORD> preCopyClipboardSeq) {
     if (HandoverIfExecutableReplaced(false)) return;
     CancelActiveSelection();
 
@@ -567,7 +570,7 @@ void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
         HWND hostHwnd = hwnd_;
 
         OnWorkerStarted();
-        std::thread([this, hostHwnd, fgWnd, cursorPt, token]() {
+        std::thread([this, hostHwnd, fgWnd, cursorPt, token, preCopyClipboardSeq]() {
             struct Guard {
                 ResidentApp* app;
                 ~Guard() { app->OnWorkerFinished(); }
@@ -576,7 +579,7 @@ void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
             ComInitializer comInit(COINIT_APARTMENTTHREADED);
             std::optional<std::string> selected;
             try {
-                selected = selectionReader_.Read(fgWnd, token);
+                selected = selectionReader_.Read(fgWnd, token, preCopyClipboardSeq);
             } catch (...) {}
 
             if (token.IsCancelled()) return;

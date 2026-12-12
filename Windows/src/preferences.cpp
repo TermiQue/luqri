@@ -339,9 +339,9 @@ Shortcut Shortcut::FromJson(const JsonValue& j) {
 
 std::span<const CommandInfo> CommandInfo::All() noexcept {
     static const CommandInfo kCommands[] = {
-        {Command::Translate,           "划词翻译", {kModAlt, 'D', false, MouseShortcutButton::None}},
-        {Command::Recognize,           "OCR 识别", {kModAlt, 'W', false, MouseShortcutButton::None}},
-        {Command::ScreenshotTranslate, "OCR 翻译", {kModAlt, 'S', false, MouseShortcutButton::None}},
+        {Command::Translate,           "划词翻译", {kModAlt, '1', false, MouseShortcutButton::None}},
+        {Command::Recognize,           "OCR 识别", {kModAlt, '2', false, MouseShortcutButton::None}},
+        {Command::ScreenshotTranslate, "OCR 翻译", {kModAlt, '3', false, MouseShortcutButton::None}},
     };
     return kCommands;
 }

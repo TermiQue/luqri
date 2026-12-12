@@ -1158,11 +1158,24 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
             std::wstring btnLabel;
             if (isRecording) {
-                uint32_t held = CurrentHeldModifiers();
-                if (held != 0) {
-                    btnLabel = ToWide(Shortcut::ModifierLabel(held)) + L"+…";
+                if (recPendingShortcut_.has_value()) {
+                    if (recPendingShortcut_->doubleTap) {
+                        Shortcut base = *recPendingShortcut_;
+                        base.doubleTap = false;
+                        std::wstring baseStr = (base.vk == 0)
+                                                   ? ToWide(Shortcut::ModifierLabel(base.modifiers))
+                                                   : base.ToWide();
+                        btnLabel = baseStr + L" (再按一次)";
+                    } else {
+                        btnLabel = recPendingShortcut_->ToWide();
+                    }
                 } else {
-                    btnLabel = L"请按键…";
+                    uint32_t held = CurrentHeldModifiers();
+                    if (held != 0) {
+                        btnLabel = ToWide(Shortcut::ModifierLabel(held)) + L"+…";
+                    } else {
+                        btnLabel = L"请按键…";
+                    }
                 }
             } else {
                 btnLabel = preferences_.Binding(cmd).ToWide();
@@ -2623,13 +2636,23 @@ bool SettingsWindow::HandleRecorderKey(UINT msg, uint32_t rawVk, LPARAM lParam) 
             if (recPendingShortcut_.has_value() &&
                 recPendingShortcut_->vk == 0 &&
                 recPendingShortcut_->modifiers == singleBit &&
-                (TickMs() - recLastReleaseTick_) <= 440) {
+                (TickMs() - recLastReleaseTick_) <= 900) {
                 Shortcut dbl{singleBit, 0, true, MouseShortcutButton::None};
                 CommitRecordedShortcut(targetCmd, dbl);
                 return true;
             }
             recPeakMods_ |= mods | singleBit;
-            recPromptOverride_.clear();
+            if (recPendingShortcut_.has_value()) {
+                bool stale = (TickMs() - recLastReleaseTick_) > 1200;
+                bool incompatibleMods = ((recPendingShortcut_->modifiers & (mods | singleBit)) != (mods | singleBit));
+                if (stale || incompatibleMods) {
+                    if (hwnd_) KillTimer(hwnd_, kTimerShortcutCommit);
+                    recPendingShortcut_.reset();
+                    recPromptOverride_.clear();
+                }
+            } else {
+                recPromptOverride_.clear();
+            }
         } else if (isUp) {
             if (mods == 0 && !recSawNonModifier_ && recPeakMods_ != 0) {
                 uint32_t chordMods = recPeakMods_;
@@ -2638,18 +2661,21 @@ bool SettingsWindow::HandleRecorderKey(UINT msg, uint32_t rawVk, LPARAM lParam) 
                 if (recPendingShortcut_.has_value() &&
                     recPendingShortcut_->vk == 0 &&
                     recPendingShortcut_->modifiers == chordMods &&
-                    (TickMs() - recLastReleaseTick_) <= 440) {
+                    (TickMs() - recLastReleaseTick_) <= 900) {
                     Shortcut dbl{chordMods, 0, true, MouseShortcutButton::None};
                     CommitRecordedShortcut(targetCmd, dbl);
                     return true;
                 }
 
-                recPendingShortcut_ = Shortcut{chordMods, 0, false, MouseShortcutButton::None};
-                recLastReleaseTick_ = TickMs();
-                if (std::popcount(chordMods) >= 2 && hwnd_) {
-                    SetTimer(hwnd_, kTimerShortcutCommit, 330, nullptr);
+                if (std::popcount(chordMods) >= 2) {
+                    recPendingShortcut_ = Shortcut{chordMods, 0, false, MouseShortcutButton::None};
+                    recLastReleaseTick_ = TickMs();
+                    recPromptOverride_ = L"再按一次可设为 双击 " + ToWide(Shortcut::ModifierLabel(chordMods));
+                    if (hwnd_) SetTimer(hwnd_, kTimerShortcutCommit, 380, nullptr);
                 } else {
-                    recPromptOverride_ = L"再按一次可设为 双击 " + ToWide(Shortcut::ModifierLabel(chordMods)) + L"，按 Esc 取消";
+                    recPendingShortcut_ = Shortcut{chordMods, 0, true, MouseShortcutButton::None};
+                    recLastReleaseTick_ = TickMs();
+                    recPromptOverride_ = L"再按一次设为 双击 " + ToWide(Shortcut::ModifierLabel(chordMods)) + L"，按 Esc 取消";
                 }
             } else if (mods == 0) {
                 recPeakMods_ = 0;
@@ -2667,56 +2693,51 @@ bool SettingsWindow::HandleRecorderKey(UINT msg, uint32_t rawVk, LPARAM lParam) 
         recSawNonModifier_ = true;
         if (hwnd_) KillTimer(hwnd_, kTimerShortcutCommit);
 
-        // Support double-tap CapsLock (双击 CapsLock)
-        if (mods == 0 && vk == VK_CAPITAL) {
-            if (recPendingShortcut_.has_value() &&
-                recPendingShortcut_->modifiers == 0 &&
-                recPendingShortcut_->vk == VK_CAPITAL &&
-                recPendingShortcut_->doubleTap &&
-                (TickMs() - recLastReleaseTick_) <= 600) {
-                CommitRecordedShortcut(targetCmd, Shortcut{0, VK_CAPITAL, true, MouseShortcutButton::None});
-                return true;
+        uint64_t nowTick = TickMs();
+        if (recPendingShortcut_.has_value() &&
+            !recPendingShortcut_->IsMouse() &&
+            recPendingShortcut_->vk == vk &&
+            recPendingShortcut_->modifiers == mods) {
+            uint64_t maxGap = recPendingShortcut_->doubleTap ? 1200ULL : 480ULL;
+            if ((nowTick - recLastReleaseTick_) <= maxGap) {
+                Shortcut dbl{mods, vk, true, MouseShortcutButton::None};
+                if (dbl.IsValid()) {
+                    CommitRecordedShortcut(targetCmd, dbl);
+                    return true;
+                }
             }
-            recPendingShortcut_ = Shortcut{0, VK_CAPITAL, true, MouseShortcutButton::None};
-            recLastReleaseTick_ = TickMs();
-            recPromptOverride_ = L"再按一次设为 双击 CapsLock，按 Esc 取消";
-            BuildLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return true;
         }
 
-        if (Shortcut::IsReservedSingleCtrlShortcut(mods, vk)) {
-            if (recPendingShortcut_.has_value() &&
-                recPendingShortcut_->modifiers == mods &&
-                recPendingShortcut_->vk == vk &&
-                (TickMs() - recLastReleaseTick_) <= 600) {
-                Shortcut dblChord{mods, vk, true, MouseShortcutButton::None};
-                CommitRecordedShortcut(targetCmd, dblChord);
-                return true;
-            }
-            Shortcut dblPreview{mods, vk, true, MouseShortcutButton::None};
-            recPendingShortcut_ = Shortcut{mods, vk, true, MouseShortcutButton::None};
-            recLastReleaseTick_ = TickMs();
-            recPromptOverride_ = L"该单按组合为应用保留快捷键；再按一次可设为 " + dblPreview.ToWide();
-            BuildLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return true;
-        }
+        Shortcut single{mods, vk, false, MouseShortcutButton::None};
+        Shortcut dbl{mods, vk, true, MouseShortcutButton::None};
 
-        Shortcut candidate{mods, vk, false, MouseShortcutButton::None};
-        if (candidate.IsValid()) {
-            CommitRecordedShortcut(targetCmd, candidate);
-        } else {
-            if (mods == 0 && vk == VK_F12) {
-                recPromptOverride_ = L"F12 为调试保留键，需搭配修饰键。";
-            } else if (mods == kModShift && !Shortcut::IsStandaloneVk(vk)) {
-                recPromptOverride_ = L"普通按键不能仅搭配 Shift。";
+        if (single.IsValid()) {
+            if (dbl.IsValid() && hwnd_) {
+                recPendingShortcut_ = single;
+                recLastReleaseTick_ = nowTick;
+                recPromptOverride_ = L"再按一次可设为 " + dbl.ToWide();
+                SetTimer(hwnd_, kTimerShortcutCommit, 360, nullptr);
+                BuildLayout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             } else {
-                recPromptOverride_ = L"请同时按下 Ctrl、Alt、Shift 或 Win 与其他按键。";
+                CommitRecordedShortcut(targetCmd, single);
             }
+            return true;
+        }
+
+        if (dbl.IsValid()) {
+            recPendingShortcut_ = dbl;
+            recLastReleaseTick_ = nowTick;
+            recPromptOverride_ = L"再按一次设为 " + dbl.ToWide() + L"，按 Esc 取消";
             BuildLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
         }
+
+        recPendingShortcut_.reset();
+        recPromptOverride_ = L"请同时按下 Ctrl、Alt、Shift 或 Win 与其他按键。";
+        BuildLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
         return true;
     }
 
@@ -3339,6 +3360,7 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 if (self->recordingCommand_.has_value() &&
                     !self->changingShortcuts_ &&
                     self->recPendingShortcut_.has_value() &&
+                    !self->recPendingShortcut_->doubleTap &&
                     self->recPendingShortcut_->IsValid()) {
                     self->CommitRecordedShortcut(*self->recordingCommand_, *self->recPendingShortcut_);
                 }

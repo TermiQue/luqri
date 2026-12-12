@@ -282,6 +282,40 @@ std::optional<std::wstring> ReadClipboardUnicodeText(HWND hwndForOpen = nullptr)
     return out;
 }
 
+std::optional<std::string> ReadFromRecentPhysicalCopy(HWND window,
+                                                      TargetProcesses targets,
+                                                      DWORD preCopySeq,
+                                                      const CancellationToken& token) {
+    const uint64_t deadline = TickMs() + 75;
+    while (true) {
+        if (token.IsCancelled() || GetForegroundWindow() != window) {
+            return std::nullopt;
+        }
+        DWORD curSeq = GetClipboardSequenceNumber();
+        if (curSeq != preCopySeq) {
+            if (!ClipboardOwnedByTargets(targets)) {
+                return std::nullopt;
+            }
+            std::optional<std::wstring> textW;
+            for (int openTry = 0; openTry < 5; ++openTry) {
+                textW = ReadClipboardUnicodeText();
+                if (textW.has_value()) break;
+                Sleep(3);
+            }
+            if (!token.IsCancelled() && GetForegroundWindow() == window &&
+                ClipboardOwnedByTargets(targets) && textW && !TrimWide(*textW).empty()) {
+                return ToUtf8(*textW);
+            }
+            return std::nullopt;
+        }
+        if (TickMs() >= deadline) {
+            break;
+        }
+        Sleep(2);
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses targets, const CancellationToken& token) {
     uint64_t modDeadline = TickMs() + 320;
     while (QueryAsyncModifiers() != 0 && TickMs() < modDeadline) {
@@ -443,7 +477,9 @@ void SelectionReader::EnsureWorkerLocked() {
     }
 }
 
-std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const CancellationToken& token) {
+std::optional<std::string> SelectionReader::Read(HWND foregroundWindow,
+                                                 const CancellationToken& token,
+                                                 std::optional<DWORD> preCopyClipboardSeq) {
     if (!foregroundWindow) return std::nullopt;
     TargetProcesses targets = ResolveTargetProcesses(foregroundWindow);
     if (targets.primaryPid == 0 || targets.primaryPid == GetCurrentProcessId()) return std::nullopt;
@@ -484,6 +520,10 @@ std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const Ca
         return std::nullopt;
     }
     if (uiaResult.text) return uiaResult.text;
+
+    if (preCopyClipboardSeq.has_value()) {
+        return ReadFromRecentPhysicalCopy(foregroundWindow, targets, *preCopyClipboardSeq, token);
+    }
 
     return ReadViaClipboardCopy(foregroundWindow, targets, token);
 }
