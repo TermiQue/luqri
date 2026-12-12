@@ -73,17 +73,23 @@ void MonthlyQuota::Refresh(State& state, const Credentials& credentials, int64_t
 MonthlyQuota::State& MonthlyQuota::GetState(const Credentials& credentials, int64_t nowUnix) {
     std::string month = BillingMonth(nowUnix);
     std::string fp = Sha256HexLower(credentials.accessKey);
+    std::string skFp = Sha256HexLower(credentials.secretKey);
     std::filesystem::path path = Preferences::QuotaPath(filePrefix_ + "-" + fp + ".usage.json");
     std::wstring key = path.wstring();
 
     auto it = states_.find(key);
     if (it != states_.end() && it->second.month == month) {
+        if (it->second.secretHash != skFp) {
+            it->second.secretHash = std::move(skFp);
+            it->second.refreshedAt.reset();
+        }
         return it->second;
     }
 
     State st;
     st.path = path;
     st.month = month;
+    st.secretHash = std::move(skFp);
     if (auto bytes = TryReadFileBytes(path)) {
         JsonValue saved = JsonValue::Parse(*bytes);
         if (!saved.IsObject()) throw AppError("本地用量记录无法读取。");
@@ -200,7 +206,8 @@ std::string VolcengineOcrUsage::Send(const Credentials& credentials,
 
 void VolcengineOcrUsage::Refresh(State& state, const Credentials& credentials, int64_t nowUnix,
                                  const CancellationToken& token) {
-    if (state.checkedAt && nowUnix >= *state.checkedAt && (nowUnix - *state.checkedAt) < 60) {
+    if (state.auditError.empty() && state.checkedAt &&
+        nowUnix >= *state.checkedAt && (nowUnix - *state.checkedAt) < 60) {
         return;
     }
 
@@ -249,11 +256,20 @@ void VolcengineOcrUsage::Refresh(State& state, const Credentials& credentials, i
 
 VolcengineOcrUsage::State& VolcengineOcrUsage::GetState(const Credentials& credentials, int64_t nowUnix) {
     std::string fp = Sha256HexLower(credentials.accessKey);
+    std::string skFp = Sha256HexLower(credentials.secretKey);
     std::filesystem::path path = Preferences::QuotaPath("volcengine-ocr-" + fp + ".usage.json");
-    if (activeState_ && activeState_->path == path) return *activeState_;
+    if (activeState_ && activeState_->path == path) {
+        if (activeState_->secretHash != skFp) {
+            activeState_->secretHash = std::move(skFp);
+            activeState_->checkedAt.reset();
+            activeState_->auditError.clear();
+        }
+        return *activeState_;
+    }
 
     auto st = std::make_unique<State>();
     st->path = path;
+    st->secretHash = std::move(skFp);
 
     std::filesystem::path pendingPath = path;
     pendingPath += L".pending";

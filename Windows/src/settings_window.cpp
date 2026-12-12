@@ -227,7 +227,7 @@ void SettingsWindow::ApplyThemeAndBackdrop() {
 void SettingsWindow::Present(std::optional<Section> jumpTo) {
     bool wasVisible = IsVisible();
     if (!expandedSupplierId_.empty() && editorDirty_) {
-        SyncCurrentDraft();
+        CommitOrSyncExpandedDraft();
     }
 
     preferences_ = Preferences::Load();
@@ -281,7 +281,7 @@ void SettingsWindow::Present(std::optional<Section> jumpTo) {
 
 void SettingsWindow::Dismiss() {
     if (!expandedSupplierId_.empty() && editorDirty_) {
-        SyncCurrentDraft();
+        CommitOrSyncExpandedDraft();
     }
     CancelShortcutRecording(true);
     PopupMenu::DismissActive();
@@ -1761,9 +1761,19 @@ void SettingsWindow::SyncCurrentDraft() {
     drafts_[expandedSupplierId_] = std::move(draft);
 }
 
+void SettingsWindow::CommitOrSyncExpandedDraft() {
+    if (expandedSupplierId_.empty() || !editorDirty_) return;
+    if (const auto* sup = preferences_.FindSupplier(expandedSupplierId_);
+        sup && CanSaveExpandedSupplier(*sup)) {
+        SaveExpandedSupplier();
+    } else {
+        SyncCurrentDraft();
+    }
+}
+
 void SettingsWindow::ToggleExpandSupplier(const std::string& supplierId) {
     if (!expandedSupplierId_.empty() && editorDirty_) {
-        SyncCurrentDraft();
+        CommitOrSyncExpandedDraft();
     }
 
     focusedField_ = -1;
@@ -1940,6 +1950,10 @@ void SettingsWindow::SaveExpandedSupplier() {
             }
 
             Preferences::SaveCredentials(*mp, Credentials{ak, sk});
+            if (preferences_.ocrProvider != *mp &&
+                !Preferences::HasStoredCredentials(preferences_.ocrProvider)) {
+                preferences_.ocrProvider = *mp;
+            }
             editorFields_[0].SetText(ToWide(ak));
             editorFields_[1].SetText(ToWide(sk));
 
@@ -2099,7 +2113,7 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
                 kind == SupplierKind::Volcengine ||
                 kind == SupplierKind::Aliyun) {
                 if (!expandedSupplierId_.empty() && editorDirty_) {
-                    SyncCurrentDraft();
+                    CommitOrSyncExpandedDraft();
                 }
                 expandedSupplierId_.clear();
                 editorDirty_ = false;

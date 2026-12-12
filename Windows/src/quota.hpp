@@ -58,6 +58,7 @@ private:
     struct State {
         std::filesystem::path path;
         std::string month;
+        std::string secretHash;
         double used = 0.0;
         std::optional<int64_t> refreshedAt;
         std::optional<int64_t> checkpoint;
@@ -97,6 +98,7 @@ public:
 private:
     struct State {
         std::filesystem::path path;
+        std::string secretHash;
         int64_t beginsAt = 0;
         std::optional<int64_t> synchronizedThrough;
         std::optional<int64_t> checkpoint;

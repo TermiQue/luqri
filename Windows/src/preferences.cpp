@@ -612,17 +612,18 @@ Preferences Preferences::Load() {
     uint64_t fileSize = 0;
     const bool fileExists = StatFileSignature(settingsPath, writeTime, fileSize);
 
+    const bool hasVolcCreds = HasStoredCredentials(CloudProvider::Volcengine);
+    const bool hasAliCreds  = HasStoredCredentials(CloudProvider::Aliyun);
+
     if (fileExists) {
         auto& cache = PrefsCache();
         std::lock_guard lk(cache.mutex);
         if (cache.valid && cache.fileExists &&
-            cache.writeTime == writeTime && cache.fileSize == fileSize) {
+            cache.writeTime == writeTime && cache.fileSize == fileSize &&
+            cache.hasVolcCreds == hasVolcCreds && cache.hasAliCreds == hasAliCreds) {
             return cache.prefs;
         }
     }
-
-    const bool hasVolcCreds = HasStoredCredentials(CloudProvider::Volcengine);
-    const bool hasAliCreds  = HasStoredCredentials(CloudProvider::Aliyun);
 
     if (!fileExists) {
         auto& cache = PrefsCache();
@@ -829,12 +830,16 @@ void Preferences::Save() const {
     uint64_t wt = 0;
     uint64_t sz = 0;
     if (StatFileSignature(settingsPath, wt, sz)) {
+        const bool hasVolc = HasStoredCredentials(CloudProvider::Volcengine);
+        const bool hasAli  = HasStoredCredentials(CloudProvider::Aliyun);
         auto& cache = PrefsCache();
         std::lock_guard lk(cache.mutex);
         cache.valid = true;
         cache.fileExists = true;
         cache.writeTime = wt;
         cache.fileSize = sz;
+        cache.hasVolcCreds = hasVolc;
+        cache.hasAliCreds = hasAli;
         cache.prefs = *this;
     } else {
         InvalidatePrefsCache();
@@ -907,8 +912,14 @@ std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
 std::optional<CloudProvider> Preferences::ActiveOcrProvider() const {
     auto avail = AvailableOcrProviders();
     if (avail.empty()) return std::nullopt;
-    if (std::find(avail.begin(), avail.end(), ocrProvider) != avail.end()) return ocrProvider;
-    return avail.front();
+    bool preferredInAvail = std::find(avail.begin(), avail.end(), ocrProvider) != avail.end();
+    if (preferredInAvail && HasStoredCredentials(ocrProvider)) {
+        return ocrProvider;
+    }
+    for (CloudProvider cp : avail) {
+        if (HasStoredCredentials(cp)) return cp;
+    }
+    return preferredInAvail ? ocrProvider : avail.front();
 }
 
 bool Preferences::HasStoredCredentials(CloudProvider provider) noexcept {

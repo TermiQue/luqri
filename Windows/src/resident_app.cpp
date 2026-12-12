@@ -65,13 +65,46 @@ std::wstring CurrentExecutablePath() {
     }
 }
 
+std::wstring CurrentKernelImagePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD size = static_cast<DWORD>(buf.size());
+        if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, buf.data(), &size)) {
+            buf.resize(size);
+            return buf;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool StatExecutableSignature(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept {
+    outWriteTime = 0;
+    outSize = 0;
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
 } // namespace
 
 ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch)
     : settingsEvent_(settingsEvent),
       openSettingsOnLaunch_(openSettingsOnLaunch),
       notifyUpdatedOnLaunch_(notifyUpdatedOnLaunch),
-      preferences_(Preferences::Load()) {}
+      preferences_(Preferences::Load()),
+      startupExePath_(CurrentExecutablePath()) {
+    StatExecutableSignature(startupExePath_, startupExeWriteTime_, startupExeSize_);
+}
 
 ResidentApp::~ResidentApp() {
     shutdownCancel_.Cancel();
@@ -439,7 +472,77 @@ void ResidentApp::OnShortcutTriggered(Command cmd) {
     TriggerCommand(cmd, fgWnd, cursorPt);
 }
 
+bool ResidentApp::HandoverIfExecutableReplaced(bool openSettingsAfterRestart) noexcept {
+    if (applyingHotUpdate_ || handingOverToNewExe_) return handingOverToNewExe_;
+    if (startupExePath_.empty()) return false;
+
+    uint64_t diskWt = 0;
+    uint64_t diskSz = 0;
+    if (!StatExecutableSignature(startupExePath_, diskWt, diskSz) || diskSz == 0) {
+        return false;
+    }
+
+    std::wstring kernelImg = CurrentKernelImagePath();
+    bool renamedAway = !kernelImg.empty() && (_wcsicmp(kernelImg.c_str(), startupExePath_.c_str()) != 0);
+    bool diskChanged = (startupExeWriteTime_ != 0 || startupExeSize_ != 0) &&
+                       (diskWt != startupExeWriteTime_ || diskSz != startupExeSize_);
+    if (!renamedAway && !diskChanged) {
+        return false;
+    }
+
+    handingOverToNewExe_ = true;
+
+    UniqueHandle oldFrontend;
+    if (frontendProcess_.IsValid()) {
+        HANDLE dup = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), frontendProcess_.Get(),
+                            GetCurrentProcess(), &dup, SYNCHRONIZE, FALSE, 0)) {
+            oldFrontend.Reset(dup);
+        }
+    }
+    CloseFrontendSession(true);
+    if (oldFrontend.IsValid()) {
+        WaitForSingleObject(oldFrontend.Get(), 500);
+    }
+
+    std::wstring cmdLine = L"\"" + startupExePath_ + L"\" --wait-pid " +
+                           std::to_wstring(GetCurrentProcessId());
+    if (openSettingsAfterRestart) {
+        cmdLine += L" --settings";
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring workDir = std::filesystem::path(startupExePath_).parent_path().wstring();
+    if (!CreateProcessW(startupExePath_.c_str(),
+                        cmdLine.data(),
+                        nullptr,
+                        nullptr,
+                        FALSE,
+                        0,
+                        nullptr,
+                        workDir.empty() ? nullptr : workDir.c_str(),
+                        &si,
+                        &pi)) {
+        handingOverToNewExe_ = false;
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    RemoveTrayIcon();
+    if (hwnd_ && IsWindow(hwnd_)) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+    PostQuitMessage(0);
+    return true;
+}
+
 void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
+    if (HandoverIfExecutableReplaced(false)) return;
     CancelActiveSelection();
 
     if (cmd == Command::Translate && IsExternalWindow(fgWnd)) {
@@ -516,6 +619,7 @@ void ResidentApp::DispatchCommandToFrontend(Command cmd, POINT anchor, std::opti
 }
 
 void ResidentApp::OpenSettings(std::optional<int> jumpSection) {
+    if (HandoverIfExecutableReplaced(true)) return;
     PopupMenu::DismissActive();
     CancelActiveSelection();
 
@@ -553,6 +657,7 @@ void ResidentApp::PrewarmFrontendIfStandardMode() {
 }
 
 std::shared_ptr<WindowSession> ResidentApp::EnsureFrontendSession() {
+    if (HandoverIfExecutableReplaced(false)) return nullptr;
     if (frontendSession_ && !frontendSession_->IsClosed() &&
         frontendProcess_.IsValid() &&
         WaitForSingleObject(frontendProcess_.Get(), 0) == WAIT_TIMEOUT) {

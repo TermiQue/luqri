@@ -1034,7 +1034,11 @@ void TranslationWindow::RefreshPreferences() {
     StopSpeech();
     SyncCardsWithPreferences(false);
     if (IsVisible()) {
-        RecalculateLayoutAndResize();
+        if (!loadingInput_ && hasSourceText_) {
+            SubmitTranslation();
+        } else {
+            RecalculateLayoutAndResize();
+        }
     }
 }
 

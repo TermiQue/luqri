@@ -68,6 +68,7 @@ private:
     std::shared_ptr<WindowSession> EnsureFrontendSession();
     void PrewarmFrontendIfStandardMode();
     void CloseFrontendSession(bool sendQuit) noexcept;
+    bool HandoverIfExecutableReplaced(bool openSettingsAfterRestart) noexcept;
 
     void OnFrontendMessageFromWorker(const std::shared_ptr<WindowSession>& session, WindowMessage msg);
     void OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSession>& session, const WindowMessage& msg);
@@ -134,7 +135,12 @@ private:
     std::string lastNotifiedVersion_;
     bool pendingImmediateApply_ = false;
     bool applyingHotUpdate_ = false;
+    bool handingOverToNewExe_ = false;
     bool silentApplyTimerRunning_ = false;
+
+    std::wstring startupExePath_;
+    uint64_t startupExeWriteTime_ = 0;
+    uint64_t startupExeSize_ = 0;
 
     std::mutex workersMutex_;
     std::condition_variable workersCv_;

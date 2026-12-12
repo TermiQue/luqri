@@ -7,6 +7,87 @@
 #include <cwchar>
 #include <shellapi.h>
 
+namespace {
+
+std::wstring QueryProcessKernelImagePath(HANDLE process) {
+    if (!process) return {};
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD size = static_cast<DWORD>(buf.size());
+        if (QueryFullProcessImageNameW(process, 0, buf.data(), &size)) {
+            buf.resize(size);
+            return buf;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool StatExeSignature(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept {
+    outWriteTime = 0;
+    outSize = 0;
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
+bool TryRetireOutdatedResidentInstance() noexcept {
+    HWND existingHost = FindWindowW(L"Luqri.ResidentHostWindow", L"LuqriResidentHost");
+    if (!existingHost || !IsWindow(existingHost)) return false;
+
+    DWORD existingPid = 0;
+    GetWindowThreadProcessId(existingHost, &existingPid);
+    if (existingPid == 0 || existingPid == GetCurrentProcessId()) return false;
+
+    luqri::UniqueHandle existingProc(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, existingPid));
+    if (!existingProc.IsValid()) {
+        existingProc.Reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, existingPid));
+    }
+
+    std::wstring existingImg = QueryProcessKernelImagePath(existingProc.Get());
+    std::wstring selfImg = QueryProcessKernelImagePath(GetCurrentProcess());
+    if (selfImg.empty()) return false;
+
+    uint64_t existWt = 0, existSz = 0;
+    uint64_t selfWt = 0, selfSz = 0;
+    bool existStat = StatExeSignature(existingImg, existWt, existSz);
+    bool selfStat = StatExeSignature(selfImg, selfWt, selfSz);
+
+    bool sameBinary = !existingImg.empty() &&
+                      (_wcsicmp(existingImg.c_str(), selfImg.c_str()) == 0) &&
+                      existStat && selfStat &&
+                      existWt == selfWt && existSz == selfSz;
+    if (sameBinary) {
+        return false;
+    }
+
+    // Existing resident process is an older/replaced binary (e.g. renamed .old/.prev or another folder):
+    // ask it to exit gracefully so resident and frontend sessions never run mismatched versions.
+    PostMessageW(existingHost, WM_CLOSE, 0, 0);
+
+    DWORD accessCheck = WaitForSingleObject(existingProc.Get(), 0);
+    if (existingProc.IsValid() && accessCheck != WAIT_FAILED) {
+        WaitForSingleObject(existingProc.Get(), 5000);
+    } else {
+        for (int i = 0; i < 100 && IsWindow(existingHost); ++i) {
+            Sleep(50);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -54,8 +135,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring mutexName = L"Local\\Luqri.Windows";
     std::wstring eventName = L"Local\\Luqri.Windows.Settings";
     wchar_t testInstanceId[128]{};
+    bool hasTestInstanceOverride = false;
     if (DWORD tLen = GetEnvironmentVariableW(L"LUQRI_TEST_INSTANCE_ID", testInstanceId, 128);
         tLen > 0 && tLen < 128) {
+        hasTestInstanceOverride = true;
         mutexName += L".";
         mutexName.append(testInstanceId, tLen);
         eventName += L".";
@@ -75,6 +158,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (attempt + 1 < maxAttempts) {
             instanceMutex.Reset();
             Sleep(80);
+        }
+    }
+
+    if (instanceMutex.IsValid() && mutexErr == ERROR_ALREADY_EXISTS && !hasTestInstanceOverride) {
+        instanceMutex.Reset();
+        if (TryRetireOutdatedResidentInstance()) {
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                instanceMutex.Reset(CreateMutexW(nullptr, FALSE, mutexName.c_str()));
+                mutexErr = GetLastError();
+                if (instanceMutex.IsValid() && mutexErr != ERROR_ALREADY_EXISTS) {
+                    if (!isStartup) {
+                        openSettings = true;
+                    }
+                    break;
+                }
+                instanceMutex.Reset();
+                Sleep(60);
+            }
         }
     }
 

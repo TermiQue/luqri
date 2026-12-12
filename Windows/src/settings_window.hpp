@@ -136,6 +136,7 @@ private:
 
     // Supplier inline editor
     void SyncCurrentDraft();
+    void CommitOrSyncExpandedDraft();
     void ToggleExpandSupplier(const std::string& supplierId);
     void LoadEditorForSupplier(const SupplierConfig& sup);
     bool CanSaveExpandedSupplier(const SupplierConfig& sup) const;
