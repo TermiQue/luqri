@@ -384,6 +384,7 @@ void TranslationWindow::ClearCardResults() {
         card.textLayout.Reset();
         card.textHeightDip = 0.0f;
         card.innerScrollY = 0.0f;
+        card.innerScroller.Reset(0.0f);
         card.innerScrollbarUntilTick = 0;
         card.selAnchor = card.selCaret = 0;
     }
@@ -528,6 +529,7 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
                     card.textLayout.Reset();
                     card.textHeightDip = 20.0f;
                     card.innerScrollY = 0.0f;
+                    card.innerScroller.Reset(0.0f);
                     card.textViewportBounds = D2D1::RectF(left + 10.0f, contentTop,
                                                           right - 10.0f, contentTop + 20.0f);
                     bodyH = 9.0f + 20.0f + 8.0f;
@@ -540,7 +542,8 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
                     card.textHeightDip = std::max(20.0f, std::ceil(m.height));
                     float viewH = std::min(card.textHeightDip, perCardResultMaxH);
                     float maxInnerScroll = std::max(0.0f, card.textHeightDip - viewH);
-                    card.innerScrollY = std::clamp(card.innerScrollY, 0.0f, maxInnerScroll);
+                    card.innerScroller.Clamp(maxInnerScroll);
+                    card.innerScrollY = card.innerScroller.current;
 
                     card.textViewportBounds = D2D1::RectF(left + 10.0f, contentTop,
                                                           right - 10.0f, contentTop + viewH);
@@ -576,7 +579,8 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
     }
 
     float maxScroll = std::max(0.0f, resultsContentHeight_ - desiredResultsViewportH);
-    resultsScrollY_ = std::clamp(resultsScrollY_, 0.0f, maxScroll);
+    resultsScroller_.Clamp(maxScroll);
+    resultsScrollY_ = resultsScroller_.current;
 
     float totalHeightDip = baseHeightWithoutResults + desiredResultsViewportH;
 
@@ -754,6 +758,7 @@ void TranslationWindow::PresentText(std::string_view initialText, bool autoTrans
     emptyClipboardHint_ = false;
     noticeText_.clear();
     resultsScrollY_ = 0.0f;
+    resultsScroller_.Reset(0.0f);
 
     SyncCardsWithPreferences(true);
     ClearCardResults();
@@ -817,6 +822,7 @@ void TranslationWindow::PresentError(std::string_view errorText, std::optional<P
     emptyClipboardHint_ = false;
     noticeText_.clear();
     resultsScrollY_ = 0.0f;
+    resultsScroller_.Reset(0.0f);
 
     SyncCardsWithPreferences(true);
     ClearCardResults();
@@ -860,6 +866,7 @@ int TranslationWindow::BeginLoadingInput(std::optional<POINT> anchorPt) {
     emptyClipboardHint_ = false;
     noticeText_.clear();
     resultsScrollY_ = 0.0f;
+    resultsScroller_.Reset(0.0f);
 
     SyncCardsWithPreferences(true);
     ClearCardResults();
@@ -922,6 +929,7 @@ void TranslationWindow::Dismiss() {
     emptyClipboardHint_ = false;
     noticeText_.clear();
     resultsScrollY_ = 0.0f;
+    resultsScroller_.Reset(0.0f);
     tooltip_.Hide();
 
     if (!hwnd_ || !IsWindow(hwnd_)) return;
@@ -941,6 +949,7 @@ void TranslationWindow::Dismiss() {
         if (timerRunning_) {
             KillTimer(hwnd_, kTimerAnimId);
             timerRunning_ = false;
+            timerIntervalMs_ = 0;
         }
         SetWindowCloaked(hwnd_, true);
         if (richEdit_ && IsWindow(richEdit_)) {
@@ -974,6 +983,7 @@ void TranslationWindow::Destroy() noexcept {
         if (timerRunning_) {
             KillTimer(hwnd_, kTimerAnimId);
             timerRunning_ = false;
+            timerIntervalMs_ = 0;
         }
         if (speechPollTimerRunning_) {
             KillTimer(hwnd_, kTimerSpeechPollId);
@@ -1358,26 +1368,48 @@ void TranslationWindow::UpdateAnimationTimer() {
     uint64_t now = TickMs();
     bool anyCardLoading = false;
     bool anyInnerScrollbar = false;
+    bool anyInnerScrolling = false;
     for (const auto& c : cards_) {
         if (c.status == CardStatus::Translating) anyCardLoading = true;
         if (now < c.innerScrollbarUntilTick) anyInnerScrollbar = true;
+        if (c.innerScroller.animating) anyInnerScrolling = true;
     }
+    bool needScrollAnim = resultsScroller_.animating || anyInnerScrolling;
     bool needScrollbarFade = (now < scrollbarVisibleUntilTick_) || anyInnerScrollbar;
     bool needSweep = (loadingInput_ || anyCardLoading) && IsClientAnimationEnabled();
 
-    bool needTimer = IsVisible() && (needSweep || needScrollbarFade);
+    bool needTimer = IsVisible() && (needScrollAnim || needSweep || needScrollbarFade);
+    UINT desiredInterval = needScrollAnim ? 10u : 16u;
 
-    if (needTimer && !timerRunning_) {
-        SetTimer(hwnd_, kTimerAnimId, 16, nullptr);
+    if (needTimer && (!timerRunning_ || timerIntervalMs_ != desiredInterval)) {
+        SetTimer(hwnd_, kTimerAnimId, desiredInterval, nullptr);
         timerRunning_ = true;
+        timerIntervalMs_ = desiredInterval;
     } else if (!needTimer && timerRunning_) {
         KillTimer(hwnd_, kTimerAnimId);
         timerRunning_ = false;
+        timerIntervalMs_ = 0;
     }
 }
 
 void TranslationWindow::Render() {
     if (!hwnd_ || !renderer_.BeginDraw()) return;
+
+    if (!renderer_.IsDrawingToDC()) {
+        double nowSec = HighResTimeSeconds();
+        float outerViewH = std::max(0.0f, resultsViewport_.bottom - resultsViewport_.top);
+        float maxOuterScroll = std::max(0.0f, resultsContentHeight_ - outerViewH);
+        if (resultsScroller_.Step(nowSec, maxOuterScroll)) {
+            resultsScrollY_ = resultsScroller_.current;
+        }
+        for (auto& c : cards_) {
+            float innerViewH = std::max(0.0f, c.textViewportBounds.bottom - c.textViewportBounds.top);
+            float maxInner = std::max(0.0f, c.textHeightDip - innerViewH);
+            if (c.innerScroller.Step(nowSec, maxInner)) {
+                c.innerScrollY = c.innerScroller.current;
+            }
+        }
+    }
 
     uint64_t now = TickMs();
     bool animEnabled = IsClientAnimationEnabled();
@@ -1942,8 +1974,6 @@ void TranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
 }
 
 bool TranslationWindow::OnMouseWheel(int delta, float dipX, float dipY) {
-    float step = -static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * 44.0f;
-
     // 1. Scroll hovered card's inner text viewport first; chain to outer scroll at top/bottom boundary.
     if (!cards_.empty() && ContainsPoint(resultsViewport_, dipX, dipY)) {
         float offsetY = resultsViewport_.top - resultsScrollY_;
@@ -1955,11 +1985,12 @@ bool TranslationWindow::OnMouseWheel(int delta, float dipX, float dipY) {
             float viewH = card.textViewportBounds.bottom - card.textViewportBounds.top;
             float maxInner = std::max(0.0f, card.textHeightDip - viewH);
             if (maxInner > 0.5f) {
-                bool canScrollInner = (delta > 0) ? (card.innerScrollY > 0.1f)
-                                                  : (card.innerScrollY < maxInner - 0.1f);
-                if (canScrollInner) {
-                    card.innerScrollY = std::clamp(card.innerScrollY + step, 0.0f, maxInner);
-                    card.innerScrollbarUntilTick = TickMs() + 820;
+                float basisY = card.innerScroller.animating ? card.innerScroller.target : card.innerScrollY;
+                bool canScrollInner = (delta > 0) ? (basisY > 0.1f)
+                                                  : (basisY < maxInner - 0.1f);
+                if (canScrollInner && card.innerScroller.OnWheel(delta, 24.0f, viewH, maxInner)) {
+                    card.innerScrollY = card.innerScroller.current;
+                    card.innerScrollbarUntilTick = TickMs() + 860;
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     UpdateAnimationTimer();
                     return true;
@@ -1974,15 +2005,26 @@ bool TranslationWindow::OnMouseWheel(int delta, float dipX, float dipY) {
     if (resultsContentHeight_ <= viewH + 1.0f) return false;
 
     float maxScroll = std::max(0.0f, resultsContentHeight_ - viewH);
-    float next = std::clamp(resultsScrollY_ + step, 0.0f, maxScroll);
-    if (std::fabs(next - resultsScrollY_) > 0.1f) {
-        resultsScrollY_ = next;
-        scrollbarVisibleUntilTick_ = TickMs() + 820;
+    if (resultsScroller_.OnWheel(delta, 26.0f, viewH, maxScroll)) {
+        resultsScrollY_ = resultsScroller_.current;
+        scrollbarVisibleUntilTick_ = TickMs() + 860;
+        RefreshHoverAtCursor();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateAnimationTimer();
         return true;
     }
     return false;
+}
+
+void TranslationWindow::RefreshHoverAtCursor() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt) || !ScreenToClient(hwnd_, &pt)) return;
+    RECT cli{};
+    GetClientRect(hwnd_, &cli);
+    if (!PtInRect(&cli, pt)) return;
+    float scale = GetWindowDpiScale(hwnd_);
+    UpdateHover(static_cast<float>(pt.x) / scale, static_cast<float>(pt.y) / scale);
 }
 
 bool TranslationWindow::HandleKeyShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
@@ -2045,8 +2087,12 @@ LRESULT CALLBACK TranslationWindow::RichEditSubclassProc(
 
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if (!CanRichEditScrollVertically(hwnd, delta) && self->hwnd_) {
-                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            POINT ptScreen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT richScreenRc{};
+            GetWindowRect(hwnd, &richScreenRc);
+            bool cursorInRich = PtInRect(&richScreenRc, ptScreen) != FALSE;
+            if ((!cursorInRich || !CanRichEditScrollVertically(hwnd, delta)) && self->hwnd_) {
+                POINT pt = ptScreen;
                 ScreenToClient(self->hwnd_, &pt);
                 float scale = GetWindowDpiScale(self->hwnd_);
                 if (self->OnMouseWheel(delta, static_cast<float>(pt.x) / scale,
@@ -2232,6 +2278,21 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
 
         case WM_TIMER:
             if (wParam == kTimerAnimId) {
+                double nowSec = HighResTimeSeconds();
+                float outerViewH = std::max(0.0f, self->resultsViewport_.bottom - self->resultsViewport_.top);
+                float maxOuterScroll = std::max(0.0f, self->resultsContentHeight_ - outerViewH);
+                bool outerMoved = self->resultsScroller_.Step(nowSec, maxOuterScroll);
+                if (outerMoved) {
+                    self->resultsScrollY_ = self->resultsScroller_.current;
+                    self->RefreshHoverAtCursor();
+                }
+                for (auto& c : self->cards_) {
+                    float innerViewH = std::max(0.0f, c.textViewportBounds.bottom - c.textViewportBounds.top);
+                    float maxInner = std::max(0.0f, c.textHeightDip - innerViewH);
+                    if (c.innerScroller.Step(nowSec, maxInner)) {
+                        c.innerScrollY = c.innerScroller.current;
+                    }
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 self->UpdateAnimationTimer();
                 return 0;
@@ -2354,6 +2415,7 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     if (card.supplier.id == payload->supplierId) {
                         card.copied = false;
                         card.innerScrollY = 0.0f;
+                        card.innerScroller.Reset(0.0f);
                         card.selAnchor = card.selCaret = 0;
                         card.targetLangCode = std::move(payload->targetLangCode);
                         if (!payload->translatedText.empty()) {

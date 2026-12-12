@@ -163,6 +163,7 @@ private:
     // Mouse / Keyboard handlers
     int HitTestRegion(float dipX, float dipY) const;
     void UpdateHover(float dipX, float dipY);
+    void RefreshHoverAtCursor();
     void OnLeftButtonDown(float dipX, float dipY, bool shiftHeld, bool doubleClick);
     void OnMouseMove(float dipX, float dipY, bool leftDown);
     void OnLeftButtonUp(float dipX, float dipY);
@@ -193,10 +194,7 @@ private:
     std::array<float, static_cast<size_t>(Section::Count)> sectionTopY_{};
     float contentHeight_ = 0.0f;
     float scrollOffset_ = 0.0f;
-    bool scrollAnimating_ = false;
-    float scrollAnimStart_ = 0.0f;
-    float scrollAnimTarget_ = 0.0f;
-    uint64_t scrollAnimBeginTick_ = 0;
+    SmoothScroller scroller_;
     uint64_t scrollbarVisibleUntilTick_ = 0;
     bool draggingScrollbar_ = false;
     float scrollbarDragGrabY_ = 0.0f;
@@ -236,6 +234,7 @@ private:
     int hoveredHit_ = -1;
     int pressedHit_ = -1;
     bool timerRunning_ = false;
+    UINT timerIntervalMs_ = 0;
 };
 
 } // namespace luqri

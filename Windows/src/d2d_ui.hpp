@@ -62,6 +62,36 @@ void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
 bool IsWindowCloaked(HWND hwnd) noexcept;
 bool IsWindows11OrGreater() noexcept;
 bool IsClientAnimationEnabled() noexcept;
+double HighResTimeSeconds() noexcept;
+float SystemWheelScrollLines() noexcept;
+
+struct SmoothScroller {
+    float current = 0.0f;
+    float target = 0.0f;
+    bool animating = false;
+    float decayRate = 23.0f;
+    double lastTime = 0.0;
+
+    void Reset(float pos = 0.0f) noexcept {
+        current = target = pos;
+        animating = false;
+        lastTime = 0.0;
+    }
+
+    void Clamp(float maxScroll) noexcept {
+        float hi = std::max(0.0f, maxScroll);
+        current = std::clamp(current, 0.0f, hi);
+        target = std::clamp(target, 0.0f, hi);
+        if (std::fabs(target - current) <= 0.2f) {
+            current = target;
+            animating = false;
+        }
+    }
+
+    bool OnWheel(int wheelDelta, float lineDip, float viewHeightDip, float maxScroll) noexcept;
+    void ScrollTo(float dest, float maxScroll, bool animate) noexcept;
+    bool Step(double nowSeconds, float maxScroll) noexcept;
+};
 
 bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept;
 bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept;

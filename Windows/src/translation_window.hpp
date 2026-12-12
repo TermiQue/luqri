@@ -71,6 +71,7 @@ private:
         ComPtr<IDWriteTextLayout> textLayout;
         float textHeightDip = 0.0f;
         float innerScrollY = 0.0f;
+        SmoothScroller innerScroller;
         uint64_t innerScrollbarUntilTick = 0;
         size_t selAnchor = 0;
         size_t selCaret = 0;
@@ -119,6 +120,7 @@ private:
     void Render();
     void UpdateAnimationTimer();
     void UpdateHover(float dipX, float dipY);
+    void RefreshHoverAtCursor();
     void OnLeftButtonDown(float dipX, float dipY, bool shiftHeld, bool doubleClick);
     void OnMouseMove(float dipX, float dipY, bool leftDown);
     void OnLeftButtonUp(float dipX, float dipY);
@@ -194,6 +196,7 @@ private:
     D2D1_RECT_F resultsViewport_{};
     float resultsContentHeight_ = 0.0f;
     float resultsScrollY_ = 0.0f;
+    SmoothScroller resultsScroller_;
     uint64_t scrollbarVisibleUntilTick_ = 0;
 
     enum class HitZone : int {
@@ -219,6 +222,7 @@ private:
     int pressedCardIndex_ = -1;
     int selectingCardIndex_ = -1;
     bool timerRunning_ = false;
+    UINT timerIntervalMs_ = 0;
     bool speechPollTimerRunning_ = false;
 
     // Offline SAPI5 voice state

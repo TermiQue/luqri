@@ -292,6 +292,7 @@ void SettingsWindow::Dismiss() {
     if (timerRunning_) {
         KillTimer(hwnd_, kTimerUiAnim);
         timerRunning_ = false;
+        timerIntervalMs_ = 0;
     }
     ShowWindow(hwnd_, SW_HIDE);
     PostMessageW(hwnd_, WM_APP_DESTROY_SELF, 0, 0);
@@ -309,6 +310,7 @@ void SettingsWindow::Destroy() noexcept {
         if (timerRunning_) {
             KillTimer(hwnd_, kTimerUiAnim);
             timerRunning_ = false;
+            timerIntervalMs_ = 0;
         }
         KillTimer(hwnd_, kTimerShortcutCommit);
         renderer_.Detach();
@@ -1349,6 +1351,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     float viewH = std::max(1.0f, H - kCaptionHeightDip);
     float maxScroll = std::max(0.0f, contentHeight_ - viewH);
     scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll);
+    if (!draggingScrollbar_) {
+        scroller_.Clamp(maxScroll);
+    }
 
     if (paint) {
         // Instant 0ms left-side popover when hovering any Cloud Usage Ring (matching original Windows & macOS)
@@ -1433,6 +1438,14 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
 void SettingsWindow::Render() {
     if (!hwnd_ || !renderer_.BeginDraw()) return;
+    if (!renderer_.IsDrawingToDC() && !draggingScrollbar_) {
+        float viewH = std::max(1.0f, winHeightDip_ - kCaptionHeightDip);
+        float maxScroll = std::max(0.0f, contentHeight_ - viewH);
+        if (scroller_.Step(HighResTimeSeconds(), maxScroll)) {
+            scrollOffset_ = scroller_.current;
+            UpdateActiveSectionFromScroll();
+        }
+    }
     LayoutOrPaint(true);
     if (!renderer_.EndDraw()) {
         renderer_.Attach(hwnd_, true);
@@ -1445,14 +1458,18 @@ void SettingsWindow::UpdateAnimationTimer() {
     uint64_t now = TickMs();
     bool needCaret = (focusedField_ >= 0 && focusedField_ < editorFieldCount_);
     bool needScrollbar = (now < scrollbarVisibleUntilTick_);
-    bool need = IsVisible() && (scrollAnimating_ || needCaret || needScrollbar);
+    bool needScrollAnim = scroller_.animating;
+    bool need = IsVisible() && (needScrollAnim || needCaret || needScrollbar);
+    UINT desiredInterval = needScrollAnim ? 10u : 16u;
 
-    if (need && !timerRunning_) {
-        SetTimer(hwnd_, kTimerUiAnim, 16, nullptr);
+    if (need && (!timerRunning_ || timerIntervalMs_ != desiredInterval)) {
+        SetTimer(hwnd_, kTimerUiAnim, desiredInterval, nullptr);
         timerRunning_ = true;
+        timerIntervalMs_ = desiredInterval;
     } else if (!need && timerRunning_) {
         KillTimer(hwnd_, kTimerUiAnim);
         timerRunning_ = false;
+        timerIntervalMs_ = 0;
     }
 }
 
@@ -1465,21 +1482,13 @@ void SettingsWindow::ScrollToSection(Section sec, bool animate) {
 void SettingsWindow::ScrollToOffset(float targetY, bool animate) {
     float viewH = std::max(1.0f, winHeightDip_ - kCaptionHeightDip);
     float maxScroll = std::max(0.0f, contentHeight_ - viewH);
-    targetY = std::clamp(targetY, 0.0f, maxScroll);
-
-    if (!animate || !IsClientAnimationEnabled() || std::fabs(targetY - scrollOffset_) < 1.5f) {
-        scrollOffset_ = targetY;
-        scrollAnimating_ = false;
-        UpdateActiveSectionFromScroll();
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
+    scroller_.ScrollTo(targetY, maxScroll, animate);
+    scrollOffset_ = scroller_.current;
+    UpdateActiveSectionFromScroll();
+    if (scroller_.animating) {
+        scrollbarVisibleUntilTick_ = TickMs() + 900;
     }
-
-    scrollAnimStart_ = scrollOffset_;
-    scrollAnimTarget_ = targetY;
-    scrollAnimBeginTick_ = TickMs();
-    scrollAnimating_ = true;
-    scrollbarVisibleUntilTick_ = TickMs() + 900;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
     UpdateAnimationTimer();
 }
 
@@ -2528,13 +2537,24 @@ void SettingsWindow::UpdateHover(float dipX, float dipY) {
     }
 }
 
+void SettingsWindow::RefreshHoverAtCursor() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt) || !ScreenToClient(hwnd_, &pt)) return;
+    RECT cli{};
+    GetClientRect(hwnd_, &cli);
+    if (!PtInRect(&cli, pt)) return;
+    float scale = GetWindowDpiScale(hwnd_);
+    UpdateHover(static_cast<float>(pt.x) / scale, static_cast<float>(pt.y) / scale);
+}
+
 void SettingsWindow::OnLeftButtonDown(float dipX, float dipY, bool shiftHeld, bool doubleClick) {
     float viewH = std::max(1.0f, winHeightDip_ - kCaptionHeightDip);
     if (dipX >= winWidthDip_ - 13.0f && dipY >= kCaptionHeightDip && contentHeight_ > viewH + 1.0f) {
         draggingScrollbar_ = true;
         scrollbarDragGrabY_ = dipY;
         scrollbarDragStartOffset_ = scrollOffset_;
-        scrollAnimating_ = false;
+        scroller_.Reset(scrollOffset_);
         SetCapture(hwnd_);
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -2588,6 +2608,7 @@ void SettingsWindow::OnMouseMove(float dipX, float dipY, bool leftDown) {
         float trackTravel = std::max(1.0f, viewH - 8.0f - thumbH);
         float deltaScroll = ((dipY - scrollbarDragGrabY_) / trackTravel) * maxScroll;
         scrollOffset_ = std::clamp(scrollbarDragStartOffset_ + deltaScroll, 0.0f, maxScroll);
+        scroller_.Reset(scrollOffset_);
         scrollbarVisibleUntilTick_ = TickMs() + 1000;
         UpdateActiveSectionFromScroll();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2832,13 +2853,11 @@ void SettingsWindow::OnMouseWheel(int delta) {
     float maxScroll = std::max(0.0f, contentHeight_ - viewH);
     if (maxScroll <= 0.5f) return;
 
-    scrollAnimating_ = false;
-    float step = -static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * 56.0f;
-    float next = std::clamp(scrollOffset_ + step, 0.0f, maxScroll);
-    if (std::fabs(next - scrollOffset_) > 0.1f) {
-        scrollOffset_ = next;
+    if (scroller_.OnWheel(delta, 30.0f, viewH, maxScroll)) {
+        scrollOffset_ = scroller_.current;
         scrollbarVisibleUntilTick_ = TickMs() + 1000;
         UpdateActiveSectionFromScroll();
+        RefreshHoverAtCursor();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateAnimationTimer();
     }
@@ -3022,16 +3041,13 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_TIMER: {
             if (wParam == kTimerUiAnim) {
-                if (self->scrollAnimating_) {
-                    uint64_t elapsed = TickMs() - self->scrollAnimBeginTick_;
-                    float t = std::clamp(static_cast<float>(elapsed) / 170.0f, 0.0f, 1.0f);
-                    float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-                    self->scrollOffset_ = self->scrollAnimStart_ +
-                                          (self->scrollAnimTarget_ - self->scrollAnimStart_) * eased;
-                    if (t >= 1.0f) {
-                        self->scrollOffset_ = self->scrollAnimTarget_;
-                        self->scrollAnimating_ = false;
+                if (!self->draggingScrollbar_) {
+                    float viewH = std::max(1.0f, self->winHeightDip_ - kCaptionHeightDip);
+                    float maxScroll = std::max(0.0f, self->contentHeight_ - viewH);
+                    if (self->scroller_.Step(HighResTimeSeconds(), maxScroll)) {
+                        self->scrollOffset_ = self->scroller_.current;
                         self->UpdateActiveSectionFromScroll();
+                        self->RefreshHoverAtCursor();
                     }
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);

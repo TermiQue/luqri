@@ -187,6 +187,104 @@ bool IsClientAnimationEnabled() noexcept {
     return true;
 }
 
+double HighResTimeSeconds() noexcept {
+    static const double invFreq = []() noexcept -> double {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return 1.0 / static_cast<double>(freq.QuadPart);
+        }
+        return 0.0;
+    }();
+    if (invFreq > 0.0) {
+        LARGE_INTEGER counter{};
+        QueryPerformanceCounter(&counter);
+        return static_cast<double>(counter.QuadPart) * invFreq;
+    }
+    return static_cast<double>(GetTickCount64()) * 0.001;
+}
+
+float SystemWheelScrollLines() noexcept {
+    UINT lines = 3;
+    if (SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) {
+        if (lines == WHEEL_PAGESCROLL) return 0.0f;
+        if (lines == 0) return 1.0f;
+        return static_cast<float>(std::clamp<UINT>(lines, 1u, 12u));
+    }
+    return 3.0f;
+}
+
+bool SmoothScroller::OnWheel(int wheelDelta, float lineDip, float viewHeightDip, float maxScroll) noexcept {
+    float hi = std::max(0.0f, maxScroll);
+    if (hi <= 0.2f || wheelDelta == 0) return false;
+
+    float lines = SystemWheelScrollLines();
+    float notchDip = (lines <= 0.0f)
+                         ? std::max(lineDip * 3.0f, viewHeightDip * 0.85f)
+                         : (lines * lineDip);
+    float step = -static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA) * notchDip;
+
+    if (!IsClientAnimationEnabled()) {
+        float next = std::clamp(current + step, 0.0f, hi);
+        bool changed = std::fabs(next - current) > 0.05f;
+        Reset(next);
+        return changed;
+    }
+
+    bool fineTouchpad = (std::abs(wheelDelta) < WHEEL_DELTA) && ((wheelDelta % WHEEL_DELTA) != 0);
+    float base = animating ? target : current;
+    if ((step > 0.0f && target < current - 0.5f) || (step < 0.0f && target > current + 0.5f)) {
+        base = current;
+    }
+
+    float nextTarget = std::clamp(base + step, 0.0f, hi);
+    if (std::fabs(nextTarget - current) <= 0.05f && std::fabs(nextTarget - target) <= 0.05f) {
+        return false;
+    }
+
+    target = nextTarget;
+    decayRate = fineTouchpad ? 42.0f : 23.0f;
+    float initialKick = fineTouchpad ? 0.55f : 0.18f;
+    current = std::clamp(current + (target - current) * initialKick, 0.0f, hi);
+    lastTime = HighResTimeSeconds();
+    animating = (std::fabs(target - current) > 0.2f);
+    if (!animating) {
+        current = target;
+    }
+    return true;
+}
+
+void SmoothScroller::ScrollTo(float dest, float maxScroll, bool animate) noexcept {
+    float hi = std::max(0.0f, maxScroll);
+    float clamped = std::clamp(dest, 0.0f, hi);
+    if (!animate || !IsClientAnimationEnabled() || std::fabs(clamped - current) <= 1.0f) {
+        Reset(clamped);
+        return;
+    }
+    target = clamped;
+    decayRate = 19.0f;
+    lastTime = HighResTimeSeconds();
+    animating = true;
+}
+
+bool SmoothScroller::Step(double nowSeconds, float maxScroll) noexcept {
+    Clamp(maxScroll);
+    if (!animating) return false;
+
+    double dt = (lastTime > 0.0 && nowSeconds > lastTime) ? (nowSeconds - lastTime) : 0.0;
+    lastTime = nowSeconds;
+    if (dt <= 0.00005) return false;
+    dt = std::min(dt, 0.05);
+
+    float factor = 1.0f - std::exp(-decayRate * static_cast<float>(dt));
+    float prev = current;
+    current = std::clamp(current + (target - current) * factor, 0.0f, std::max(0.0f, maxScroll));
+    if (std::fabs(target - current) <= 0.2f) {
+        current = target;
+        animating = false;
+    }
+    return std::fabs(current - prev) > 0.02f;
+}
+
 namespace {
 
 void ResetDwmBackdrop(HWND hwnd) noexcept {
@@ -1150,6 +1248,7 @@ void D2DTextField::UpdateImeWindow(HWND hwnd, float dpiScale) const noexcept {
 namespace {
 
 constexpr const wchar_t* kPopupClass = L"Luqri.PopupMenuWindow";
+constexpr UINT_PTR kPopupScrollTimerId = 2;
 
 struct PopupState {
     HWND hwnd = nullptr;
@@ -1165,6 +1264,8 @@ struct PopupState {
     float heightDip = 100.0f;
     float maxBadgeWidthDip = 0.0f;
     float scrollY = 0.0f;
+    SmoothScroller scroller;
+    bool scrollTimerRunning = false;
     int hoveredIndex = -1;
     std::function<void(int)> onChosen;
     std::function<void()> onDismissed;
@@ -1197,10 +1298,41 @@ void ClosePopupInternal(PopupState* st, std::optional<int> chosenId) {
     else if (dismissCb) dismissCb();
 }
 
+void UpdatePopupHoverAtCursor(PopupState* st) noexcept {
+    if (!st || !st->hwnd) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt) || !ScreenToClient(st->hwnd, &pt)) return;
+    RECT cli{};
+    GetClientRect(st->hwnd, &cli);
+    if (!PtInRect(&cli, pt)) return;
+
+    float scale = st->renderer.DpiScale();
+    float y = static_cast<float>(pt.y) / scale - 4.0f + st->scrollY;
+    int hit = -1;
+    for (size_t i = 0; i < st->items.size(); ++i) {
+        if (y >= st->itemTops[i] && y < st->itemTops[i] + st->itemHeights[i]) {
+            if (!st->items[i].isSeparator && st->items[i].enabled) {
+                hit = static_cast<int>(i);
+            }
+            break;
+        }
+    }
+    st->hoveredIndex = hit;
+}
+
 void PaintPopup(PopupState* st) {
     if (!st || !st->hwnd || !st->renderer.BeginDraw()) return;
     auto& r = st->renderer;
     const auto& p = st->palette;
+
+    if (!r.IsDrawingToDC()) {
+        float viewH = std::max(1.0f, st->heightDip - 8.0f);
+        float maxScroll = std::max(0.0f, st->contentHeight - viewH);
+        if (st->scroller.Step(HighResTimeSeconds(), maxScroll)) {
+            st->scrollY = st->scroller.current;
+            UpdatePopupHoverAtCursor(st);
+        }
+    }
 
     D2D1_RECT_F full{0, 0, st->widthDip, st->heightDip};
     r.Clear(p.surface);
@@ -1342,14 +1474,38 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         case WM_MOUSEWHEEL: {
-            float viewH = st->heightDip - 8.0f;
+            float viewH = std::max(1.0f, st->heightDip - 8.0f);
             float maxScroll = std::max(0.0f, st->contentHeight - viewH);
             if (maxScroll > 0.0f) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                st->scrollY = std::clamp(st->scrollY - (delta / 120.0f) * 32.0f, 0.0f, maxScroll);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (st->scroller.OnWheel(delta, 28.0f, viewH, maxScroll)) {
+                    st->scrollY = st->scroller.current;
+                    UpdatePopupHoverAtCursor(st);
+                    if (st->scroller.animating && !st->scrollTimerRunning) {
+                        SetTimer(hwnd, kPopupScrollTimerId, 10, nullptr);
+                        st->scrollTimerRunning = true;
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             return 0;
+        }
+        case WM_TIMER: {
+            if (wParam == kPopupScrollTimerId) {
+                float viewH = std::max(1.0f, st->heightDip - 8.0f);
+                float maxScroll = std::max(0.0f, st->contentHeight - viewH);
+                if (st->scroller.Step(HighResTimeSeconds(), maxScroll)) {
+                    st->scrollY = st->scroller.current;
+                    UpdatePopupHoverAtCursor(st);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (!st->scroller.animating && st->scrollTimerRunning) {
+                    KillTimer(hwnd, kPopupScrollTimerId);
+                    st->scrollTimerRunning = false;
+                }
+                return 0;
+            }
+            break;
         }
         case WM_LBUTTONUP:
         case WM_LBUTTONDOWN: {
@@ -1385,6 +1541,11 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             float viewH = st->heightDip - 8.0f;
                             if (top < st->scrollY) st->scrollY = top;
                             else if (bot > st->scrollY + viewH) st->scrollY = bot - viewH;
+                            st->scroller.Reset(st->scrollY);
+                            if (st->scrollTimerRunning) {
+                                KillTimer(hwnd, kPopupScrollTimerId);
+                                st->scrollTimerRunning = false;
+                            }
                             InvalidateRect(hwnd, nullptr, FALSE);
                             break;
                         }
@@ -1410,6 +1571,10 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             break;
         case WM_NCDESTROY:
+            if (st->scrollTimerRunning) {
+                KillTimer(hwnd, kPopupScrollTimerId);
+                st->scrollTimerRunning = false;
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if (g_activePopup == st) g_activePopup = nullptr;
             delete st;
