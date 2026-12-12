@@ -1,0 +1,122 @@
+# Luqri 自动检查更新与热更新规范（`latest.json`）
+
+本文档定义 Luqri Windows 客户端自动检查更新与热更新所读取的 GitHub Releases 清单文件 `latest.json` 的格式要求、安全校验规则，以及便携版（Portable）与安装版（Setup）的双形态运行机制。
+
+---
+
+## 1. 清单拉取地址
+
+客户端默认通过系统内置 WinHTTP（自动跟随 GitHub 302 CDN 重定向）拉取最新正式版 Release 中的 `latest.json` 资产：
+
+```text
+https://github.com/TermiQue/luqri/releases/latest/download/latest.json
+```
+
+- 每次发布新版本时，将构建生成的 `latest.json`、`Luqri-Portable-{arch}.zip` 与 `Luqri-Setup-{arch}.exe` 一并上传为该 GitHub Release 的附件（Release Assets）即可。
+- 本地联调或自建镜像测试时，可通过环境变量 `LUQRI_UPDATE_URL` 覆盖清单地址（正式环境强制要求 `https://`；仅当 `LUQRI_UPDATE_URL` 显式指向 `http://127.0.0.1` 或 `http://localhost` 时允许回环 HTTP 调试）。
+
+---
+
+## 2. `latest.json` 标准格式示例
+
+文件编码必须为 **UTF-8（无 BOM）**：
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "1.0.3",
+  "tag": "v1.0.3",
+  "publishedAt": "2026-12-12T00:00:00Z",
+  "releaseUrl": "https://github.com/TermiQue/luqri/releases/tag/v1.0.3",
+  "notes": "1. 支持自动检查更新与双形态无感热更新\n2. 支持便携版 data 目录隔离与启动目录 Luqri.lnk 自愈式开机自启\n3. 优化全局滚轮与触控板平滑滚动",
+  "minSupportedVersion": "1.0.0",
+  "windows": {
+    "x64": {
+      "portable": {
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-x64.zip",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "size": 524288
+      },
+      "setup": {
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-x64.exe",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "size": 1482910
+      }
+    },
+    "arm64": {
+      "portable": {
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-arm64.zip",
+        "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "size": 512000
+      },
+      "setup": {
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-arm64.exe",
+        "sha256": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+        "size": 1450000
+      }
+    }
+  }
+}
+```
+
+---
+
+## 3. 字段规范与校验要求
+
+### 3.1 顶层字段
+
+| 字段名 | 类型 | 必填 | 说明与校验规则 |
+| :--- | :--- | :---: | :--- |
+| `schemaVersion` | `integer` | 否 | 清单结构版本号，默认且当前固定为 `1`。若大于客户端已知版本，客户端将安全终止自动热更并引导用户打开 `releaseUrl` 手动下载。 |
+| `version` | `string` | **是** | 最新语义化版本号（SemVer 2.0.0，如 `"1.0.3"` 或 `"1.1.0-beta.1"`，兼容前导 `"v"`）。客户端按 `MAJOR.MINOR.PATCH[-prerelease]` 严格比较，仅当远端版本大于本地编译版本时判定有更新。 |
+| `tag` | `string` | 否 | 对应的 Git 标签名（如 `"v1.0.3"`）。 |
+| `publishedAt` | `string` | 否 | 发布时间（推荐 ISO-8601 UTC 格式，如 `"2026-12-12T00:00:00Z"`）。 |
+| `releaseUrl` | `string` | 否 | 该版本发布详情页地址（必须为 `https://`）。未填写时回退至 `https://github.com/TermiQue/luqri/releases/latest`。 |
+| `notes` | `string` | 否 | 更新说明摘要（支持 `\n` 换行），用于在「设置 → 关于」卡片内展示。 |
+| `minSupportedVersion` | `string` | 否 | 允许直接执行热更新的最低本地版本（SemVer）。若本地版本低于该版本，客户端不会执行自动热更新，而是提示前往发布页下载升级。 |
+| `windows` | `object` | **是** | Windows 平台各处理器架构下的更新包映射对象，支持 `"x64"` 与 `"arm64"`。 |
+
+### 3.2 架构与版本形态对象（`windows.<arch>.<edition>`）
+
+- `<arch>`：客户端在编译期自动匹配 `"x64"` 或 `"arm64"`。
+- `<edition>`：客户端在运行期自动按当前运行形态匹配：
+  - `"portable"`：便携版更新包（支持标准 DEFLATE/STORED `.zip` 压缩包如 `Luqri-Portable-x64.zip`，也兼容直接提供单文件 `Luqri.exe`）。
+  - `"setup"`：安装版更新包（Inno Setup 安装程序，如 `Luqri-Setup-x64.exe`）。
+
+每个形态对象的字段要求如下：
+
+| 字段名 | 类型 | 必填 | 说明与校验规则 |
+| :--- | :--- | :---: | :--- |
+| `url` | `string` | **是** | 更新包直链下载地址，生产环境必须使用 `https://`。 |
+| `sha256` | `string` | **是** | 更新包文件的 **64 位十六进制 SHA-256 摘要**（大小写不敏感，兼容可选 `"sha256:"` 前缀）。客户端使用系统 BCrypt 计算完整下载字节的 SHA-256，校验不一致将立即中止热更新。 |
+| `size` | `integer` | 否 | 更新包精确字节数（`> 0`）。若提供，客户端在计算哈希前先校验字节长度，并在无 `Content-Length` 响应头时用于计算下载进度百分比。 |
+
+---
+
+## 4. 便携版与安装版双形态机制（仿 Everything）
+
+### 4.1 形态判别与数据目录隔离
+- **安装版（Setup）**：由 `Luqri-Setup-{arch}.exe` 安装，程序目录内包含 `.installed` 标记文件（同时兼容检测 `unins000.exe`）。配置文件 `settings.json`、DPAPI 密钥 `*.bin`、额度缓存及临时更新目录均存储在 `%LOCALAPPDATA%\Luqri`。
+- **便携版（Portable）**：解压 `Luqri-Portable-{arch}.zip` 即用，程序目录无 `.installed` 与 `unins000.exe`。所有配置与数据默认隔离存储在程序同级的 `data\` 目录下，整个文件夹可随意移动或拷贝而保持配置完整。
+
+### 4.2 自愈式开机自启（零注册表写入）
+- 两种形态统一通过 COM `IShellLinkW` + `IPersistFile` 在用户启动文件夹（`FOLDERID_Startup\Luqri.lnk`）创建携带 `--startup` 参数的快捷方式，完全不写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表（若检测到旧版本残留的注册表自启项，将在启动时自动迁移为 `.lnk` 并清理注册表项）。
+- 依赖 Windows NTFS 快捷方式分布式链接跟踪（Distributed Link Tracking），即使便携版文件夹被挪动后未曾手动打开便直接重启系统，Windows 仍能自动追踪启动 `Luqri.exe`；程序启动后 `StartupRegistration::ReconcileOnLaunch()` 会按需比对快捷方式目标路径与工作目录，仅在路径变化时静默自愈重写 `Luqri.lnk`。
+
+### 4.3 热更新替换策略
+- **便携版原地原子热替换**：下载并校验 `portable` 包的 `size` 与 `sha256` 后，在内存中零外部依赖解压出 `Luqri.exe`（及 `Lucide-LICENSE.txt`），进一步校验 PE 签名与当前 CPU 架构（`0x8664` / `0xAA64`）；随后利用 Windows 允许在线重命名运行中映像的特性，将当前 `Luqri.exe` 改名为 `Luqri.exe.old`，将新版本原子提升为 `Luqri.exe`（失败自动回滚），拉起新进程 `--startup --wait-pid <oldPid>` 并在旧进程退出后自动清理 `Luqri.exe.old`，全程零黑框闪烁。
+- **安装版静默覆盖升级**：下载并校验 `setup` 安装包的 `size`、`sha256` 与 PE 头后，携带 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR="<当前安装目录>" /LUQRI_HOTUPDATE=1` 参数拉起安装程序并立即退出旧常驻进程，完成文件覆盖、Windows「已安装的应用」版本号同步刷新与后台自动重启。
+
+---
+
+## 5. 一键打包与自动生成 `latest.json`
+
+执行 `Windows\scripts\package-windows.ps1` 会自动编译并生成便携包、安装包以及填好真实 `sha256` 与 `size` 的 `latest.json`（输出至 `Windows\.build\release\`）：
+
+```powershell
+# 同时构建便携版 ZIP、Inno Setup 安装包与 latest.json（附带 .sha256 校验文件）
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -Checksum -Notes "版本更新说明"
+
+# 仅构建便携版 ZIP 与对应的 latest.json（无需本机安装 Inno Setup）
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -PortableOnly -Checksum
+```

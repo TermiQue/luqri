@@ -40,8 +40,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Type: files; Name: "{app}\*.dll"
 Type: files; Name: "{app}\*.json"
 Type: files; Name: "{app}\*.pdb"
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.new"
 Type: filesandordirs; Name: "{app}\zh-Hans"
 Type: filesandordirs; Name: "{app}\zh-Hant"
+
+[UninstallDelete]
+Type: files; Name: "{app}\.installed"
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.new"
 
 [Files]
 Source: "{#PublishDir}\Luqri.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -52,11 +59,25 @@ Name: "{autoprograms}\Luqri"; Filename: "{app}\Luqri.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\Luqri.exe"; Description: "{cm:LaunchProgram,Luqri}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Luqri.exe"; Parameters: "--startup"; Flags: nowait postinstall skipifnotsilent; Check: IsSilentHotUpdateOnly
+Filename: "{app}\Luqri.exe"; Parameters: "--startup --notify-updated"; Flags: nowait postinstall skipifnotsilent; Check: IsManualHotUpdateWithNotify
 
 [Code]
 const
   WM_CLOSE_MSG = $0010;
   LUQRI_MUTEX = 'Local\Luqri.Windows';
+
+function IsSilentHotUpdateOnly(): Boolean;
+begin
+  Result := (ExpandConstant('{param:LUQRI_HOTUPDATE|0}') = '1') and
+            (ExpandConstant('{param:LUQRI_NOTIFY_UPDATED|0}') <> '1');
+end;
+
+function IsManualHotUpdateWithNotify(): Boolean;
+begin
+  Result := (ExpandConstant('{param:LUQRI_HOTUPDATE|0}') = '1') and
+            (ExpandConstant('{param:LUQRI_NOTIFY_UPDATED|0}') = '1');
+end;
 
 procedure StopRunningLuqri();
 var
@@ -97,10 +118,41 @@ begin
   Result := '';
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    SaveStringToFile(ExpandConstant('{app}\.installed'), '{#Version}' + #13#10, False);
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   StopRunningLuqri();
   Result := True;
+end;
+
+procedure RemoveStartupShortcutIfMatchingApp();
+var
+  LnkPath: String;
+  AppExePath: String;
+  WshShell: Variant;
+  ShortcutObj: Variant;
+  TargetPath: String;
+begin
+  LnkPath := ExpandConstant('{userstartup}\Luqri.lnk');
+  if not FileExists(LnkPath) then
+    Exit;
+
+  AppExePath := ExpandConstant('{app}\Luqri.exe');
+  try
+    WshShell := CreateOleObject('WScript.Shell');
+    ShortcutObj := WshShell.CreateShortcut(LnkPath);
+    TargetPath := ShortcutObj.TargetPath;
+    if CompareText(TargetPath, AppExePath) = 0 then
+      DeleteFile(LnkPath);
+  except
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -108,7 +160,10 @@ var
   Command: String;
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveStartupShortcutIfMatchingApp();
     if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Luqri', Command) then
       if CompareText(Command, '"' + ExpandConstant('{app}\Luqri.exe') + '" --startup') = 0 then
         RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Luqri');
+  end;
 end;

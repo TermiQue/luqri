@@ -383,8 +383,12 @@ int ResidentApp::Run() {
     SetTimer(hwnd_, kTimerInitOcrAudit, 30 * 1000, nullptr);
     SetTimer(hwnd_, kTimerHourlyOcrAudit, 3600 * 1000, nullptr);
 
-    // Schedule initial (8s) and periodic (6h) automatic update checks
-    SetTimer(hwnd_, kTimerInitUpdateCheck, 8 * 1000, nullptr);
+    // Schedule initial (8s, or 500ms when LUQRI_UPDATE_URL override is active) and periodic (6h) automatic update checks
+    wchar_t customUpdBuf[8]{};
+    UINT initCheckDelayMs = (GetEnvironmentVariableW(L"LUQRI_UPDATE_URL", customUpdBuf, 8) > 0)
+                                ? 500u
+                                : (8u * 1000u);
+    SetTimer(hwnd_, kTimerInitUpdateCheck, initCheckDelayMs, nullptr);
     SetTimer(hwnd_, kTimerPeriodicUpdateCheck, 6 * 3600 * 1000, nullptr);
 
     if (notifyUpdatedOnLaunch_) {
@@ -1254,9 +1258,9 @@ void ResidentApp::ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart) {
         RemoveTrayIcon();
         if (hwnd_ && IsWindow(hwnd_)) {
             DestroyWindow(hwnd_);
-        } else {
-            PostQuitMessage(0);
+            hwnd_ = nullptr;
         }
+        PostQuitMessage(0);
     } catch (const std::exception& ex) {
         applyingHotUpdate_ = false;
         updateStatus_.phase = UpdatePhase::Failed;
@@ -1400,7 +1404,6 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_DESTROY:
             self->RemoveTrayIcon();
-            PostQuitMessage(0);
             return 0;
 
         case WM_NCDESTROY: {
@@ -1416,7 +1419,9 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     delete reinterpret_cast<UpdateStagePayload*>(queued.lParam);
                 }
             }
+            self->hwnd_ = nullptr;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
             break;
         }
 

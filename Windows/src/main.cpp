@@ -51,12 +51,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
-    luqri::UniqueHandle settingsEvent(CreateEventW(nullptr, FALSE, FALSE, L"Local\\Luqri.Windows.Settings"));
+    std::wstring mutexName = L"Local\\Luqri.Windows";
+    std::wstring eventName = L"Local\\Luqri.Windows.Settings";
+    wchar_t testInstanceId[128]{};
+    if (DWORD tLen = GetEnvironmentVariableW(L"LUQRI_TEST_INSTANCE_ID", testInstanceId, 128);
+        tLen > 0 && tLen < 128) {
+        mutexName += L".";
+        mutexName.append(testInstanceId, tLen);
+        eventName += L".";
+        eventName.append(testInstanceId, tLen);
+    }
+
+    luqri::UniqueHandle settingsEvent(CreateEventW(nullptr, FALSE, FALSE, eventName.c_str()));
     luqri::UniqueHandle instanceMutex;
     DWORD mutexErr = 0;
     int maxAttempts = (waitPid != 0 || notifyUpdated) ? 25 : 1;
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        instanceMutex.Reset(CreateMutexW(nullptr, FALSE, L"Local\\Luqri.Windows"));
+        instanceMutex.Reset(CreateMutexW(nullptr, FALSE, mutexName.c_str()));
         mutexErr = GetLastError();
         if (instanceMutex.IsValid() && mutexErr != ERROR_ALREADY_EXISTS) {
             break;
