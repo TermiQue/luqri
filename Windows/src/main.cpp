@@ -1,8 +1,10 @@
 #include "common.hpp"
 #include "frontend_app.hpp"
 #include "resident_app.hpp"
+#include "updater.hpp"
 
 #include <commctrl.h>
+#include <cwchar>
 #include <shellapi.h>
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -16,6 +18,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     bool isWindowSession = false;
     bool isStartup = false;
     bool openSettings = false;
+    bool notifyUpdated = false;
+    DWORD waitPid = 0;
 
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
@@ -26,6 +30,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 isStartup = true;
             } else if (_wcsicmp(argv[i], L"--settings") == 0) {
                 openSettings = true;
+            } else if (_wcsicmp(argv[i], L"--notify-updated") == 0) {
+                notifyUpdated = true;
+            } else if (_wcsicmp(argv[i], L"--wait-pid") == 0 && i + 1 < argc) {
+                waitPid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
             }
         }
         LocalFree(argv);
@@ -36,9 +44,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return frontend.Run();
     }
 
+    if (waitPid != 0 && waitPid != GetCurrentProcessId()) {
+        luqri::UniqueHandle oldProc(OpenProcess(SYNCHRONIZE, FALSE, waitPid));
+        if (oldProc.IsValid()) {
+            WaitForSingleObject(oldProc.Get(), 15000);
+        }
+    }
+
     luqri::UniqueHandle settingsEvent(CreateEventW(nullptr, FALSE, FALSE, L"Local\\Luqri.Windows.Settings"));
-    luqri::UniqueHandle instanceMutex(CreateMutexW(nullptr, FALSE, L"Local\\Luqri.Windows"));
-    DWORD mutexErr = GetLastError();
+    luqri::UniqueHandle instanceMutex;
+    DWORD mutexErr = 0;
+    int maxAttempts = (waitPid != 0 || notifyUpdated) ? 25 : 1;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        instanceMutex.Reset(CreateMutexW(nullptr, FALSE, L"Local\\Luqri.Windows"));
+        mutexErr = GetLastError();
+        if (instanceMutex.IsValid() && mutexErr != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+        if (attempt + 1 < maxAttempts) {
+            instanceMutex.Reset();
+            Sleep(80);
+        }
+    }
 
     if (!instanceMutex.IsValid() || mutexErr == ERROR_ALREADY_EXISTS) {
         if (!isStartup && settingsEvent.IsValid()) {
@@ -47,6 +74,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    luqri::ResidentApp resident(settingsEvent.Get(), openSettings);
+    luqri::CleanupUpdateArtifactsOnStartup();
+
+    luqri::ResidentApp resident(settingsEvent.Get(), openSettings, notifyUpdated);
     return resident.Run();
 }

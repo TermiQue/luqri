@@ -10,7 +10,7 @@ namespace luqri {
 
 class ResidentApp {
 public:
-    ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch);
+    ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch = false);
     ~ResidentApp();
 
     ResidentApp(const ResidentApp&) = delete;
@@ -71,6 +71,7 @@ private:
     HANDLE settingsEvent_ = nullptr;
     HANDLE settingsWaitHandle_ = nullptr;
     bool openSettingsOnLaunch_ = false;
+    bool notifyUpdatedOnLaunch_ = false;
 
     Preferences preferences_;
     CloudServices cloudServices_;

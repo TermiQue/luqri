@@ -420,7 +420,7 @@ void WriteFileAtomically(const std::filesystem::path& path, std::string_view tex
 }
 
 HttpClient::HttpClient() {
-    session_ = WinHttpOpen(L"Luqri/1.0.2",
+    session_ = WinHttpOpen(L"Luqri/" LUQRI_VERSION_WSTR,
                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME,
                            WINHTTP_NO_PROXY_BYPASS,
@@ -435,6 +435,13 @@ HttpClient::~HttpClient() {
 }
 
 HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& token) const {
+    return Download(req, 32 * 1024 * 1024, nullptr, token);
+}
+
+HttpResponse HttpClient::Download(const HttpRequest& req,
+                                  size_t maxBytes,
+                                  HttpProgressCallback onProgress,
+                                  const CancellationToken& token) const {
     token.ThrowIfCancelled();
     if (!session_) throw NetworkError("无法初始化系统 WinHTTP 会话。");
 
@@ -531,6 +538,7 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
 
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
+    uint64_t contentLength = 0;
     {
         auto op = state->BeginOp();
         if (!WinHttpQueryHeaders(op.Get(),
@@ -540,10 +548,29 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
             token.ThrowIfCancelled();
             throw NetworkError("无法读取 HTTP 状态码。");
         }
+
+        wchar_t lenBuf[32]{};
+        DWORD lenBytes = sizeof(lenBuf) - sizeof(wchar_t);
+        if (WinHttpQueryHeaders(op.Get(), WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                lenBuf, &lenBytes, WINHTTP_NO_HEADER_INDEX)) {
+            contentLength = _wcstoui64(lenBuf, nullptr, 10);
+        }
+    }
+
+    if (contentLength > maxBytes) {
+        throw NetworkError("服务响应体积超出限制。");
     }
 
     HttpResponse response;
     response.statusCode = static_cast<int>(statusCode);
+    if (contentLength > 0 && contentLength <= maxBytes) {
+        response.body.reserve(static_cast<size_t>(contentLength));
+    }
+
+    uint64_t lastProgressTick = 0;
+    if (onProgress) {
+        onProgress(0, contentLength);
+    }
 
     while (true) {
         token.ThrowIfCancelled();
@@ -558,15 +585,16 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
             }
         }
         if (avail == 0) break;
-        if (response.body.size() + avail > 32 * 1024 * 1024) {
+        DWORD toRead = std::min<DWORD>(avail, 64 * 1024);
+        if (response.body.size() + toRead > maxBytes) {
             throw NetworkError("服务响应体积超出限制。");
         }
         size_t prev = response.body.size();
-        response.body.resize(prev + avail);
+        response.body.resize(prev + toRead);
         DWORD downloaded = 0;
         {
             auto op = state->BeginOp();
-            if (!WinHttpReadData(op.Get(), response.body.data() + prev, avail, &downloaded)) {
+            if (!WinHttpReadData(op.Get(), response.body.data() + prev, toRead, &downloaded)) {
                 DWORD err = GetLastError();
                 token.ThrowIfCancelled();
                 if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
@@ -575,6 +603,18 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
         }
         response.body.resize(prev + downloaded);
         if (downloaded == 0) break;
+
+        if (onProgress) {
+            uint64_t now = GetTickCount64();
+            if (now - lastProgressTick >= 50) {
+                lastProgressTick = now;
+                onProgress(response.body.size(), contentLength);
+            }
+        }
+    }
+
+    if (onProgress) {
+        onProgress(response.body.size(), contentLength > 0 ? contentLength : response.body.size());
     }
 
     cancelReg.Unregister();

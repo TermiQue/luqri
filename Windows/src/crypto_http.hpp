@@ -87,6 +87,8 @@ struct HttpResponse {
     }
 };
 
+using HttpProgressCallback = std::function<void(uint64_t downloadedBytes, uint64_t totalBytes)>;
+
 class HttpClient {
 public:
     HttpClient();
@@ -96,6 +98,10 @@ public:
     HttpClient& operator=(const HttpClient&) = delete;
 
     [[nodiscard]] HttpResponse Send(const HttpRequest& req, const CancellationToken& token = {}) const;
+    [[nodiscard]] HttpResponse Download(const HttpRequest& req,
+                                        size_t maxBytes = 128 * 1024 * 1024,
+                                        HttpProgressCallback onProgress = nullptr,
+                                        const CancellationToken& token = {}) const;
 
 private:
     void* session_ = nullptr; // HINTERNET

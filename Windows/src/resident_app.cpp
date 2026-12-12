@@ -58,9 +58,10 @@ std::wstring CurrentExecutablePath() {
 
 } // namespace
 
-ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch)
+ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch)
     : settingsEvent_(settingsEvent),
       openSettingsOnLaunch_(openSettingsOnLaunch),
+      notifyUpdatedOnLaunch_(notifyUpdatedOnLaunch),
       preferences_(Preferences::Load()) {}
 
 ResidentApp::~ResidentApp() {
@@ -350,6 +351,11 @@ int ResidentApp::Run() {
     // Schedule initial (30s) and hourly Volcengine OCR CloudTrail sync
     SetTimer(hwnd_, kTimerInitOcrAudit, 30 * 1000, nullptr);
     SetTimer(hwnd_, kTimerHourlyOcrAudit, 3600 * 1000, nullptr);
+
+    if (notifyUpdatedOnLaunch_) {
+        std::wstring info = L"已热更新至 Luqri v" LUQRI_VERSION_WSTR L"。";
+        ShowTrayBalloon(L"Luqri 更新完成", info.c_str());
+    }
 
     if (openSettingsOnLaunch_) {
         PostMessageW(hwnd_, WM_APP_SHOW_SETTINGS, 0, 0);
