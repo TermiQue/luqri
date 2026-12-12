@@ -34,7 +34,8 @@ enum class SupplierKind : int {
     Google = 2,
     Edge = 3,
     Volcengine = 4,
-    Aliyun = 5
+    Aliyun = 5,
+    WindowsOcr = 6
 };
 
 // Modifier bitmask matches Win32 RegisterHotKey (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8).
@@ -110,6 +111,7 @@ struct Credentials {
 
 struct SupplierConfig {
     static constexpr const char* kBilibiliId   = "bilibili";
+    static constexpr const char* kWindowsOcrId = "windows-ocr";
     static constexpr const char* kGoogleId     = "google";
     static constexpr const char* kEdgeId       = "edge";
     static constexpr const char* kVolcengineId = "volcengine";
@@ -123,20 +125,37 @@ struct SupplierConfig {
     bool allowKeyless = false;
     std::string userAgent;
 
+    [[nodiscard]] bool IsBuiltInDefault() const noexcept {
+        return kind == SupplierKind::Bilibili || kind == SupplierKind::WindowsOcr;
+    }
+    [[nodiscard]] bool CanDelete() const noexcept {
+        return !IsBuiltInDefault();
+    }
+    [[nodiscard]] bool IsExpandable() const noexcept {
+        return !IsBuiltInDefault();
+    }
     [[nodiscard]] bool IsOpenAiLike() const noexcept {
         return kind == SupplierKind::Bilibili || kind == SupplierKind::OpenAiCompatible;
     }
     [[nodiscard]] bool SupportsTextTranslation() const noexcept {
-        return true;
+        return kind != SupplierKind::WindowsOcr;
     }
     [[nodiscard]] bool SupportsOcr() const noexcept {
-        return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;
+        return kind == SupplierKind::WindowsOcr ||
+               kind == SupplierKind::Volcengine ||
+               kind == SupplierKind::Aliyun;
     }
     [[nodiscard]] bool SupportsImageTranslation() const noexcept {
         return false; // Reserved for upcoming image translation capability
     }
     [[nodiscard]] bool HasQuota() const noexcept {
         return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;
+    }
+    [[nodiscard]] std::optional<CloudProvider> OcrCloudProvider() const noexcept {
+        if (kind == SupplierKind::WindowsOcr) return CloudProvider::WindowsOcr;
+        if (kind == SupplierKind::Volcengine) return CloudProvider::Volcengine;
+        if (kind == SupplierKind::Aliyun) return CloudProvider::Aliyun;
+        return std::nullopt;
     }
     [[nodiscard]] std::optional<CloudProvider> MeteredProvider() const noexcept {
         if (kind == SupplierKind::Volcengine) return CloudProvider::Volcengine;
@@ -148,6 +167,7 @@ struct SupplierConfig {
 
     static std::string DefaultName(SupplierKind kind);
     static SupplierConfig CreateDefaultBilibili();
+    static SupplierConfig CreateDefaultWindowsOcr();
     static SupplierConfig Create(SupplierKind kind, std::string_view customName = {});
 
     [[nodiscard]] JsonValue ToJson() const;
@@ -171,6 +191,7 @@ public:
     static Preferences CreateDefault();
     static Preferences Load();
     void Save() const;
+    void EnsureBuiltInSuppliers();
 
     [[nodiscard]] Shortcut Binding(const CommandInfo& cmd) const;
     [[nodiscard]] const SupplierConfig* FindSupplier(std::string_view id) const noexcept;

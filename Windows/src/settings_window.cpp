@@ -647,7 +647,15 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     // -------------------- SECTION 1: 翻译服务 (Single Unified Card!) --------------------
     drawSectionTitle(Section::Translation, y, L"翻译服务");
     {
-        size_t extraRows = preferences_.suppliers.empty() ? 1 : preferences_.suppliers.size();
+        std::vector<const SupplierConfig*> transSuppliers;
+        transSuppliers.reserve(preferences_.suppliers.size());
+        for (const auto& s : preferences_.suppliers) {
+            if (s.SupportsTextTranslation()) {
+                transSuppliers.push_back(&s);
+            }
+        }
+
+        size_t extraRows = transSuppliers.empty() ? 1 : transSuppliers.size();
         float totalCardH = kRowHeightDip * static_cast<float>(2 + extraRows);
         D2D1_RECT_F transCard = D2D1::RectF(colLeft, y, colRight, y + totalCardH);
         drawCardPlate(transCard);
@@ -689,7 +697,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         ry += kRowHeightDip;
 
         // Rows 3..N: Added translation suppliers inside the exact same card
-        if (preferences_.suppliers.empty()) {
+        if (transSuppliers.empty()) {
             drawRowDivider(ry);
             if (paint) {
                 renderer_.DrawTextStr(L"尚未添加翻译供应商",
@@ -702,8 +710,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             auto jFb = registerHit(ControlKind::JumpToSuppliers, jumpBtn, true);
             drawFlatButton(jumpBtn, L"添加供应商…", jFb);
         } else {
-            for (size_t i = 0; i < preferences_.suppliers.size(); ++i) {
-                const auto& sup = preferences_.suppliers[i];
+            for (const SupplierConfig* supPtr : transSuppliers) {
+                const auto& sup = *supPtr;
                 drawRowDivider(ry);
 
                 std::wstring dispName = ToWide(sup.DisplayName());
@@ -828,7 +836,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         float totalRowsH = 0.0f;
         for (const auto& sup : preferences_.suppliers) {
             totalRowsH += kRowHeightDip;
-            if (sup.id == expandedSupplierId_) {
+            if (sup.IsExpandable() && sup.id == expandedSupplierId_) {
                 if (sup.kind == SupplierKind::OpenAiCompatible) {
                     totalRowsH += 252.0f;
                 } else if (sup.HasQuota()) {
@@ -847,14 +855,18 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
         for (size_t i = 0; i < preferences_.suppliers.size(); ++i) {
             const auto& sup = preferences_.suppliers[i];
-            bool expanded = (sup.id == expandedSupplierId_);
+            bool expandable = sup.IsExpandable();
+            bool expanded = expandable && (sup.id == expandedSupplierId_);
 
             if (i > 0) {
                 drawRowDivider(rowCursor);
             }
 
             D2D1_RECT_F hdrRc = D2D1::RectF(colLeft, rowCursor, colRight, rowCursor + kRowHeightDip);
-            auto hdrFb = registerHit(ControlKind::SupplierRowHeader, hdrRc, true, true, 0, sup.id);
+            HitFeedback hdrFb{};
+            if (expandable) {
+                hdrFb = registerHit(ControlKind::SupplierRowHeader, hdrRc, true, true, 0, sup.id);
+            }
 
             std::wstring title = ToWide(sup.DisplayName());
             DWRITE_FONT_WEIGHT titleWeight = expanded ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
@@ -898,8 +910,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
             if (paint) {
                 D2D1_RECT_F sh = toScreenY(hdrRc);
-                bool rowHovered = hdrFb.hovered || anyCapHovered;
-                bool rowPressed = hdrFb.pressed || anyCapPressed;
+                bool rowHovered = expandable && (hdrFb.hovered || anyCapHovered);
+                bool rowPressed = expandable && (hdrFb.pressed || anyCapPressed);
                 if (rowHovered) {
                     renderer_.FillRounded(D2D1::RectF(sh.left + 3.0f, sh.top + 3.0f,
                                                       sh.right - 3.0f, sh.bottom - 3.0f),
@@ -933,7 +945,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 }
 
                 std::wstring tag;
-                if (sup.kind == SupplierKind::Bilibili) {
+                if (sup.IsBuiltInDefault()) {
                     tag = L"默认";
                 } else if (sup.kind == SupplierKind::Google || sup.kind == SupplierKind::Edge) {
                     tag = L"免费";
@@ -950,10 +962,12 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                       12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
                                       DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
-                D2D1_RECT_F chRc = D2D1::RectF(sh.right - 25.0f, midY - 6.5f,
-                                               sh.right - 12.0f, midY + 6.5f);
-                renderer_.DrawSvg(expanded ? IDR_SVG_CHEVRON_DOWN : IDR_SVG_CHEVRON_RIGHT,
-                                  chRc, palette_.muted, 1.25f);
+                if (expandable) {
+                    D2D1_RECT_F chRc = D2D1::RectF(sh.right - 25.0f, midY - 6.5f,
+                                                   sh.right - 12.0f, midY + 6.5f);
+                    renderer_.DrawSvg(expanded ? IDR_SVG_CHEVRON_DOWN : IDR_SVG_CHEVRON_RIGHT,
+                                      chRc, palette_.muted, 1.25f);
+                }
             }
 
             rowCursor += kRowHeightDip;
@@ -1783,6 +1797,11 @@ void SettingsWindow::CommitOrSyncExpandedDraft() {
 }
 
 void SettingsWindow::ToggleExpandSupplier(const std::string& supplierId) {
+    const SupplierConfig* targetCheck = preferences_.FindSupplier(supplierId);
+    if (!targetCheck || !targetCheck->IsExpandable()) {
+        return;
+    }
+
     if (!expandedSupplierId_.empty() && editorDirty_) {
         CommitOrSyncExpandedDraft();
     }
@@ -2013,7 +2032,7 @@ void SettingsWindow::ClearExpandedSupplierSecrets() {
 
 void SettingsWindow::DeleteSupplier(const std::string& supplierId) {
     const SupplierConfig* target = preferences_.FindSupplier(supplierId);
-    if (!target) return;
+    if (!target || !target->CanDelete()) return;
 
     if (target->kind == SupplierKind::OpenAiCompatible || target->kind == SupplierKind::Bilibili) {
         try { Preferences::RemoveSupplierApiKey(supplierId); } catch (...) {}
@@ -2078,7 +2097,6 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
     };
 
     pushCatalog(SupplierKind::OpenAiCompatible, L"OpenAI 兼容", IDR_SVG_SPARKLES,  false);
-    pushCatalog(SupplierKind::Bilibili,         L"bilibili",    IDR_SVG_TV,        true);
     pushCatalog(SupplierKind::Google,           L"Google 翻译", IDR_SVG_GLOBE,     true);
     pushCatalog(SupplierKind::Edge,             L"Edge 翻译",   IDR_SVG_COMPASS,   true);
     pushCatalog(SupplierKind::Volcengine,       L"火山引擎",    IDR_SVG_FLAME,     true);
@@ -2105,9 +2123,11 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
 
             SupplierConfig created = SupplierConfig::Create(kind, customName);
             std::string newId = created.id;
+            bool supportsTrans = created.SupportsTextTranslation();
 
             preferences_.suppliers.push_back(std::move(created));
-            if (std::find(preferences_.enabledTranslationIds.begin(),
+            if (supportsTrans &&
+                std::find(preferences_.enabledTranslationIds.begin(),
                           preferences_.enabledTranslationIds.end(), newId) ==
                 preferences_.enabledTranslationIds.end()) {
                 preferences_.enabledTranslationIds.push_back(newId);

@@ -31,5 +31,6 @@
 #define IDR_SVG_IMAGE              227
 #define IDR_SVG_LOG_OUT            228
 #define IDR_SVG_CIRCLE_ARROW_UP    229
+#define IDR_SVG_WINDOWS_GRID       230
 
 #define RT_SVG_DATA                256

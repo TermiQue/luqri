@@ -466,6 +466,7 @@ const TranslationLanguage& TranslationLanguage::TargetFor(std::string_view utf8T
 int SupplierConfig::IconResourceId() const noexcept {
     switch (kind) {
         case SupplierKind::Bilibili:   return IDR_SVG_TV;
+        case SupplierKind::WindowsOcr: return IDR_SVG_WINDOWS_GRID;
         case SupplierKind::Google:     return IDR_SVG_GLOBE;
         case SupplierKind::Edge:       return IDR_SVG_COMPASS;
         case SupplierKind::Volcengine: return IDR_SVG_FLAME;
@@ -477,6 +478,7 @@ int SupplierConfig::IconResourceId() const noexcept {
 std::string SupplierConfig::DefaultName(SupplierKind kind) {
     switch (kind) {
         case SupplierKind::Bilibili:   return "bilibili";
+        case SupplierKind::WindowsOcr: return "Windows";
         case SupplierKind::Google:     return "Google 翻译";
         case SupplierKind::Edge:       return "Edge 翻译";
         case SupplierKind::Volcengine: return "火山引擎";
@@ -502,8 +504,18 @@ SupplierConfig SupplierConfig::CreateDefaultBilibili() {
     return s;
 }
 
+SupplierConfig SupplierConfig::CreateDefaultWindowsOcr() {
+    SupplierConfig s;
+    s.id = kWindowsOcrId;
+    s.kind = SupplierKind::WindowsOcr;
+    s.name = "Windows";
+    s.allowKeyless = true;
+    return s;
+}
+
 SupplierConfig SupplierConfig::Create(SupplierKind kind, std::string_view customName) {
     if (kind == SupplierKind::Bilibili) return CreateDefaultBilibili();
+    if (kind == SupplierKind::WindowsOcr) return CreateDefaultWindowsOcr();
     SupplierConfig s;
     s.kind = kind;
     switch (kind) {
@@ -541,6 +553,13 @@ SupplierConfig SupplierConfig::FromJson(const JsonValue& j) {
     s.model = j.Str("Model");
     s.allowKeyless = j.Field("AllowKeyless").AsBool(false);
     s.userAgent = j.Str("UserAgent");
+    if (s.kind == SupplierKind::Bilibili) {
+        s.id = kBilibiliId;
+        s.allowKeyless = true;
+    } else if (s.kind == SupplierKind::WindowsOcr) {
+        s.id = kWindowsOcrId;
+        s.allowKeyless = true;
+    }
     if (s.id.empty()) s.id = "openai-" + RandomHex(4);
     if (s.name.empty()) s.name = DefaultName(s.kind);
     return s;
@@ -563,9 +582,48 @@ std::string CloudProviderName(CloudProvider provider) {
 Preferences Preferences::CreateDefault() {
     Preferences p;
     p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
+    p.suppliers.push_back(SupplierConfig::CreateDefaultWindowsOcr());
     p.enabledTranslationIds.push_back(SupplierConfig::kBilibiliId);
     p.ocrProvider = CloudProvider::WindowsOcr;
     return p;
+}
+
+void Preferences::EnsureBuiltInSuppliers() {
+    std::optional<SupplierConfig> bili;
+    std::optional<SupplierConfig> winOcr;
+    std::vector<SupplierConfig> others;
+    others.reserve(suppliers.size());
+
+    for (auto& s : suppliers) {
+        if (s.kind == SupplierKind::Bilibili || s.id == SupplierConfig::kBilibiliId) {
+            if (!bili.has_value()) {
+                s.id = SupplierConfig::kBilibiliId;
+                s.kind = SupplierKind::Bilibili;
+                s.allowKeyless = true;
+                if (Trim(s.name).empty()) s.name = "bilibili";
+                bili = std::move(s);
+            }
+        } else if (s.kind == SupplierKind::WindowsOcr || s.id == SupplierConfig::kWindowsOcrId) {
+            if (!winOcr.has_value()) {
+                s = SupplierConfig::CreateDefaultWindowsOcr();
+                winOcr = std::move(s);
+            }
+        } else {
+            others.push_back(std::move(s));
+        }
+    }
+
+    suppliers.clear();
+    suppliers.push_back(bili.has_value() ? std::move(*bili) : SupplierConfig::CreateDefaultBilibili());
+    suppliers.push_back(winOcr.has_value() ? std::move(*winOcr) : SupplierConfig::CreateDefaultWindowsOcr());
+    for (auto& s : others) {
+        suppliers.push_back(std::move(s));
+    }
+
+    std::erase_if(enabledTranslationIds, [&](const std::string& id) {
+        const auto* sup = FindSupplier(id);
+        return !sup || !sup->SupportsTextTranslation();
+    });
 }
 
 namespace {
@@ -656,6 +714,8 @@ Preferences Preferences::Load() {
         // Upgrading v1.0.x user who saved Volcengine/Aliyun keys without generating settings.json:
         // preserve their configured provider(s) and also offer an unchecked bilibili entry.
         Preferences p;
+        p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
+        p.suppliers.push_back(SupplierConfig::CreateDefaultWindowsOcr());
         p.ocrProvider = CloudProvider::WindowsOcr;
         if (hasVolcCreds) {
             p.suppliers.push_back(SupplierConfig::Create(SupplierKind::Volcengine));
@@ -667,7 +727,6 @@ Preferences Preferences::Load() {
                 p.enabledTranslationIds.push_back(SupplierConfig::kAliyunId);
             }
         }
-        p.suppliers.push_back(SupplierConfig::CreateDefaultBilibili());
         return p;
     };
 
@@ -793,6 +852,7 @@ Preferences Preferences::Load() {
             }
         }
 
+        p.EnsureBuiltInSuppliers();
         if (auto activeOcr = p.ActiveOcrProvider()) {
             p.ocrProvider = *activeOcr;
         }
@@ -878,16 +938,15 @@ SupplierConfig* Preferences::FindSupplierMut(std::string_view id) noexcept {
 }
 
 const SupplierConfig* Preferences::FindSupplier(CloudProvider provider) const noexcept {
-    if (provider == CloudProvider::WindowsOcr) return nullptr;
     SupplierKind expected = SupplierKind::Volcengine;
     switch (provider) {
         case CloudProvider::Bilibili:         expected = SupplierKind::Bilibili; break;
+        case CloudProvider::WindowsOcr:       expected = SupplierKind::WindowsOcr; break;
         case CloudProvider::Google:           expected = SupplierKind::Google; break;
         case CloudProvider::Edge:             expected = SupplierKind::Edge; break;
         case CloudProvider::Volcengine:       expected = SupplierKind::Volcengine; break;
         case CloudProvider::Aliyun:           expected = SupplierKind::Aliyun; break;
         case CloudProvider::OpenAiCompatible: expected = SupplierKind::OpenAiCompatible; break;
-        case CloudProvider::WindowsOcr:       return nullptr;
     }
     for (const auto& s : suppliers) {
         if (s.kind == expected) return &s;
@@ -896,7 +955,8 @@ const SupplierConfig* Preferences::FindSupplier(CloudProvider provider) const no
 }
 
 bool Preferences::UsesTranslation(std::string_view supplierId) const noexcept {
-    if (!FindSupplier(supplierId)) return false;
+    const auto* sup = FindSupplier(supplierId);
+    if (!sup || !sup->SupportsTextTranslation()) return false;
     return std::find(enabledTranslationIds.begin(), enabledTranslationIds.end(), supplierId) !=
            enabledTranslationIds.end();
 }
@@ -904,20 +964,22 @@ bool Preferences::UsesTranslation(std::string_view supplierId) const noexcept {
 std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
     std::vector<SupplierConfig> out;
     for (const auto& s : suppliers) {
-        if (UsesTranslation(s.id)) out.push_back(s);
+        if (s.SupportsTextTranslation() && UsesTranslation(s.id)) out.push_back(s);
     }
     return out;
 }
 
 std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
     std::vector<CloudProvider> out;
-    out.push_back(CloudProvider::WindowsOcr);
     for (const auto& s : suppliers) {
-        if (auto mp = s.MeteredProvider()) {
-            if (std::find(out.begin(), out.end(), *mp) == out.end()) {
-                out.push_back(*mp);
+        if (auto op = s.OcrCloudProvider()) {
+            if (std::find(out.begin(), out.end(), *op) == out.end()) {
+                out.push_back(*op);
             }
         }
+    }
+    if (out.empty()) {
+        out.push_back(CloudProvider::WindowsOcr);
     }
     return out;
 }

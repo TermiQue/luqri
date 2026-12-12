@@ -1446,6 +1446,8 @@ std::string CloudServices::TranslateSupplier(std::string_view supplierId,
         case SupplierKind::Aliyun:
             return aliyun_.Translate(text, source, target,
                                      Preferences::RequireCredentials(CloudProvider::Aliyun), token);
+        case SupplierKind::WindowsOcr:
+            break;
     }
     throw AppError("不支持的翻译供应商。");
 }
