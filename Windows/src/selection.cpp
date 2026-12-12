@@ -1,10 +1,9 @@
 #include "selection.hpp"
 #include "shortcuts.hpp"
 
+#include <condition_variable>
 #include <ole2.h>
 #include <uiautomation.h>
-
-#include <future>
 
 namespace luqri {
 
@@ -49,14 +48,9 @@ struct AutomationResult {
     bool isProtected = false;
 };
 
-AutomationResult ReadViaUiAutomation(TargetProcesses targets) {
-    ComInitializer com(COINIT_MULTITHREADED);
+AutomationResult QueryUiAutomationWithInstance(IUIAutomation* uia, TargetProcesses targets) {
     AutomationResult result;
-
-    ComPtr<IUIAutomation> uia;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia) {
-        return result;
-    }
+    if (!uia) return result;
 
     ComPtr<IUIAutomationElement> element;
     if (FAILED(uia->GetFocusedElement(&element)) || !element) {
@@ -159,6 +153,7 @@ struct ClipboardDeepSnapshot {
     };
 
     static constexpr size_t kMaxSnapshotBytes = 16 * 1024 * 1024;
+    static constexpr size_t kZeroizeThreshold = 256 * 1024;
 
     bool capturedDeep = false;
     std::vector<GlobalEntry> entries;
@@ -166,9 +161,17 @@ struct ClipboardDeepSnapshot {
     ComPtr<IDataObject> oleFallback;
 
     ~ClipboardDeepSnapshot() {
+        ClearEntries();
+    }
+
+    void ClearEntries() noexcept {
         for (auto& e : entries) {
-            if (!e.bytes.empty()) SecureZeroMemory(e.bytes.data(), e.bytes.size());
+            if (!e.bytes.empty() && e.format != CF_DIB && e.format != CF_DIBV5 &&
+                e.bytes.size() <= kZeroizeThreshold) {
+                SecureZeroMemory(e.bytes.data(), e.bytes.size());
+            }
         }
+        entries.clear();
         if (clonedBitmap) {
             DeleteObject(clonedBitmap);
             clonedBitmap = nullptr;
@@ -185,7 +188,6 @@ struct ClipboardDeepSnapshot {
 
             UINT fmt = 0;
             while ((fmt = EnumClipboardFormats(fmt)) != 0) {
-                // Skip auto-synthesized ANSI/OEM text when CF_UNICODETEXT is present.
                 if (hasUnicode && (fmt == CF_TEXT || fmt == CF_OEMTEXT)) continue;
 
                 if (fmt == CF_BITMAP && !hasDib) {
@@ -224,14 +226,7 @@ struct ClipboardDeepSnapshot {
                 capturedDeep = true;
                 return true;
             }
-            for (auto& e : entries) {
-                if (!e.bytes.empty()) SecureZeroMemory(e.bytes.data(), e.bytes.size());
-            }
-            entries.clear();
-            if (clonedBitmap) {
-                DeleteObject(clonedBitmap);
-                clonedBitmap = nullptr;
-            }
+            ClearEntries();
         }
 
         return SUCCEEDED(OleGetClipboard(&oleFallback));
@@ -257,7 +252,7 @@ struct ClipboardDeepSnapshot {
             }
             if (clonedBitmap) {
                 if (SetClipboardData(CF_BITMAP, clonedBitmap)) {
-                    clonedBitmap = nullptr; // System clipboard now owns the HBITMAP
+                    clonedBitmap = nullptr;
                 }
             }
             CloseClipboard();
@@ -288,10 +283,10 @@ std::optional<std::wstring> ReadClipboardUnicodeText(HWND hwndForOpen = nullptr)
 }
 
 std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses targets, const CancellationToken& token) {
-    uint64_t until = TickMs() + 900;
-    while (QueryAsyncModifiers() != 0 && TickMs() < until) {
+    uint64_t modDeadline = TickMs() + 320;
+    while (QueryAsyncModifiers() != 0 && TickMs() < modDeadline) {
         token.ThrowIfCancelled();
-        Sleep(20);
+        Sleep(3);
     }
     if (QueryAsyncModifiers() != 0 || GetForegroundWindow() != window) {
         return std::nullopt;
@@ -331,12 +326,12 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses tar
     if (!SendCtrlCKeystroke()) return std::nullopt;
     sentKeystroke = true;
 
-    // Once Ctrl+C has been sent, complete the short poll/restore window without throwing on token
-    // cancellation prematurely so the user's previous clipboard is reliably restored.
-    std::optional<DWORD> changed;
-    int stableChecks = 0;
-    for (int retry = 0; retry < 24; ++retry) {
-        Sleep(25);
+    // Fast high-cadence sequence polling:
+    // -GetClipboardSequenceNumber() is a 10ns user32 shared-page read.
+    // -Returns within ~10-16ms when text is selected, and times out cleanly at ~65ms when nothing is selected.
+    const uint64_t waitDeadline = TickMs() + 65;
+    while (TickMs() < waitDeadline) {
+        Sleep(2);
         DWORD seq = GetClipboardSequenceNumber();
         if (seq != origSeq && ClipboardOwnedByTargets(targets)) {
             observedCopySeq = seq;
@@ -344,16 +339,22 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses tar
         if (token.IsCancelled() || GetForegroundWindow() != window) {
             return std::nullopt;
         }
-        if (seq == origSeq) continue;
-        if (!ClipboardOwnedByTargets(targets)) return std::nullopt;
-        if (!changed || seq != *changed) {
-            changed = seq;
-            stableChecks = 0;
+        if (seq == origSeq) {
             continue;
         }
-        if (++stableChecks < 2) continue;
+        if (!ClipboardOwnedByTargets(targets)) {
+            return std::nullopt;
+        }
 
-        auto textW = ReadClipboardUnicodeText();
+        // Wait briefly if target process does a two-step EmptyClipboard + SetClipboardData update.
+        Sleep(3);
+        std::optional<std::wstring> textW;
+        for (int openTry = 0; openTry < 4; ++openTry) {
+            textW = ReadClipboardUnicodeText();
+            if (textW.has_value()) break;
+            Sleep(3);
+        }
+
         DWORD afterSeq = GetClipboardSequenceNumber();
         if (!ClipboardOwnedByTargets(targets)) return std::nullopt;
         observedCopySeq = afterSeq;
@@ -367,6 +368,81 @@ std::optional<std::string> ReadViaClipboardCopy(HWND window, TargetProcesses tar
 
 } // namespace
 
+struct SelectionReader::UiaWorker {
+    std::mutex mtx;
+    std::condition_variable reqCv;
+    std::condition_variable doneCv;
+    bool stop = false;
+    bool hasJob = false;
+    uint64_t jobSeq = 0;
+    uint64_t completedSeq = 0;
+    TargetProcesses jobTargets{};
+    AutomationResult jobResult{};
+
+    static void Start(const std::shared_ptr<UiaWorker>& st) {
+        std::thread([st]() {
+            ComInitializer com(COINIT_MULTITHREADED);
+            ComPtr<IUIAutomation> uia;
+            CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+
+            while (true) {
+                TargetProcesses targets{};
+                uint64_t seq = 0;
+                {
+                    std::unique_lock lk(st->mtx);
+                    st->reqCv.wait(lk, [&]() { return st->stop || st->hasJob; });
+                    if (st->stop) break;
+                    st->hasJob = false;
+                    seq = st->jobSeq;
+                    targets = st->jobTargets;
+                }
+
+                if (!uia) {
+                    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+                }
+
+                AutomationResult res;
+                try {
+                    res = QueryUiAutomationWithInstance(uia.Get(), targets);
+                } catch (...) {
+                    uia.Reset();
+                }
+
+                {
+                    std::lock_guard lk(st->mtx);
+                    st->jobResult = std::move(res);
+                    st->completedSeq = seq;
+                }
+                st->doneCv.notify_all();
+            }
+        }).detach();
+    }
+};
+
+SelectionReader::SelectionReader() {
+    std::lock_guard lock(mutex_);
+    EnsureWorkerLocked();
+}
+
+SelectionReader::~SelectionReader() {
+    std::lock_guard lock(mutex_);
+    if (worker_) {
+        {
+            std::lock_guard wlk(worker_->mtx);
+            worker_->stop = true;
+        }
+        worker_->reqCv.notify_all();
+        worker_.reset();
+    }
+}
+
+void SelectionReader::EnsureWorkerLocked() {
+    if (!worker_) {
+        worker_ = std::make_shared<UiaWorker>();
+        UiaWorker::Start(worker_);
+    }
+}
+
 std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const CancellationToken& token) {
     if (!foregroundWindow) return std::nullopt;
     TargetProcesses targets = ResolveTargetProcesses(foregroundWindow);
@@ -375,29 +451,31 @@ std::optional<std::string> SelectionReader::Read(HWND foregroundWindow, const Ca
     std::lock_guard lock(mutex_);
     token.ThrowIfCancelled();
 
-    // Single-flight UI Automation with a 350ms timeout so unresponsive apps neither stall hotkey
-    // reaction nor accumulate hung detached threads on repeated presses.
+    EnsureWorkerLocked();
+    auto w = worker_;
     AutomationResult uiaResult;
-    bool expected = false;
-    if (uiaRunning_->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        auto runningFlag = uiaRunning_;
-        auto promise = std::make_shared<std::promise<AutomationResult>>();
-        std::future<AutomationResult> fut = promise->get_future();
-        std::thread([promise, runningFlag, targets]() {
-            struct FlagReset {
-                std::shared_ptr<std::atomic<bool>> flag;
-                ~FlagReset() { flag->store(false, std::memory_order_release); }
-            } reset{runningFlag};
 
-            try {
-                promise->set_value(ReadViaUiAutomation(targets));
-            } catch (...) {
-                promise->set_value(AutomationResult{});
-            }
-        }).detach();
+    uint64_t mySeq = 0;
+    {
+        std::lock_guard wlk(w->mtx);
+        mySeq = ++w->jobSeq;
+        w->jobTargets = targets;
+        w->hasJob = true;
+    }
+    w->reqCv.notify_one();
 
-        if (fut.wait_for(std::chrono::milliseconds(350)) == std::future_status::ready) {
-            uiaResult = fut.get();
+    {
+        std::unique_lock wlk(w->mtx);
+        bool finished = w->doneCv.wait_for(wlk, std::chrono::milliseconds(220), [&]() {
+            return w->completedSeq == mySeq;
+        });
+        if (finished) {
+            uiaResult = std::move(w->jobResult);
+        } else {
+            // Target window hung UIA RPC: retire this stuck worker cleanly so future hotkeys stay instant.
+            w->stop = true;
+            wlk.unlock();
+            worker_.reset();
         }
     }
 

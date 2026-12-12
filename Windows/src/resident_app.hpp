@@ -66,6 +66,7 @@ private:
     void OpenSettings(std::optional<int> jumpSection = std::nullopt);
 
     std::shared_ptr<WindowSession> EnsureFrontendSession();
+    void PrewarmFrontendIfStandardMode();
     void CloseFrontendSession(bool sendQuit) noexcept;
 
     void OnFrontendMessageFromWorker(const std::shared_ptr<WindowSession>& session, WindowMessage msg);

@@ -28,7 +28,29 @@ COLORREF ToColorRef(const D2D1_COLOR_F& c) noexcept {
     return RGB(r, g, b);
 }
 
+namespace {
+std::atomic<uint64_t> g_themeCacheEpoch{1};
+} // namespace
+
+void ThemePalette::InvalidateCache() noexcept {
+    g_themeCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
 ThemePalette ThemePalette::Detect() {
+    static std::mutex s_themeMtx;
+    static ThemePalette s_cached{};
+    static uint64_t s_cachedTick = 0;
+    static uint64_t s_cachedEpoch = 0;
+
+    const uint64_t epoch = g_themeCacheEpoch.load(std::memory_order_acquire);
+    const uint64_t now = TickMs();
+    {
+        std::lock_guard lk(s_themeMtx);
+        if (s_cachedEpoch == epoch && s_cachedTick != 0 && (now - s_cachedTick) < 1500) {
+            return s_cached;
+        }
+    }
+
     bool isDark = false;
     HIGHCONTRASTW hc{};
     hc.cbSize = sizeof(hc);
@@ -102,6 +124,13 @@ ThemePalette ThemePalette::Detect() {
     p.translationCardRef = ToColorRef(p.translationCard);
     p.inkRef = ToColorRef(p.ink);
     p.mutedRef = ToColorRef(p.muted);
+
+    {
+        std::lock_guard lk(s_themeMtx);
+        s_cached = p;
+        s_cachedTick = now;
+        s_cachedEpoch = epoch;
+    }
     return p;
 }
 
@@ -458,14 +487,63 @@ bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept {
 
 // ======================== D2DRenderer ========================
 
-D2DRenderer::D2DRenderer() {
-    D2D1_FACTORY_OPTIONS opts{};
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
-                      reinterpret_cast<void**>(d2dFactory_.GetAddressOf()));
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                        reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_));
+namespace {
+
+ComPtr<ID2D1Factory1> SharedD2DFactory() {
+    static ComPtr<ID2D1Factory1> s_factory = []() {
+        ComPtr<ID2D1Factory1> f;
+        D2D1_FACTORY_OPTIONS opts{};
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory1), &opts,
+                          reinterpret_cast<void**>(f.GetAddressOf()));
+        return f;
+    }();
+    return s_factory;
 }
+
+ComPtr<IDWriteFactory> SharedDWriteFactory() {
+    static ComPtr<IDWriteFactory> s_dwrite = []() {
+        ComPtr<IDWriteFactory> f;
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                            reinterpret_cast<IUnknown**>(f.GetAddressOf()));
+        return f;
+    }();
+    return s_dwrite;
+}
+
+ComPtr<IWICImagingFactory> ThreadLocalWicFactory() {
+    thread_local ComPtr<IWICImagingFactory> tl_wic;
+    if (!tl_wic) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tl_wic));
+    }
+    return tl_wic;
+}
+
+const std::string& NormalizedSvgXml(int resourceId) {
+    static std::mutex s_svgXmlMtx;
+    static std::unordered_map<int, std::string> s_svgXmlCache;
+    std::lock_guard lk(s_svgXmlMtx);
+    auto it = s_svgXmlCache.find(resourceId);
+    if (it != s_svgXmlCache.end()) {
+        return it->second;
+    }
+
+    auto raw = LoadEmbeddedResource(resourceId, RT_SVG_DATA);
+    std::string xml(reinterpret_cast<const char*>(raw.data()), raw.size());
+    size_t pos = xml.find("currentColor");
+    while (pos != std::string::npos) {
+        xml.replace(pos, 12, "#000000");
+        pos = xml.find("currentColor", pos + 7);
+    }
+    auto [insIt, _] = s_svgXmlCache.emplace(resourceId, std::move(xml));
+    return insIt->second;
+}
+
+} // namespace
+
+D2DRenderer::D2DRenderer()
+    : d2dFactory_(SharedD2DFactory()),
+      dwrite_(SharedDWriteFactory()),
+      wic_(ThreadLocalWicFactory()) {}
 
 void D2DRenderer::Detach() noexcept {
     svgCache_.clear();
@@ -474,6 +552,7 @@ void D2DRenderer::Detach() noexcept {
     dc5_.Reset();
     target_.Reset();
     hwndTarget_.Reset();
+    dcCache_ = {};
 }
 
 bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
@@ -548,20 +627,40 @@ bool D2DRenderer::BeginDrawDC(HDC hdc, const RECT& subRect, float dpi, bool prem
     (void)premultipliedAlpha;
     if (!d2dFactory_ || !hdc || dcDrawActive_) return false;
 
-    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-        dpi, dpi);
+    if (!dcCache_.dcRt) {
+        D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            dpi, dpi);
 
-    ComPtr<ID2D1DCRenderTarget> dcRt;
-    if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt ||
-        FAILED(dcRt->BindDC(hdc, &subRect))) {
-        dcRt.Reset();
-        rtProps.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-        if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcRt)) || !dcRt ||
-            FAILED(dcRt->BindDC(hdc, &subRect))) {
+        if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcCache_.dcRt)) || !dcCache_.dcRt) {
+            rtProps.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+            if (FAILED(d2dFactory_->CreateDCRenderTarget(&rtProps, &dcCache_.dcRt)) || !dcCache_.dcRt) {
+                return false;
+            }
+        }
+        dcCache_.dcRt.As(&dcCache_.dc5);
+        dcCache_.dcRt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dcCache_.dcRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        dcCache_.dcRt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &dcCache_.solidBrush);
+    }
+
+    dcCache_.dcRt->SetDpi(dpi, dpi);
+    if (FAILED(dcCache_.dcRt->BindDC(hdc, &subRect))) {
+        dcCache_ = {};
+        D2D1_RENDER_TARGET_PROPERTIES swProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            dpi, dpi);
+        if (FAILED(d2dFactory_->CreateDCRenderTarget(&swProps, &dcCache_.dcRt)) || !dcCache_.dcRt ||
+            FAILED(dcCache_.dcRt->BindDC(hdc, &subRect))) {
+            dcCache_ = {};
             return false;
         }
+        dcCache_.dcRt.As(&dcCache_.dc5);
+        dcCache_.dcRt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dcCache_.dcRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        dcCache_.dcRt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &dcCache_.solidBrush);
     }
 
     dcSaved_.target = std::move(target_);
@@ -573,11 +672,12 @@ bool D2DRenderer::BeginDrawDC(HDC hdc, const RECT& subRect, float dpi, bool prem
 
     dpi_ = dpi;
     activePremultiplied_ = false;
-    target_ = dcRt;
-    target_.As(&dc5_);
-    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-    target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &solidBrush_);
+    target_ = dcCache_.dcRt;
+    dc5_ = dcCache_.dc5;
+    solidBrush_ = std::move(dcCache_.solidBrush);
+    appIconBitmap_ = std::move(dcCache_.appIconBitmap);
+    svgCache_ = std::move(dcCache_.svgCache);
+
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
     dcDrawActive_ = true;
@@ -586,9 +686,18 @@ bool D2DRenderer::BeginDrawDC(HDC hdc, const RECT& subRect, float dpi, bool prem
 
 void D2DRenderer::EndDrawDC() noexcept {
     if (!dcDrawActive_) return;
+    HRESULT hr = S_OK;
     if (target_) {
-        target_->EndDraw();
+        hr = target_->EndDraw();
     }
+    if (hr == D2DERR_RECREATE_TARGET) {
+        dcCache_ = {};
+    } else {
+        dcCache_.solidBrush = std::move(solidBrush_);
+        dcCache_.appIconBitmap = std::move(appIconBitmap_);
+        dcCache_.svgCache = std::move(svgCache_);
+    }
+
     svgCache_ = std::move(dcSaved_.svgCache);
     appIconBitmap_ = std::move(dcSaved_.appIconBitmap);
     solidBrush_ = std::move(dcSaved_.solidBrush);
@@ -656,16 +765,8 @@ ID2D1SvgDocument* D2DRenderer::GetSvgDoc(int resourceId) {
     auto it = svgCache_.find(resourceId);
     if (it != svgCache_.end()) return it->second.Get();
 
-    auto raw = LoadEmbeddedResource(resourceId, RT_SVG_DATA);
-    if (raw.empty()) return nullptr;
-
-    // Normalize stroke="currentColor" to explicit color attribute so ID2D1SvgPaint can recolor dynamically.
-    std::string xml(reinterpret_cast<const char*>(raw.data()), raw.size());
-    size_t pos = xml.find("currentColor");
-    while (pos != std::string::npos) {
-        xml.replace(pos, 12, "#000000");
-        pos = xml.find("currentColor", pos + 7);
-    }
+    const std::string& xml = NormalizedSvgXml(resourceId);
+    if (xml.empty()) return nullptr;
 
     ComPtr<IStream> stream;
     stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(xml.data()),
@@ -752,27 +853,41 @@ void D2DRenderer::DrawAppIcon(const D2D1_RECT_F& rc) {
     }
 }
 
-ComPtr<IDWriteTextFormat> D2DRenderer::GetFormat(float fontSize, DWRITE_FONT_WEIGHT weight, bool monospace) {
+ComPtr<IDWriteTextFormat> D2DRenderer::GetAlignedFormat(float fontSize,
+                                                        DWRITE_FONT_WEIGHT weight,
+                                                        bool monospace,
+                                                        DWRITE_TEXT_ALIGNMENT hAlign,
+                                                        DWRITE_PARAGRAPH_ALIGNMENT vAlign,
+                                                        bool wordWrap) {
     if (!dwrite_) return nullptr;
     uint32_t sizeKey = static_cast<uint32_t>(std::lround(fontSize * 100.0f));
-    uint64_t key = (static_cast<uint64_t>(sizeKey) << 16) |
-                   (static_cast<uint64_t>(weight) << 1) |
+    uint64_t key = (static_cast<uint64_t>(sizeKey) << 24) |
+                   (static_cast<uint64_t>(weight) << 8) |
+                   (static_cast<uint64_t>(hAlign & 0x7) << 5) |
+                   (static_cast<uint64_t>(vAlign & 0x3) << 3) |
+                   (wordWrap ? 4ULL : 0ULL) |
                    (monospace ? 1ULL : 0ULL);
 
     auto it = formatCache_.find(key);
     if (it != formatCache_.end()) return it->second;
 
-    const wchar_t* family = monospace ? L"Consolas, Microsoft YaHei UI" : L"Segoe UI, Microsoft YaHei UI";
-    // DirectWrite CreateTextFormat expects a single primary family (with automatic system fallback for CJK!).
     const wchar_t* primaryFamily = monospace ? L"Consolas" : L"Microsoft YaHei UI";
-    (void)family;
-
     ComPtr<IDWriteTextFormat> fmt;
     dwrite_->CreateTextFormat(primaryFamily, nullptr, weight,
                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                               fontSize, L"zh-CN", &fmt);
-    if (fmt) formatCache_[key] = fmt;
+    if (fmt) {
+        fmt->SetTextAlignment(hAlign);
+        fmt->SetParagraphAlignment(vAlign);
+        fmt->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        formatCache_[key] = fmt;
+    }
     return fmt;
+}
+
+ComPtr<IDWriteTextFormat> D2DRenderer::GetFormat(float fontSize, DWRITE_FONT_WEIGHT weight, bool monospace) {
+    return GetAlignedFormat(fontSize, weight, monospace,
+                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
 }
 
 ComPtr<IDWriteTextLayout> D2DRenderer::CreateLayout(std::wstring_view text, float maxWidth, float maxHeight,
@@ -812,6 +927,16 @@ void D2DRenderer::DrawTextStr(std::wstring_view text, const D2D1_RECT_F& rc, flo
                               DWRITE_TEXT_ALIGNMENT hAlign, DWRITE_PARAGRAPH_ALIGNMENT vAlign,
                               bool ellipsis, bool wordWrap, bool monospace) {
     if (text.empty() || !target_) return;
+    if (!ellipsis) {
+        auto fmt = GetAlignedFormat(fontSize, weight, monospace, hAlign, vAlign, wordWrap);
+        if (!fmt) return;
+        if (auto* b = Brush(color)) {
+            target_->DrawTextW(text.data(), static_cast<UINT32>(text.size()), fmt.Get(), rc, b,
+                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        return;
+    }
+
     float w = std::max(1.0f, rc.right - rc.left);
     float h = std::max(1.0f, rc.bottom - rc.top);
     auto layout = CreateLayout(text, w, h, fontSize, weight, wordWrap, monospace);
@@ -819,7 +944,7 @@ void D2DRenderer::DrawTextStr(std::wstring_view text, const D2D1_RECT_F& rc, flo
 
     layout->SetTextAlignment(hAlign);
     layout->SetParagraphAlignment(vAlign);
-    if (ellipsis && dwrite_) {
+    if (dwrite_) {
         ComPtr<IDWriteInlineObject> sign;
         if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(layout.Get(), &sign)) && sign) {
             DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};

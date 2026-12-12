@@ -27,7 +27,8 @@ enum class WindowAction : int {
     ApplyUpdate = 16,
     PreferencesUpdated = 17,
     QueryUiDormant = 18,
-    UiDormantReply = 19
+    UiDormantReply = 19,
+    Prewarm = 20
 };
 
 struct WindowMessage {

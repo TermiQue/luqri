@@ -41,6 +41,7 @@ struct ThemePalette {
     COLORREF mutedRef = 0;
 
     static ThemePalette Detect();
+    static void InvalidateCache() noexcept;
 };
 
 D2D1_COLOR_F ColorFromHex(uint32_t rgb, float alpha = 1.0f) noexcept;
@@ -139,6 +140,12 @@ public:
     // DirectWrite text measurement & drawing.
     ComPtr<IDWriteTextFormat> GetFormat(float fontSize, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
                                         bool monospace = false);
+    ComPtr<IDWriteTextFormat> GetAlignedFormat(float fontSize,
+                                               DWRITE_FONT_WEIGHT weight,
+                                               bool monospace,
+                                               DWRITE_TEXT_ALIGNMENT hAlign,
+                                               DWRITE_PARAGRAPH_ALIGNMENT vAlign,
+                                               bool wordWrap);
     ComPtr<IDWriteTextLayout> CreateLayout(std::wstring_view text, float maxWidth, float maxHeight,
                                            float fontSize, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
                                            bool wordWrap = true, bool monospace = false);
@@ -200,7 +207,15 @@ private:
         std::unordered_map<int, ComPtr<ID2D1SvgDocument>> svgCache;
         float dpi = 96.0f;
     };
+    struct PersistentDcCache {
+        ComPtr<ID2D1DCRenderTarget> dcRt;
+        ComPtr<ID2D1DeviceContext5> dc5;
+        ComPtr<ID2D1SolidColorBrush> solidBrush;
+        ComPtr<ID2D1Bitmap> appIconBitmap;
+        std::unordered_map<int, ComPtr<ID2D1SvgDocument>> svgCache;
+    };
     DcSavedState dcSaved_;
+    PersistentDcCache dcCache_;
     bool dcDrawActive_ = false;
 };
 

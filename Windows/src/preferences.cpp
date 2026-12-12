@@ -566,9 +566,85 @@ Preferences Preferences::CreateDefault() {
     return p;
 }
 
+namespace {
+
+struct CachedPreferencesState {
+    std::mutex mutex;
+    bool valid = false;
+    bool fileExists = false;
+    uint64_t writeTime = 0;
+    uint64_t fileSize = 0;
+    bool hasVolcCreds = false;
+    bool hasAliCreds = false;
+    Preferences prefs;
+};
+
+CachedPreferencesState& PrefsCache() {
+    static CachedPreferencesState s_cache;
+    return s_cache;
+}
+
+bool StatFileSignature(const std::filesystem::path& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        outWriteTime = 0;
+        outSize = 0;
+        return false;
+    }
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
+void InvalidatePrefsCache() noexcept {
+    auto& c = PrefsCache();
+    std::lock_guard lk(c.mutex);
+    c.valid = false;
+}
+
+} // namespace
+
 Preferences Preferences::Load() {
+    const std::filesystem::path settingsPath = SettingsFilePath();
+    uint64_t writeTime = 0;
+    uint64_t fileSize = 0;
+    const bool fileExists = StatFileSignature(settingsPath, writeTime, fileSize);
+
+    if (fileExists) {
+        auto& cache = PrefsCache();
+        std::lock_guard lk(cache.mutex);
+        if (cache.valid && cache.fileExists &&
+            cache.writeTime == writeTime && cache.fileSize == fileSize) {
+            return cache.prefs;
+        }
+    }
+
     const bool hasVolcCreds = HasStoredCredentials(CloudProvider::Volcengine);
     const bool hasAliCreds  = HasStoredCredentials(CloudProvider::Aliyun);
+
+    if (!fileExists) {
+        auto& cache = PrefsCache();
+        std::lock_guard lk(cache.mutex);
+        if (cache.valid && !cache.fileExists &&
+            cache.hasVolcCreds == hasVolcCreds && cache.hasAliCreds == hasAliCreds) {
+            return cache.prefs;
+        }
+    }
+
+    auto storeAndReturn = [&](Preferences result) -> Preferences {
+        auto& cache = PrefsCache();
+        std::lock_guard lk(cache.mutex);
+        cache.valid = true;
+        cache.fileExists = fileExists;
+        cache.writeTime = writeTime;
+        cache.fileSize = fileSize;
+        cache.hasVolcCreds = hasVolcCreds;
+        cache.hasAliCreds = hasAliCreds;
+        cache.prefs = result;
+        return result;
+    };
 
     auto createInitialOrLegacyCreds = [&]() -> Preferences {
         if (!hasVolcCreds && !hasAliCreds) {
@@ -593,12 +669,12 @@ Preferences Preferences::Load() {
         return p;
     };
 
-    auto bytes = TryReadFileBytes(SettingsFilePath());
-    if (!bytes) return createInitialOrLegacyCreds();
+    auto bytes = fileExists ? TryReadFileBytes(settingsPath) : std::nullopt;
+    if (!bytes) return storeAndReturn(createInitialOrLegacyCreds());
 
     try {
         JsonValue root = JsonValue::Parse(*bytes);
-        if (!root.IsObject()) return createInitialOrLegacyCreds();
+        if (!root.IsObject()) return storeAndReturn(createInitialOrLegacyCreds());
 
         Preferences p;
         p.source = root.Str("Source");
@@ -712,9 +788,9 @@ Preferences Preferences::Load() {
         if (auto activeOcr = p.ActiveOcrProvider()) {
             p.ocrProvider = *activeOcr;
         }
-        return p;
+        return storeAndReturn(std::move(p));
     } catch (...) {
-        return createInitialOrLegacyCreds();
+        return storeAndReturn(createInitialOrLegacyCreds());
     }
 }
 
@@ -747,7 +823,22 @@ void Preferences::Save() const {
     }
     root.Set("Bindings", std::move(bindObj));
 
-    WriteFileAtomically(SettingsFilePath(), root.Dump());
+    const std::filesystem::path settingsPath = SettingsFilePath();
+    WriteFileAtomically(settingsPath, root.Dump());
+
+    uint64_t wt = 0;
+    uint64_t sz = 0;
+    if (StatFileSignature(settingsPath, wt, sz)) {
+        auto& cache = PrefsCache();
+        std::lock_guard lk(cache.mutex);
+        cache.valid = true;
+        cache.fileExists = true;
+        cache.writeTime = wt;
+        cache.fileSize = sz;
+        cache.prefs = *this;
+    } else {
+        InvalidatePrefsCache();
+    }
 }
 
 Shortcut Preferences::Binding(const CommandInfo& cmd) const {
@@ -821,8 +912,7 @@ std::optional<CloudProvider> Preferences::ActiveOcrProvider() const {
 }
 
 bool Preferences::HasStoredCredentials(CloudProvider provider) noexcept {
-    std::error_code ec;
-    return std::filesystem::exists(CredentialsFilePath(provider), ec);
+    return GetFileAttributesW(CredentialsFilePath(provider).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 std::optional<Credentials> Preferences::ReadCredentials(CloudProvider provider) {
@@ -861,11 +951,17 @@ void Preferences::SaveCredentials(CloudProvider provider, const Credentials& cre
     } zero{plain};
     auto cipher = DpapiProtect(plain);
     WriteFileAtomically(CredentialsFilePath(provider), cipher);
+    InvalidatePrefsCache();
 }
 
 void Preferences::RemoveCredentials(CloudProvider provider) {
     std::error_code ec;
     std::filesystem::remove(CredentialsFilePath(provider), ec);
+    InvalidatePrefsCache();
+}
+
+bool Preferences::HasStoredSupplierApiKey(std::string_view supplierId) noexcept {
+    return GetFileAttributesW(SupplierKeyFilePath(supplierId).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 std::optional<std::string> Preferences::ReadSupplierApiKey(std::string_view supplierId) {
@@ -1009,20 +1105,23 @@ std::filesystem::path ShortcutPath() {
         return std::filesystem::path(customDir) / kShortcutFileName;
     }
 
-    PWSTR rawPath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_CREATE, nullptr, &rawPath)) && rawPath) {
-        std::filesystem::path dir(rawPath);
-        CoTaskMemFree(rawPath);
-        return dir / kShortcutFileName;
-    }
+    static const std::filesystem::path kCachedStartupShortcut = []() -> std::filesystem::path {
+        PWSTR rawPath = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_CREATE, nullptr, &rawPath)) && rawPath) {
+            std::filesystem::path dir(rawPath);
+            CoTaskMemFree(rawPath);
+            return dir / kShortcutFileName;
+        }
 
-    wchar_t appData[MAX_PATH]{};
-    DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(appData) /
-               L"Microsoft\\Windows\\Start Menu\\Programs\\Startup" / kShortcutFileName;
-    }
-    return {};
+        wchar_t appData[MAX_PATH]{};
+        DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::filesystem::path(appData) /
+                   L"Microsoft\\Windows\\Start Menu\\Programs\\Startup" / kShortcutFileName;
+        }
+        return {};
+    }();
+    return kCachedStartupShortcut;
 }
 
 bool IsConfigured() {

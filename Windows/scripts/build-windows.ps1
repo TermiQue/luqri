@@ -89,6 +89,23 @@ foreach ($rid in $Runtime) {
     & cmake @cmakeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $rid ($LASTEXITCODE)." }
 
+    foreach ($lockedCandidate in @(
+        (Join-Path $buildDir "Release\Luqri.exe"),
+        (Join-Path $outputDir "Luqri.exe")
+    )) {
+        Get-ChildItem -Path (Split-Path -Parent $lockedCandidate) -Filter "Luqri.exe.*.old" -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $lockedCandidate) {
+            try {
+                $probe = [IO.File]::Open($lockedCandidate, 'Open', 'ReadWrite', 'None')
+                $probe.Close()
+            } catch {
+                $retired = "$lockedCandidate.$([DateTime]::UtcNow.Ticks).old"
+                Move-Item -LiteralPath $lockedCandidate -Destination $retired -Force
+            }
+        }
+    }
+
     & cmake --build $buildDir --config Release --parallel | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Luqri native build failed for $rid ($LASTEXITCODE)." }
 
@@ -100,7 +117,9 @@ foreach ($rid in $Runtime) {
         throw "Expected built executable was not found at $builtExe."
     }
 
-    Get-ChildItem -Path $outputDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    Get-ChildItem -Path $outputDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike "Luqri.exe.*.old" } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item -LiteralPath $builtExe -Destination (Join-Path $outputDir 'Luqri.exe') -Force
     Copy-Item -LiteralPath (Join-Path $root 'Lucide-LICENSE.txt') -Destination (Join-Path $outputDir 'Lucide-LICENSE.txt') -Force
     Write-Output (Join-Path $outputDir 'Luqri.exe')

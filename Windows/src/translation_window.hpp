@@ -39,6 +39,7 @@ public:
 
     void Dismiss();
     void Destroy() noexcept;
+    void Prewarm();
     void RefreshPreferences();
 
     [[nodiscard]] bool IsVisible() const noexcept;

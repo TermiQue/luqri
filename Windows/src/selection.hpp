@@ -6,14 +6,22 @@ namespace luqri {
 
 class SelectionReader {
 public:
-    SelectionReader() = default;
+    SelectionReader();
+    ~SelectionReader();
 
-    // Reads selected text from foreground window (UI Automation with OLE Clipboard Ctrl+C fallback).
+    SelectionReader(const SelectionReader&) = delete;
+    SelectionReader& operator=(const SelectionReader&) = delete;
+
+    // Reads selected text from foreground window (persistent pre-warmed UIA worker + fast Ctrl+C fallback).
     std::optional<std::string> Read(HWND foregroundWindow, const CancellationToken& token = {});
 
 private:
+    struct UiaWorker;
+
+    void EnsureWorkerLocked();
+
     std::mutex mutex_;
-    std::shared_ptr<std::atomic<bool>> uiaRunning_{std::make_shared<std::atomic<bool>>(false)};
+    std::shared_ptr<UiaWorker> worker_;
 };
 
 } // namespace luqri

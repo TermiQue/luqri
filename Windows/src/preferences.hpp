@@ -188,6 +188,7 @@ public:
     static void RemoveCredentials(CloudProvider provider);
 
     static std::optional<std::string> ReadSupplierApiKey(std::string_view supplierId);
+    static bool HasStoredSupplierApiKey(std::string_view supplierId) noexcept;
     static void SaveSupplierApiKey(std::string_view supplierId, std::string_view apiKey);
     static void RemoveSupplierApiKey(std::string_view supplierId);
 

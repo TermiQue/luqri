@@ -186,6 +186,14 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
             break;
         }
 
+        case WindowAction::Prewarm: {
+            if (msg.sequence != 0) sequence_ = msg.sequence;
+            idleSent_ = false;
+            preferences_ = Preferences::Load();
+            EnsureTranslationWindow().Prewarm();
+            break;
+        }
+
         case WindowAction::Settings: {
             if (msg.sequence != 0) sequence_ = msg.sequence;
             idleSent_ = false;

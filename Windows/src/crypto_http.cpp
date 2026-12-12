@@ -299,18 +299,21 @@ std::filesystem::path ExecutableDirectory() {
 }
 
 std::filesystem::path LocalAppDataLuqriDirectory() {
-    PWSTR rawPath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &rawPath)) && rawPath) {
-        std::filesystem::path p(rawPath);
-        CoTaskMemFree(rawPath);
-        return p / L"Luqri";
-    }
-    wchar_t envBuf[MAX_PATH]{};
-    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(envBuf) / L"Luqri";
-    }
-    return std::filesystem::temp_directory_path() / L"Luqri";
+    static const std::filesystem::path kCachedDir = []() -> std::filesystem::path {
+        PWSTR rawPath = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &rawPath)) && rawPath) {
+            std::filesystem::path p(rawPath);
+            CoTaskMemFree(rawPath);
+            return p / L"Luqri";
+        }
+        wchar_t envBuf[MAX_PATH]{};
+        DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::filesystem::path(envBuf) / L"Luqri";
+        }
+        return std::filesystem::temp_directory_path() / L"Luqri";
+    }();
+    return kCachedDir;
 }
 
 AppEdition DetectAppEdition() noexcept {
@@ -403,6 +406,13 @@ HttpClient::HttpClient() {
                            WINHTTP_NO_PROXY_NAME,
                            WINHTTP_NO_PROXY_BYPASS,
                            0);
+    if (session_) {
+        // Enable HTTP/2 connection multiplexing on Windows 10/11 for faster repeated translation/OCR calls.
+        DWORD http2Flag = 0x1; // WINHTTP_PROTOCOL_FLAG_HTTP2
+        WinHttpSetOption(static_cast<HINTERNET>(session_),
+                         133 /* WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL */,
+                         &http2Flag, sizeof(http2Flag));
+    }
 }
 
 HttpClient::~HttpClient() {

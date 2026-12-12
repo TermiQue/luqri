@@ -1000,6 +1000,31 @@ void TranslationWindow::Destroy() noexcept {
     }
 }
 
+void TranslationWindow::Prewarm() {
+    if (!EnsureWindow()) return;
+    SetWindowCloaked(hwnd_, true);
+    SetSourceWideText(L"", false);
+    RecalculateLayoutAndResize();
+
+    // Warm up the primary ID2D1HwndRenderTarget (D3D/WARP pipeline, DirectWrite glyph cache, and SVGs)
+    Render();
+
+    // Warm up the persistent ID2D1DCRenderTarget cache used for zero-flash cloaked uncloak frames
+    if (HDC hdc = GetDC(hwnd_)) {
+        RECT cli{};
+        GetClientRect(hwnd_, &cli);
+        if (cli.right <= cli.left || cli.bottom <= cli.top) {
+            cli = RECT{0, 0, 420, 240};
+        }
+        float dpi = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd_)));
+        if (renderer_.BeginDrawDC(hdc, cli, dpi, false)) {
+            Render();
+            renderer_.EndDrawDC();
+        }
+        ReleaseDC(hwnd_, hdc);
+    }
+}
+
 void TranslationWindow::RefreshPreferences() {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
     if (!loadingInput_) {
@@ -2244,6 +2269,7 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
 
         case WM_SETTINGCHANGE: {
+            ThemePalette::InvalidateCache();
             ThemePalette latest = ThemePalette::Detect();
             if (latest.dark != self->palette_.dark) {
                 self->palette_ = latest;

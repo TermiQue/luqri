@@ -29,6 +29,7 @@ constexpr UINT_PTR kTimerHourlyOcrAudit      = 2;
 constexpr UINT_PTR kTimerInitUpdateCheck     = 3;
 constexpr UINT_PTR kTimerPeriodicUpdateCheck = 4;
 constexpr UINT_PTR kTimerIdleSilentApply     = 5;
+constexpr UINT_PTR kTimerPrewarmFrontend     = 6;
 
 constexpr UINT kMenuIdTranslate           = 101;
 constexpr UINT kMenuIdRecognize           = 102;
@@ -383,6 +384,11 @@ int ResidentApp::Run() {
     SetTimer(hwnd_, kTimerInitOcrAudit, 30 * 1000, nullptr);
     SetTimer(hwnd_, kTimerHourlyOcrAudit, 3600 * 1000, nullptr);
 
+    // Pre-warm UI session + Direct2D/RichEdit window in standard (non-lightweight) mode for <5ms first hotkey wake-up
+    if (!preferences_.lightweightMode) {
+        SetTimer(hwnd_, kTimerPrewarmFrontend, 250, nullptr);
+    }
+
     // Schedule initial (8s, or 500ms when LUQRI_UPDATE_URL override is active) and periodic (6h) automatic update checks
     wchar_t customUpdBuf[8]{};
     UINT initCheckDelayMs = (GetEnvironmentVariableW(L"LUQRI_UPDATE_URL", customUpdBuf, 8) > 0)
@@ -410,6 +416,7 @@ int ResidentApp::Run() {
     KillTimer(hwnd_, kTimerHourlyOcrAudit);
     KillTimer(hwnd_, kTimerInitUpdateCheck);
     KillTimer(hwnd_, kTimerPeriodicUpdateCheck);
+    KillTimer(hwnd_, kTimerPrewarmFrontend);
     if (silentApplyTimerRunning_) {
         KillTimer(hwnd_, kTimerIdleSilentApply);
         silentApplyTimerRunning_ = false;
@@ -436,6 +443,17 @@ void ResidentApp::TriggerCommand(Command cmd, HWND fgWnd, POINT cursorPt) {
     CancelActiveSelection();
 
     if (cmd == Command::Translate && IsExternalWindow(fgWnd)) {
+        // Pre-spawn / warm up the frontend UI process in parallel while reading foreground selection!
+        bool wasCold = (!frontendSession_ || frontendSession_->IsClosed() ||
+                        !frontendProcess_.IsValid() ||
+                        WaitForSingleObject(frontendProcess_.Get(), 0) != WAIT_TIMEOUT);
+        if (auto session = EnsureFrontendSession(); session && wasCold) {
+            WindowMessage pw;
+            pw.action = WindowAction::Prewarm;
+            pw.sequence = ++frontendSequence_;
+            session->TrySend(pw);
+        }
+
         auto cancelSrc = std::make_shared<CancellationSource>();
         {
             std::lock_guard lock(selectionCancelMutex_);
@@ -518,6 +536,20 @@ void ResidentApp::OpenSettings(std::optional<int> jumpSection) {
     msg.sequence = ++frontendSequence_;
     msg.jumpSection = jumpSection;
     session->TrySend(msg);
+}
+
+void ResidentApp::PrewarmFrontendIfStandardMode() {
+    if (applyingHotUpdate_) return;
+    ReloadPreferencesPreservingBindings();
+    if (preferences_.lightweightMode) return;
+
+    auto session = EnsureFrontendSession();
+    if (!session) return;
+
+    WindowMessage pw;
+    pw.action = WindowAction::Prewarm;
+    pw.sequence = ++frontendSequence_;
+    session->TrySend(pw);
 }
 
 std::shared_ptr<WindowSession> ResidentApp::EnsureFrontendSession() {
@@ -746,6 +778,9 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
 
         case WindowAction::PreferencesUpdated: {
             ReloadPreferencesPreservingBindings();
+            if (!preferences_.lightweightMode) {
+                PrewarmFrontendIfStandardMode();
+            }
             if (preferences_.autoCheckUpdates && preferences_.autoInstallUpdates &&
                 latestManifest_.has_value() &&
                 CompareVersionStrings(latestManifest_->version, LUQRI_VERSION_STR) > 0 &&
@@ -1387,6 +1422,11 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (wParam == kTimerIdleSilentApply) {
                 self->TrySilentUpdateIfIdle();
+                return 0;
+            }
+            if (wParam == kTimerPrewarmFrontend) {
+                KillTimer(hwnd, kTimerPrewarmFrontend);
+                self->PrewarmFrontendIfStandardMode();
                 return 0;
             }
             break;

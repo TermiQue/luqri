@@ -941,7 +941,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 } else if (sup.kind == SupplierKind::Google || sup.kind == SupplierKind::Edge) {
                     tag = L"免费";
                 } else if (sup.kind == SupplierKind::OpenAiCompatible) {
-                    bool hasKey = Preferences::ReadSupplierApiKey(sup.id).has_value();
+                    bool hasKey = Preferences::HasStoredSupplierApiKey(sup.id);
                     tag = hasKey ? L"已配置密钥" : (sup.allowKeyless ? L"免费" : L"未配置密钥");
                 } else if (auto mp = sup.MeteredProvider()) {
                     tag = Preferences::HasStoredCredentials(*mp) ? L"已配置密钥" : L"未配置密钥";
@@ -1028,7 +1028,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                     drawFlatButton(saveBtn, L"保存配置", saveFb, canSave);
 
                     float statusRight = saveBtn.left - 8.0f;
-                    if (Preferences::ReadSupplierApiKey(sup.id).has_value()) {
+                    if (Preferences::HasStoredSupplierApiKey(sup.id)) {
                         D2D1_RECT_F clrBtn = D2D1::RectF(saveBtn.left - 84.0f, ey, saveBtn.left - 8.0f, ey + 26.0f);
                         auto clrFb = registerHit(ControlKind::EditorClearKeyBtn, clrBtn, true, true, 0, sup.id);
                         drawFlatButton(clrBtn, L"移除密钥", clrFb, true, true);
@@ -3266,6 +3266,7 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         case WM_SETTINGCHANGE: {
+            ThemePalette::InvalidateCache();
             self->palette_ = ThemePalette::Detect();
             self->ApplyThemeAndBackdrop();
             self->UpdateAnimationTimer();
