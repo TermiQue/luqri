@@ -1,0 +1,66 @@
+#include <windows.h>
+#include "src/resources.hpp"
+
+#pragma code_page(65001)
+
+IDI_LUQRI_APP ICON "Luqri.ico"
+
+IDR_SVG_CHECK           RT_SVG_DATA "Icons/check.svg"
+IDR_SVG_CHEVRON_DOWN    RT_SVG_DATA "Icons/chevron-down.svg"
+IDR_SVG_CHEVRON_RIGHT   RT_SVG_DATA "Icons/chevron-right.svg"
+IDR_SVG_CLIPBOARD_PASTE RT_SVG_DATA "Icons/clipboard-paste.svg"
+IDR_SVG_COMPASS         RT_SVG_DATA "Icons/compass.svg"
+IDR_SVG_COPY            RT_SVG_DATA "Icons/copy.svg"
+IDR_SVG_FLAME           RT_SVG_DATA "Icons/flame.svg"
+IDR_SVG_GLOBE           RT_SVG_DATA "Icons/globe.svg"
+IDR_SVG_INFO            RT_SVG_DATA "Icons/info.svg"
+IDR_SVG_KEYBOARD        RT_SVG_DATA "Icons/keyboard.svg"
+IDR_SVG_LANGUAGES       RT_SVG_DATA "Icons/languages.svg"
+IDR_SVG_LIGHTBULB       RT_SVG_DATA "Icons/lightbulb.svg"
+IDR_SVG_MINUS           RT_SVG_DATA "Icons/minus.svg"
+IDR_SVG_PIN             RT_SVG_DATA "Icons/pin.svg"
+IDR_SVG_PLUS            RT_SVG_DATA "Icons/plus.svg"
+IDR_SVG_SCAN_TEXT       RT_SVG_DATA "Icons/scan-text.svg"
+IDR_SVG_SERVER          RT_SVG_DATA "Icons/server.svg"
+IDR_SVG_SETTINGS        RT_SVG_DATA "Icons/settings.svg"
+IDR_SVG_SHIELD_CHECK    RT_SVG_DATA "Icons/shield-check.svg"
+IDR_SVG_SPARKLES        RT_SVG_DATA "Icons/sparkles.svg"
+IDR_SVG_SQUARE          RT_SVG_DATA "Icons/square.svg"
+IDR_SVG_TV              RT_SVG_DATA "Icons/tv.svg"
+IDR_SVG_VOLUME_2        RT_SVG_DATA "Icons/volume-2.svg"
+IDR_SVG_X               RT_SVG_DATA "Icons/x.svg"
+IDR_SVG_SETTINGS_2      RT_SVG_DATA "Icons/settings-2.svg"
+IDR_SVG_TYPE            RT_SVG_DATA "Icons/type.svg"
+IDR_SVG_IMAGE           RT_SVG_DATA "Icons/image.svg"
+IDR_SVG_LOG_OUT         RT_SVG_DATA "Icons/log-out.svg"
+IDR_SVG_CIRCLE_ARROW_UP RT_SVG_DATA "Icons/circle-arrow-up.svg"
+IDR_SVG_WINDOWS_GRID    RT_SVG_DATA "Icons/windows-grid.svg"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     1,0,2,0
+PRODUCTVERSION  1,0,2,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "Luqri"
+            VALUE "FileDescription",  "Luqri 轻量级原生识别翻译工具"
+            VALUE "FileVersion",      "1.0.2.0"
+            VALUE "InternalName",     "Luqri"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "Luqri.exe"
+            VALUE "ProductName",      "Luqri"
+            VALUE "ProductVersion",   "1.0.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

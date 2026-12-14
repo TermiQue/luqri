@@ -5,3 +5,4 @@ xcuserdata/
 *.xcuserstate
 /Windows/bin/
 /Windows/obj/
+/Windows/build/
