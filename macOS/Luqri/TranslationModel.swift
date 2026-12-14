@@ -116,6 +116,7 @@ final class TranslationModel {
     @ObservationIgnored private var activeJobs: [Provider: UUID] = [:]
     private(set) var isTranslating = false
     private(set) var appleJob: TranslationJob?
+    @ObservationIgnored private var detectionTask: Task<Void, Never>?
     @ObservationIgnored private var inputTask: Task<Void, Never>?
     @ObservationIgnored private var cloudTasks: [Provider: Task<Void, Never>] = [:]
 
@@ -148,7 +149,11 @@ final class TranslationModel {
             if provider == .apple { appleJob = nil }
             outputs[provider]?.value = .idle
             cloudTasks.removeValue(forKey: provider)?.cancel()
-            if activeJobs.isEmpty, isTranslating { isTranslating = false }
+            if !outputs.values.contains(where: { $0.value == .translating }) {
+                detectionTask?.cancel()
+                detectionTask = nil
+                isTranslating = false
+            }
         }
         defaults.set(enabledProviders.map(\.rawValue), forKey: "enabledTranslationProviders")
     }
@@ -188,12 +193,31 @@ final class TranslationModel {
         guard hasText, let range = CloudText.trimmedRange(in: text[...]) else { return }
         let input = range == text.startIndex..<text.endIndex ? text : String(text[range])
         clearResults()
-        let destination = target ?? automaticTarget(for: input)
         isTranslating = true
-        for provider in enabledProviders {
+        for provider in enabledProviders { outputs[provider]?.value = .translating }
+        if let target {
+            startJobs(input, destination: target)
+        } else if let source {
+            startJobs(input, destination: source.isChinese ? .english : .simplifiedChinese)
+        } else {
+            detectionTask = Task(priority: .userInitiated) { [weak self] in
+                guard !Task.isCancelled else { return }
+                let destination = await Self.automaticTarget(for: input)
+                guard let self, !Task.isCancelled else { return }
+                self.detectionTask = nil
+                self.startJobs(input, destination: destination)
+            }
+        }
+    }
+
+    private func startJobs(_ input: String, destination: Language) {
+        for provider in enabledProviders where output(for: provider) == .translating {
+            if provider == .apple, source == destination {
+                outputs[provider]?.value = .failed("原文和译文语言相同，请选择其他语言。")
+                continue
+            }
             let job = TranslationJob(text: input, provider: provider, source: source, target: destination)
             activeJobs[provider] = job.id
-            outputs[provider]?.value = .translating
             if provider == .apple {
                 appleJob = job
                 continue
@@ -208,6 +232,7 @@ final class TranslationModel {
                 }
             }
         }
+        if activeJobs.isEmpty { isTranslating = false }
     }
 
     nonisolated func appleAction(for job: TranslationJob) -> (TranslationSession) async -> Void {
@@ -240,12 +265,11 @@ final class TranslationModel {
         }
     }
 
-    private func automaticTarget(for input: String) -> Language {
-        if let source { return source.isChinese ? .english : .simplifiedChinese }
+    private nonisolated static func automaticTarget(for input: String) async -> Language {
         let sample = String(input.prefix(512))
         let detected = NLLanguageRecognizer.dominantLanguage(for: sample)
         if detected == .simplifiedChinese || detected == .traditionalChinese { return .english }
-        if detected == nil, sample.range(of: "\\p{Han}", options: .regularExpression) != nil {
+        if detected == nil, sample.contains(/\p{Han}/) {
             return .english
         }
         return .simplifiedChinese
@@ -258,6 +282,8 @@ final class TranslationModel {
     }
 
     private func clearResults() {
+        detectionTask?.cancel()
+        detectionTask = nil
         activeJobs.removeAll()
         if isTranslating { isTranslating = false }
         if appleJob != nil { appleJob = nil }
@@ -281,16 +307,28 @@ final class TranslationModel {
     }
 
     private static func message(for error: any Error) -> String {
+        if error is CancellationError { return "翻译已取消。" }
         guard let translationError = error as? TranslationError else { return error.localizedDescription }
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            switch translationError {
+            case .notInstalled: return "请先下载 Apple 翻译所需的语言包。"
+            case .alreadyCancelled: return "Apple 翻译已取消。"
+            default: break
+            }
+        }
+        #endif
         switch translationError {
-        case .nothingToTranslate, .unsupportedLanguagePairing:
+        case .nothingToTranslate:
+            return "未找到可翻译的文字。"
+        case .unsupportedLanguagePairing:
             return "当前语言组合无法翻译，请更换原文语言或译文语言。"
         case .unsupportedSourceLanguage, .unsupportedTargetLanguage:
             return "Apple 翻译不支持该语言，请更换语言。"
         case .unableToIdentifyLanguage:
             return "无法识别原文语言，请手动选择原文语言。"
         default:
-            return "Apple 翻译未完成。请确认语言已下载，再试一次。"
+            return "Apple 翻译未完成，请重试。"
         }
     }
 }

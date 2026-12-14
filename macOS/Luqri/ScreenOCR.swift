@@ -32,9 +32,9 @@ enum OCRProvider: String, CaseIterable, Identifiable, Codable {
         Self(rawValue: defaults.string(forKey: preferenceKey) ?? "") ?? .appleVision
     }
 
-    func recognize(_ image: consuming CGImage) async throws -> String {
+    func recognize(_ image: consuming CGImage, source: Language? = nil) async throws -> String {
         switch self {
-        case .appleVision: try await ScreenOCR.recognize(consume image)
+        case .appleVision: try await ScreenOCR.recognize(consume image, source: source)
         case .volcengine: try await VolcengineOCR.recognize(consume image)
         case .aliyun: try await Aliyun.recognize(consume image)
         }
@@ -51,9 +51,9 @@ enum ScreenOCR {
     private static let jobs = SerialWorkQueue()
     private static let worker = DispatchQueue(label: "com.termique.luqri.vision", qos: .userInitiated)
 
-    static func recognize(_ image: CGImage) async throws -> String {
+    static func recognize(_ image: CGImage, source: Language?) async throws -> String {
         try await jobs.run {
-            let recognition = Recognition()
+            let recognition = Recognition(source: source)
             return try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 let text = try await withCheckedThrowingContinuation { continuation in
@@ -69,15 +69,36 @@ enum ScreenOCR {
         }
     }
 
+    // Match the active Vision revision, including region-specific identifiers like pt-BR.
+    private static let supportedLanguages: [String] = {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        return (try? request.supportedRecognitionLanguages()) ?? []
+    }()
+
+    static func recognitionLanguages(for source: Language, supported: [String]) -> [String] {
+        func match(_ language: Language) -> String? {
+            supported.first { $0 == language.rawValue || $0.hasPrefix(language.rawValue + "-") }
+        }
+        guard let primary = match(source) else { return [] }
+        // Screenshots often contain English UI labels alongside the source text.
+        if source != .english, let english = match(.english) { return [primary, english] }
+        return [primary]
+    }
+
     // Vision permits cancellation from another thread. Processing and results stay on the worker.
     private final class Recognition: @unchecked Sendable {
         private let request = VNRecognizeTextRequest()
         private let cancelled = OSAllocatedUnfairLock(initialState: false)
 
-        init() {
+        init(source: Language?) {
             request.recognitionLevel = .accurate
-            request.automaticallyDetectsLanguage = true
             request.usesLanguageCorrection = true
+            let languages = source.map {
+                ScreenOCR.recognitionLanguages(for: $0, supported: ScreenOCR.supportedLanguages)
+            } ?? []
+            request.automaticallyDetectsLanguage = languages.isEmpty
+            if !languages.isEmpty { request.recognitionLanguages = languages }
         }
 
         func cancel() {
@@ -94,8 +115,12 @@ enum ScreenOCR {
                     try checkCancellation()
                     throw error
                 }
+                try checkCancellation()
                 let width = image.width, height = image.height
-                let lines = (request.results ?? []).lazy.compactMap { observation -> OCRLine? in
+                let observations = (request.results ?? []).lazy.prefix { _ in
+                    !self.cancelled.withLock { $0 }
+                }
+                let lines = observations.compactMap { observation -> OCRLine? in
                     guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty else { return nil }
                     return OCRLine(text: text, bounds: VNImageRectForNormalizedRect(observation.boundingBox, width, height))

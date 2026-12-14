@@ -13,7 +13,7 @@ enum ShortcutEdit: Codable {
 
 enum WindowOperation: Codable {
     case translate(text: String, provider: Provider, source: Language?, target: Language)
-    case recognize(UUID)
+    case recognize(UUID, source: Language?)
     case usage(CloudMeter, forceRefresh: Bool)
 }
 
