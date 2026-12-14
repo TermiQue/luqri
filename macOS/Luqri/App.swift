@@ -198,10 +198,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case .aliyun: return WindowResult(text: try await Aliyun.translate(job))
             case .apple: throw CloudFailure("Apple 翻译需要翻译窗口。")
             }
-        case .recognize(let id):
+        case .recognize(let id, let source):
             guard let pendingOCR, pendingOCR.id == id else { throw CancellationError() }
             self.pendingOCR = nil
-            let text = try await pendingOCR.provider.recognize(pendingOCR.screenshot.takeImage())
+            let text = try await pendingOCR.provider.recognize(pendingOCR.screenshot.takeImage(), source: source)
             return WindowResult(text: text)
         case .usage(let meter, let forceRefresh):
             let usage = try await meter.read(meter.account.load(), forceRefresh: forceRefresh)
@@ -219,7 +219,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             if let screenshot {
                 showTranslation(appearance: NSAppearance(named: .aqua), screenshot: screenshot) { [weak self] in
                     guard let self else { throw CancellationError() }
-                    let reply = try await self.request(.recognize(screenshot))
+                    let reply = try await self.request(.recognize(screenshot, source: self.model.source))
                     guard let text = reply.text else { throw OCRFailure.noText }
                     return text
                 }
