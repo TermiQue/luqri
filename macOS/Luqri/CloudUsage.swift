@@ -74,6 +74,17 @@ enum CloudMeter: String, Codable, Sendable {
         }
     }
 
+    static func invalidate(_ account: CloudAccount) async {
+        switch account {
+        case .volcengine:
+            await Volcengine.translationQuota.invalidate()
+            await VolcengineOCR.usage.invalidate()
+        case .aliyun:
+            await Aliyun.translationQuota.invalidate()
+            await Aliyun.ocrQuota.invalidate()
+        }
+    }
+
     func storage(for credentials: CloudCredentials) -> URL {
         let fingerprint = CloudDigest.hex(SHA256.hash(data: Data(credentials.accessKey.utf8)))
         return CloudCredentials.directory.appendingPathComponent("Usage", isDirectory: true)
@@ -124,6 +135,10 @@ actor MonthlyQuota {
     nonisolated static func cachedUsage(at url: URL, now: Date) throws -> CloudUsageSnapshot? {
         guard let record = try load(at: url, month: CloudBilling.period(at: now)) else { return nil }
         return CloudUsageSnapshot(used: record.used, checkedAt: record.checkedAt)
+    }
+
+    func invalidate() {
+        lastRefresh = nil
     }
 
     func read(_ credentials: CloudCredentials, forceRefresh: Bool) async throws -> Decimal {
@@ -258,6 +273,11 @@ actor VolcengineOCRUsage {
         }
         let pending = try loadPending(at: url.appendingPathExtension("pending"), excluding: history.ids)
         return CloudUsageSnapshot(used: Decimal(history.ids.count + pending.count), checkedAt: history.synchronizedThrough)
+    }
+
+    func invalidate() {
+        state = nil
+        credentials = nil
     }
 
     func read(
