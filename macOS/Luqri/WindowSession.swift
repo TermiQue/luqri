@@ -31,6 +31,9 @@ enum WindowMessage: Codable {
     case ocrChanged(OCRProvider)
     case updateStatus(UpdateStatus)
     case checkForUpdates
+    case startUpdateDownload
+    case cancelUpdateDownload
+    case reopenUpdateInstaller
     case autoCheckUpdatesChanged(Bool)
     case request(UUID, WindowOperation)
     case cancel(UUID)

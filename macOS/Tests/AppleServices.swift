@@ -1,5 +1,8 @@
 import AppKit
 import Carbon
+import CryptoKit
+import Network
+import os
 import Translation
 
 @main
@@ -10,7 +13,8 @@ struct AppleServicesTests {
         testSuppliersAndMigration()
         testOpenAICompatibleHelpers()
         testEnhancedShortcuts()
-        testUpdateCheckerAndSemVer()
+        try await testUpdateCheckerV2()
+        testSharedTextHelpers()
         print("All macOS tests passed")
     }
 
@@ -196,36 +200,236 @@ struct AppleServicesTests {
         precondition(decoded.isStandardCarbonHotKey && !decoded.doubleTap && !decoded.modifierOnly && decoded.mouseButton == .none)
     }
 
-    static func testUpdateCheckerAndSemVer() {
-        precondition(SemVer.parse("1.0.3")! > SemVer.parse("1.0.2")!)
-        precondition(SemVer.parse("v1.1.0")! > SemVer.parse("1.1.0-beta.2")!)
-        precondition(SemVer.parse("1.1.0-beta.2")! > SemVer.parse("1.1.0-beta.1")!)
-        precondition(SemVer.parse("1.0.2")! == SemVer.parse("v1.0.2+build.9")!)
+    static func testUpdateCheckerV2() async throws {
+        // 1. Strict ReleaseVersion parsing and numeric comparison.
+        precondition(ReleaseVersion.parse("1.0.4")! > ReleaseVersion.parse("1.0.3")!)
+        precondition(ReleaseVersion.parse("1.10.0")! > ReleaseVersion.parse("1.2.9")!)
+        precondition(ReleaseVersion.parse("0.0.0")! < ReleaseVersion.parse("0.0.1")!)
+        precondition(ReleaseVersion.parse("v1.0.4") == nil)
+        precondition(ReleaseVersion.parse("1.0") == nil)
+        precondition(ReleaseVersion.parse("1.0.4.0") == nil)
+        precondition(ReleaseVersion.parse("01.0.4") == nil)
+        precondition(ReleaseVersion.parse("1.0.4-beta.1") == nil)
+        precondition(ReleaseVersion.parse("1.0.4+build.1") == nil)
+        precondition(ReleaseVersion.parse(" 1.0.4") == nil)
 
-        let manifestJSON = """
+        // 2. Strict schemaVersion 2 manifest validation.
+        let validManifestJSON = """
         {
-          "schemaVersion": 1,
+          "schemaVersion": 2,
           "version": "1.1.0",
-          "tag": "v1.1.0",
-          "releaseUrl": "https://github.com/TermiQue/luqri/releases/tag/v1.1.0",
-          "notes": "1. 支持多供应商\\n2. 优化设置界面",
-          "macos": {
-            "universal": {
-              "dmg": {
-                "url": "https://github.com/TermiQue/luqri/releases/download/v1.1.0/Luqri-1.1.0-universal.dmg"
-              }
+          "packages": {
+            "Luqri-macOS-arm64.dmg": {
+              "size": 1142682,
+              "sha256": "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df"
+            },
+            "Luqri-Setup-Windows-x64.exe": {
+              "size": 2505837,
+              "sha256": "326920a3cae336a0ff4e56e7aa93e50e2fbab5dd8ff49a103939e9bee9d511be"
+            },
+            "Luqri-Setup-Windows-arm64.exe": {
+              "size": 2463113,
+              "sha256": "e008dcd551b71fe4c0b87f91d9154f3d1d532c16df10ce7e296cb3592cd74017"
             }
           }
         }
-        """.data(using: .utf8)!
-        let available = UpdateChecker.parseManifest(data: manifestJSON, currentVersion: "1.0.2")
+        """
+        let validData = Data(validManifestJSON.utf8)
+
+        let available = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.4", architecture: .arm64)
         precondition(available.phase == .available)
         precondition(available.latestVersion == "1.1.0")
-        precondition(available.downloadURL == "https://github.com/TermiQue/luqri/releases/download/v1.1.0/Luqri-1.1.0-universal.dmg")
-        precondition(available.notes?.contains("支持多供应商") == true)
+        precondition(available.target?.filename == "Luqri-macOS-arm64.dmg")
+        precondition(available.target?.size == 1142682)
+        precondition(available.target?.sha256 == "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df")
+        precondition(available.target?.downloadURL == "https://github.com/TermiQue/luqri/releases/download/v1.1.0/Luqri-macOS-arm64.dmg")
+        precondition(available.target?.releaseURL == "https://github.com/TermiQue/luqri/releases/tag/v1.1.0")
 
-        let upToDate = UpdateChecker.parseManifest(data: manifestJSON, currentVersion: "1.1.0")
-        precondition(upToDate.phase == .upToDate)
+        // Equal or lower remote version must not downgrade.
+        let upToDate = UpdateChecker.parseManifest(data: validData, currentVersion: "1.1.0", architecture: .arm64)
+        precondition(upToDate.phase == .upToDate && upToDate.target == nil)
+        let noDowngrade = UpdateChecker.parseManifest(data: validData, currentVersion: "1.2.0", architecture: .arm64)
+        precondition(noDowngrade.phase == .upToDate && noDowngrade.target == nil)
+
+        // Unsupported architecture must fail cleanly without target.
+        let unsupportedArch = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.4", architecture: .unsupported)
+        precondition(unsupportedArch.phase == .failed && unsupportedArch.target == nil)
+
+        // UTF-8 BOM rejected.
+        var bomData = Data([0xEF, 0xBB, 0xBF])
+        bomData.append(validData)
+        precondition(UpdateChecker.parseManifest(data: bomData, currentVersion: "1.0.4", architecture: .arm64).phase == .failed)
+
+        // Invalid manifests: wrong schemaVersion, float schemaVersion, duplicate keys, extra fields, missing package, bad sha256/size.
+        let invalidManifests: [String] = [
+            validManifestJSON.replacingOccurrences(of: "\"schemaVersion\": 2", with: "\"schemaVersion\": 1"),
+            validManifestJSON.replacingOccurrences(of: "\"schemaVersion\": 2", with: "\"schemaVersion\": 2.0"),
+            validManifestJSON.replacingOccurrences(of: "\"schemaVersion\": 2", with: "\"schemaVersion\": true"),
+            validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"v1.1.0\""),
+            validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"1.1.0\", \"notes\": \"extra\""),
+            validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"1.1.0\", \"version\": \"1.1.0\""),
+            validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 0"),
+            validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 1142682.0"),
+            validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 1142682, \"url\": \"https://example.com/a.dmg\""),
+            validManifestJSON.replacingOccurrences(of: "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df",
+                                                   with: "BCA8E368295BFC09E894FF4EBABAFC18B8BB8F826D8D2D318EE7A4FDFD2089DF"),
+            validManifestJSON.replacingOccurrences(of: "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df",
+                                                   with: "sha256:bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df"),
+            """
+            {
+              "schemaVersion": 2,
+              "version": "1.1.0",
+              "packages": {
+                "Luqri-macOS-arm64.dmg": {
+                  "size": 1142682,
+                  "sha256": "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df"
+                }
+              }
+            }
+            """
+        ]
+        for bad in invalidManifests {
+            let status = UpdateChecker.parseManifest(data: Data(bad.utf8), currentVersion: "1.0.4", architecture: .arm64)
+            precondition(status.phase == .failed, "Expected invalid manifest to fail: \(bad)")
+        }
+
+        // 3. HTTPS URL validation.
+        precondition(UpdateChecker.isAllowedURL("https://github.com/TermiQue/luqri/releases/latest", allowLoopback: false))
+        precondition(!UpdateChecker.isAllowedURL("http://github.com/TermiQue/luqri/releases/latest", allowLoopback: false))
+        precondition(!UpdateChecker.isAllowedURL("http://127.0.0.1:8080/latest.json", allowLoopback: false))
+        precondition(UpdateChecker.isAllowedURL("http://127.0.0.1:8080/latest.json", allowLoopback: true))
+        precondition(!UpdateChecker.isAllowedURL("http://example.com/latest.json", allowLoopback: true))
+
+        // 4. End-to-end download, verification, mismatch cleanup, and startup verification.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("LuqriUpdateTests.\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let payload = Data("Luqri-v1.1.0-verified-dmg-payload".utf8)
+        let digest = CloudDigest.hex(SHA256.hash(data: payload))
+
+        let server = try LoopbackHTTPServer(routes: [
+            "/releases/download/v1.1.0/Luqri-macOS-arm64.dmg": .body(200, payload),
+            "/releases/download/v1.1.0/bad-hash.dmg": .body(200, Data("corrupted-dmg-bytes-same-length!!".utf8)),
+            "/releases/download/v1.1.0/bad-size.dmg": .body(200, Data("short".utf8)),
+            "/releases/download/v1.1.0/insecure-redirect.dmg": .redirect("http://example.com/Luqri-macOS-arm64.dmg")
+        ])
+        defer { server.stop() }
+        let baseURL = "http://127.0.0.1:\(server.port)"
+
+        let goodTarget = UpdatePackageTarget(
+            version: "1.1.0",
+            filename: "Luqri-macOS-arm64.dmg",
+            size: Int64(payload.count),
+            sha256: digest,
+            downloadURL: "\(baseURL)/releases/download/v1.1.0/Luqri-macOS-arm64.dmg",
+            releaseURL: UpdateChecker.releaseTagURL(for: "1.1.0")
+        )
+        let staged = try await UpdateChecker.downloadAndVerify(
+            target: goodTarget,
+            updatesDirectory: tempDir,
+            allowLoopback: true,
+            onProgress: { _, _ in },
+            onVerifying: {}
+        )
+        precondition(FileManager.default.fileExists(atPath: staged.path))
+        try UpdateChecker.verifyPackageFileSync(at: staged, expectedSize: Int64(payload.count), expectedSHA256: digest)
+
+        // Checksum mismatch must fail and delete the .part file.
+        let badTarget = UpdatePackageTarget(
+            version: "1.1.0",
+            filename: "Luqri-macOS-arm64.dmg",
+            size: Int64(payload.count),
+            sha256: digest,
+            downloadURL: "\(baseURL)/releases/download/v1.1.0/bad-hash.dmg",
+            releaseURL: UpdateChecker.releaseTagURL(for: "1.1.0")
+        )
+        var failedChecksum = false
+        do {
+            _ = try await UpdateChecker.downloadAndVerify(
+                target: badTarget,
+                updatesDirectory: tempDir,
+                allowLoopback: true,
+                onProgress: { _, _ in },
+                onVerifying: {}
+            )
+        } catch let err as UpdateFailure where err == .checksumMismatch {
+            failedChecksum = true
+        }
+        precondition(failedChecksum)
+
+        // Size mismatch must fail and delete the .part file.
+        let badSizeTarget = UpdatePackageTarget(
+            version: "1.1.0",
+            filename: "Luqri-macOS-arm64.dmg",
+            size: Int64(payload.count),
+            sha256: digest,
+            downloadURL: "\(baseURL)/releases/download/v1.1.0/bad-size.dmg",
+            releaseURL: UpdateChecker.releaseTagURL(for: "1.1.0")
+        )
+        var failedSize = false
+        do {
+            _ = try await UpdateChecker.downloadAndVerify(
+                target: badSizeTarget,
+                updatesDirectory: tempDir,
+                allowLoopback: true,
+                onProgress: { _, _ in },
+                onVerifying: {}
+            )
+        } catch let err as UpdateFailure where err == .sizeMismatch {
+            failedSize = true
+        }
+        precondition(failedSize)
+
+        // Insecure HTTP redirect to non-loopback host must be rejected.
+        let redirectTarget = UpdatePackageTarget(
+            version: "1.1.0",
+            filename: "Luqri-macOS-arm64.dmg",
+            size: Int64(payload.count),
+            sha256: digest,
+            downloadURL: "\(baseURL)/releases/download/v1.1.0/insecure-redirect.dmg",
+            releaseURL: UpdateChecker.releaseTagURL(for: "1.1.0")
+        )
+        var failedRedirect = false
+        do {
+            _ = try await UpdateChecker.downloadAndVerify(
+                target: redirectTarget,
+                updatesDirectory: tempDir,
+                allowLoopback: true,
+                onProgress: { _, _ in },
+                onVerifying: {}
+            )
+        } catch let err as UpdateFailure where err == .insecureRedirect {
+            failedRedirect = true
+        }
+        precondition(failedRedirect)
+
+        let leftoverParts = (try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil))?
+            .filter { $0.pathExtension == "part" } ?? []
+        precondition(leftoverParts.isEmpty)
+
+        // Post-restart pending update verification.
+        let suite = "LuqriTests.Update.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        UpdateChecker.recordPendingUpdate(from: "1.0.4", target: "1.1.0", in: defaults)
+        // Running old version must NOT show updated.
+        let stillOld = UpdateChecker.startupStatus(currentVersion: "1.0.4", defaults: defaults, updatesDirectory: tempDir)
+        precondition(stillOld.phase == .idle)
+        // Running target version MUST show updated, clean cached DMG, and clear pending record.
+        let upgraded = UpdateChecker.startupStatus(currentVersion: "1.1.0", defaults: defaults, updatesDirectory: tempDir)
+        precondition(upgraded.phase == .updated && upgraded.updatedFromVersion == "1.0.4")
+        precondition(!FileManager.default.fileExists(atPath: staged.path))
+        // Subsequent launch returns idle.
+        let nextLaunch = UpdateChecker.startupStatus(currentVersion: "1.1.0", defaults: defaults, updatesDirectory: tempDir)
+        precondition(nextLaunch.phase == .idle)
+    }
+
+    static func testSharedTextHelpers() {
+        precondition(!"   \n\t\r  ".hasNonWhitespace)
+        precondition("  a ".hasNonWhitespace)
+        precondition("你好".hasNonWhitespace)
+        precondition(CloudText.urlQueryEncode("a b+c/d") == "a%20b%2Bc%2Fd")
     }
 
     @MainActor
@@ -249,5 +453,74 @@ struct AppleServicesTests {
             return true
         }
         return image.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    }
+}
+
+private final class LoopbackHTTPServer: @unchecked Sendable {
+    enum Route: Sendable {
+        case body(Int, Data)
+        case redirect(String)
+    }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "com.termique.luqri.test-http")
+    private let routes: [String: Route]
+    let port: UInt16
+
+    init(routes: [String: Route]) throws {
+        self.routes = routes
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+
+        let ready = DispatchSemaphore(value: 0)
+        let readyPort = OSAllocatedUnfairLock<UInt16>(initialState: 0)
+        let queue = self.queue
+        listener.stateUpdateHandler = { state in
+            if case .ready = state {
+                let bound = listener.port?.rawValue ?? 0
+                readyPort.withLock { $0 = bound }
+                ready.signal()
+            } else if case .failed = state {
+                ready.signal()
+            }
+        }
+        listener.newConnectionHandler = { connection in
+            Self.handle(connection, on: queue, routes: routes)
+        }
+        listener.start(queue: queue)
+        ready.wait()
+        let boundPort = readyPort.withLock { $0 }
+        guard boundPort > 0 else { fatalError("Failed to bind loopback test HTTP server") }
+        self.port = boundPort
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private static func handle(_ connection: NWConnection, on queue: DispatchQueue, routes: [String: Route]) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [routes] data, _, _, _ in
+            let requestLine = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .split(separator: "\r\n", maxSplits: 1).first ?? ""
+            let parts = requestLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            let response: Data
+            switch routes[path] ?? .body(404, Data()) {
+            case .body(let status, let body):
+                let header = "HTTP/1.1 \(status) OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                var buf = Data(header.utf8)
+                buf.append(body)
+                response = buf
+            case .redirect(let location):
+                let header = "HTTP/1.1 302 Found\r\nLocation: \(location)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                response = Data(header.utf8)
+            }
+            connection.send(content: response, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
     }
 }

@@ -72,7 +72,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var statusItem: NSStatusItem?
     private var updateMenuItem: NSMenuItem?
     private var updateStatus = UpdateStatus()
-    private var updateCheckTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
     private var updateScheduleTask: Task<Void, Never>?
     private var shortcuts: GlobalShortcuts?
     private var applicationKeyMonitor: Any?
@@ -120,8 +120,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self.shortcuts = shortcuts
             shortcuts.install()
             buildMenu()
+            updateStatus = UpdateChecker.startupStatus()
+            refreshUpdateMenuItem()
             scheduleOCRUsageTracking()
             scheduleUpdateChecks()
+            if updateStatus.phase == .updated {
+                openSettings(section: .about)
+            }
         }
     }
 
@@ -201,6 +206,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
         case .ocrChanged(let provider): selectedOCR = provider
         case .checkForUpdates: checkForUpdates()
+        case .startUpdateDownload: startUpdateDownload()
+        case .cancelUpdateDownload: cancelUpdateDownload()
+        case .reopenUpdateInstaller: reopenUpdateInstaller()
         case .autoCheckUpdatesChanged(let enabled):
             UpdateChecker.setAutoCheckEnabled(enabled)
             scheduleUpdateChecks()
@@ -367,23 +375,192 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             frontendChannel?.send(.checkForUpdates)
             return
         }
-        if updateCheckTask != nil { return }
+        if updateTask != nil { return }
+        if silent && (updateStatus.isBusy || updateStatus.phase == .readyToInstall) { return }
         if !silent {
-            var checking = updateStatus
-            checking.phase = .checking
-            checking.error = nil
+            var checking = UpdateStatus(phase: .checking, currentVersion: updateStatus.currentVersion)
+            checking.target = updateStatus.target
             publishUpdateStatus(checking)
         }
-        updateCheckTask = Task(priority: .utility) { [weak self] in
+        updateTask = Task(priority: .utility) { [weak self] in
             let result = await UpdateChecker.check()
             await MainActor.run {
                 guard let self else { return }
-                self.updateCheckTask = nil
-                if silent && result.phase == .failed {
-                    // Keep prior state quiet on background network failures.
-                    return
+                self.updateTask = nil
+                guard !Task.isCancelled else { return }
+                if silent {
+                    if result.phase == .failed {
+                        // Keep prior state quiet on background network failures.
+                        return
+                    }
+                    if self.updateStatus.phase == .updated && result.phase == .upToDate {
+                        // Preserve post-restart update confirmation banner until user acts.
+                        return
+                    }
                 }
                 self.publishUpdateStatus(result)
+            }
+        }
+    }
+
+    private func startUpdateDownload() {
+        guard frontendChannel == nil else {
+            frontendChannel?.send(.startUpdateDownload)
+            return
+        }
+        guard updateTask == nil, let pinnedTarget = updateStatus.target else { return }
+
+        let downloading = UpdateStatus(
+            phase: .downloading,
+            currentVersion: updateStatus.currentVersion,
+            target: pinnedTarget,
+            downloadedBytes: 0,
+            totalBytes: pinnedTarget.size
+        )
+        publishUpdateStatus(downloading)
+
+        updateTask = Task(priority: .utility) { [weak self] in
+            do {
+                let stagedURL = try await UpdateChecker.downloadAndVerify(
+                    target: pinnedTarget,
+                    onProgress: { [weak self] downloaded, total in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  self.updateStatus.phase == .downloading,
+                                  self.updateStatus.target == pinnedTarget else { return }
+                            var progress = self.updateStatus
+                            progress.downloadedBytes = downloaded
+                            progress.totalBytes = total
+                            self.publishUpdateStatus(progress)
+                        }
+                    },
+                    onVerifying: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  self.updateStatus.phase == .downloading,
+                                  self.updateStatus.target == pinnedTarget else { return }
+                            var verifying = self.updateStatus
+                            verifying.phase = .verifying
+                            verifying.downloadedBytes = pinnedTarget.size
+                            verifying.totalBytes = pinnedTarget.size
+                            self.publishUpdateStatus(verifying)
+                        }
+                    }
+                )
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateTask = nil
+                    guard !Task.isCancelled else { return }
+                    if NSWorkspace.shared.open(stagedURL) {
+                        UpdateChecker.recordPendingUpdate(
+                            from: self.updateStatus.currentVersion,
+                            target: pinnedTarget.version
+                        )
+                        let ready = UpdateStatus(
+                            phase: .readyToInstall,
+                            currentVersion: self.updateStatus.currentVersion,
+                            target: pinnedTarget,
+                            downloadedBytes: pinnedTarget.size,
+                            totalBytes: pinnedTarget.size,
+                            stagedDMGPath: stagedURL.path
+                        )
+                        self.publishUpdateStatus(ready)
+                    } else {
+                        let failed = UpdateStatus(
+                            phase: .failed,
+                            currentVersion: self.updateStatus.currentVersion,
+                            target: pinnedTarget,
+                            totalBytes: pinnedTarget.size,
+                            error: "安装包已通过校验，但无法打开 DMG，请重试或前往发布页手动下载。"
+                        )
+                        self.publishUpdateStatus(failed)
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateTask = nil
+                    let restored = UpdateStatus(
+                        phase: .available,
+                        currentVersion: self.updateStatus.currentVersion,
+                        target: pinnedTarget,
+                        downloadedBytes: 0,
+                        totalBytes: pinnedTarget.size
+                    )
+                    self.publishUpdateStatus(restored)
+                }
+            } catch {
+                let message = (error as? LocalizedError)?.errorDescription ?? "下载或校验安装包失败，请重试。"
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateTask = nil
+                    let failed = UpdateStatus(
+                        phase: .failed,
+                        currentVersion: self.updateStatus.currentVersion,
+                        target: pinnedTarget,
+                        totalBytes: pinnedTarget.size,
+                        error: message
+                    )
+                    self.publishUpdateStatus(failed)
+                }
+            }
+        }
+    }
+
+    private func cancelUpdateDownload() {
+        guard frontendChannel == nil else {
+            frontendChannel?.send(.cancelUpdateDownload)
+            return
+        }
+        guard updateStatus.phase == .downloading || updateStatus.phase == .verifying else { return }
+        updateTask?.cancel()
+    }
+
+    private func reopenUpdateInstaller() {
+        guard frontendChannel == nil else {
+            frontendChannel?.send(.reopenUpdateInstaller)
+            return
+        }
+        guard updateTask == nil,
+              let pinnedTarget = updateStatus.target,
+              let stagedPath = updateStatus.stagedDMGPath else { return }
+        let url = URL(fileURLWithPath: stagedPath)
+        updateTask = Task(priority: .utility) { [weak self] in
+            do {
+                try await UpdateChecker.verifyPackageFile(
+                    at: url,
+                    expectedSize: pinnedTarget.size,
+                    expectedSHA256: pinnedTarget.sha256
+                )
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateTask = nil
+                    guard !Task.isCancelled else { return }
+                    if !NSWorkspace.shared.open(url) {
+                        let failed = UpdateStatus(
+                            phase: .failed,
+                            currentVersion: self.updateStatus.currentVersion,
+                            target: pinnedTarget,
+                            totalBytes: pinnedTarget.size,
+                            error: "无法打开已校验的 DMG，请重试或前往发布页手动下载。"
+                        )
+                        self.publishUpdateStatus(failed)
+                    }
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateTask = nil
+                    let failed = UpdateStatus(
+                        phase: .failed,
+                        currentVersion: self.updateStatus.currentVersion,
+                        target: pinnedTarget,
+                        totalBytes: pinnedTarget.size,
+                        error: "已下载的安装包已失效或被改动，请点击重试重新下载。"
+                    )
+                    self.publishUpdateStatus(failed)
+                }
             }
         }
     }
@@ -438,7 +615,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func applicationWillTerminate(_ notification: Notification) {
         ocrUsageTracking?.cancel()
         updateScheduleTask?.cancel()
-        updateCheckTask?.cancel()
+        updateTask?.cancel()
+        if frontendChannel == nil {
+            UpdateChecker.cleanupPartialFiles()
+        }
         if let session = frontendProcess {
             session.channel.send(.quit)
             session.channel.close()
@@ -522,8 +702,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func refreshUpdateMenuItem() {
         guard let menu = statusItem?.menu else { return }
-        if updateStatus.hasUpdate, let version = updateStatus.latestVersion {
-            let title = "发现新版本 v\(version)"
+        let title: String? = switch updateStatus.phase {
+        case .available: updateStatus.latestVersion.map { "发现新版本 v\($0)" }
+        case .downloading: updateStatus.latestVersion.map { "正在下载更新 v\($0)…" }
+        case .verifying: updateStatus.latestVersion.map { "正在校验更新 v\($0)…" }
+        case .readyToInstall: updateStatus.latestVersion.map { "安装包已就绪 v\($0)" }
+        default: nil
+        }
+        if let title {
             if let existing = updateMenuItem {
                 existing.title = title
             } else {
@@ -1002,6 +1188,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     credentialsChanged: { frontendChannel.send(.credentialsChanged($0)) },
                     ocrChanged: { frontendChannel.send(.ocrChanged($0)) },
                     checkForUpdates: { frontendChannel.send(.checkForUpdates) },
+                    startUpdateDownload: { frontendChannel.send(.startUpdateDownload) },
+                    cancelUpdateDownload: { frontendChannel.send(.cancelUpdateDownload) },
+                    reopenUpdateInstaller: { frontendChannel.send(.reopenUpdateInstaller) },
+                    quitApp: { [weak self] in self?.quit() },
                     autoCheckUpdatesChanged: { frontendChannel.send(.autoCheckUpdatesChanged($0)) },
                     permissions: settingsPermissions,
                     refreshPermissions: { frontendChannel.send(.refreshPermissions) },

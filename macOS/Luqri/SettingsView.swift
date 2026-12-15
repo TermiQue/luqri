@@ -69,6 +69,10 @@ struct SettingsView: View {
     let credentialsChanged: (CloudAccount) -> Void
     let ocrChanged: (OCRProvider) -> Void
     let checkForUpdates: () -> Void
+    let startUpdateDownload: () -> Void
+    let cancelUpdateDownload: () -> Void
+    let reopenUpdateInstaller: () -> Void
+    let quitApp: () -> Void
     let autoCheckUpdatesChanged: (Bool) -> Void
     let permissions: SettingsPermissions
     let refreshPermissions: () -> Void
@@ -177,9 +181,8 @@ struct SettingsView: View {
 
                 Spacer(minLength: 0)
 
-                if updateState.status.hasUpdate {
-                    let latest = updateState.status.latestVersion ?? ""
-                    SidebarUpgradeButton(tooltip: "发现新版本 v\(latest)，点击前往更新") {
+                if updateState.status.hasActiveNotice {
+                    SidebarUpgradeButton(tooltip: sidebarUpdateTooltip(for: updateState.status)) {
                         scrollTo(.about, using: scrollProxy)
                     }
                     .padding(.leading, 12)
@@ -200,7 +203,7 @@ struct SettingsView: View {
                 sectionContainer(.shortcuts) { shortcutsSection }
                 sectionContainer(.permissions) { permissionsSection }
                 sectionContainer(.mode) { modeSection }
-                sectionContainer(.about) { aboutSection }
+                sectionContainer(.about) { aboutSection(scrollProxy: scrollProxy) }
             }
             .padding(.horizontal, 30)
             .padding(.top, 14)
@@ -751,7 +754,18 @@ struct SettingsView: View {
 
     // MARK: - Section 7: 关于与更新
 
-    private var aboutSection: some View {
+    private func sidebarUpdateTooltip(for status: UpdateStatus) -> String {
+        let version = status.latestVersion.map { " v\($0)" } ?? ""
+        switch status.phase {
+        case .available: return "发现新版本\(version)，点击前往更新"
+        case .downloading: return "正在下载更新\(version)"
+        case .verifying: return "正在校验更新\(version)"
+        case .readyToInstall: return "安装包已就绪\(version)，点击查看安装指引"
+        default: return "点击查看更新状态"
+        }
+    }
+
+    private func aboutSection(scrollProxy: ScrollViewProxy) -> some View {
         let status = updateState.status
         return SettingsCard {
             HStack(spacing: 12) {
@@ -777,7 +791,7 @@ struct SettingsView: View {
             SmoothCollapse(isExpanded: status.phase != .idle) {
                 VStack(spacing: 0) {
                     cardDivider
-                    updateBanner(for: status)
+                    updateBanner(for: status, scrollProxy: scrollProxy)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(Color.primary.opacity(0.02))
@@ -797,7 +811,7 @@ struct SettingsView: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
             }
-            .help("启动后及每隔 6 小时从 GitHub Releases 检查 latest.json 是否有新版本。")
+            .help("启动约 8 秒后及每隔 6 小时检查 GitHub Releases 清单，仅提示更新，不自动下载。")
 
             cardDivider
             HStack(spacing: 10) {
@@ -819,22 +833,34 @@ struct SettingsView: View {
                 .controlSize(.small)
                 .disabled(true)
         case .available:
-            Button(status.downloadURL != nil ? "下载 DMG" : "前往下载") {
-                NSWorkspace.shared.open(status.resolvedDownloadURL)
+            Button("下载更新") { startUpdateDownload() }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+        case .downloading:
+            Button("取消") { cancelUpdateDownload() }
+                .controlSize(.small)
+        case .verifying:
+            Button("校验中…") {}
+                .controlSize(.small)
+                .disabled(true)
+        case .readyToInstall:
+            Button("退出以替换") { quitApp() }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+        case .failed:
+            Button("重试") {
+                if status.target != nil { startUpdateDownload() }
+                else { checkForUpdates() }
             }
             .controlSize(.small)
-            .buttonStyle(.borderedProminent)
-        case .failed:
-            Button("重新检查") { checkForUpdates() }
-                .controlSize(.small)
-        case .idle, .upToDate:
+        case .idle, .upToDate, .updated:
             Button("检查更新") { checkForUpdates() }
                 .controlSize(.small)
         }
     }
 
     @ViewBuilder
-    private func updateBanner(for status: UpdateStatus) -> some View {
+    private func updateBanner(for status: UpdateStatus, scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 switch status.phase {
@@ -853,35 +879,101 @@ struct SettingsView: View {
                 case .available:
                     LucideIcon(name: "circle-arrow-up", size: 14)
                         .foregroundStyle(Color.accentColor)
-                    Text("发现新版本 v\(status.latestVersion ?? "")")
+                    let sizeText = status.target.map { "（\(UpdateChecker.formatByteCount($0.size))）" } ?? ""
+                    Text("发现新版本 v\(status.latestVersion ?? "")\(sizeText)")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.primary)
                     Spacer()
-                    if status.downloadURL != nil {
-                        Button("发布页") {
-                            NSWorkspace.shared.open(status.resolvedReleaseURL)
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                    Button("版本说明") {
+                        NSWorkspace.shared.open(status.resolvedReleaseURL)
                     }
+                    .buttonStyle(.link)
+                    .font(.caption)
                     Button("重新检查") { checkForUpdates() }
                         .buttonStyle(.link)
                         .font(.caption)
-                case .failed:
-                    Text(status.error ?? "检查更新失败，请重试。")
+                case .downloading:
+                    let downloaded = UpdateChecker.formatByteCount(status.downloadedBytes)
+                    let total = UpdateChecker.formatByteCount(status.totalBytes)
+                    Text("正在下载 v\(status.latestVersion ?? "")… \(downloaded) / \(total)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    if let progress = status.progress {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                case .verifying:
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在校验安装包大小与 SHA-256…")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                case .readyToInstall:
+                    LucideIcon(name: "check", size: 13)
+                        .foregroundStyle(Color.accentColor)
+                    Text("已校验并打开安装包（v\(status.latestVersion ?? "")）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button("重新打开 DMG") { reopenUpdateInstaller() }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                case .updated:
+                    LucideIcon(name: "check", size: 13)
+                        .foregroundStyle(Color.accentColor)
+                    let fromNote = status.updatedFromVersion.map { "（原 v\($0)）" } ?? ""
+                    Text("已成功更新至 v\(status.currentVersion)\(fromNote)。")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                case .failed:
+                    Text(status.error ?? "更新失败，请重试或前往发布页手动下载。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    if status.target != nil {
+                        Button("重新检查") { checkForUpdates() }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                    }
+                    Button("手动下载") {
+                        NSWorkspace.shared.open(status.manualDownloadURL)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
                 case .idle:
                     EmptyView()
                 }
             }
-            if status.phase == .available, let notes = status.notes, !notes.isEmpty {
-                Text(notes)
+
+            if status.phase == .downloading {
+                ProgressView(value: status.progress ?? 0)
+                    .progressViewStyle(.linear)
+            }
+
+            if status.phase == .readyToInstall {
+                Text("请将打开镜像中的 Luqri.app 拖入「应用程序」替换旧版本，随后退出并重新打开 Luqri。因当前版本未使用固定开发者签名，替换后若系统权限失效，请在系统设置中移除旧条目并手动重新授权。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .lineLimit(5)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+            }
+
+            if status.phase == .updated {
+                let missingPrivacy = AppPermission.privacyPermissions.contains { !permissions.granted.contains($0) }
+                if missingPrivacy {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("因未使用固定开发者签名，更新后需要手动重新授权辅助功能或屏幕录制权限。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button("前往系统权限") {
+                            scrollTo(.permissions, using: scrollProxy)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                }
             }
         }
     }
