@@ -15,6 +15,10 @@ struct ThemePalette {
 
     D2D1_COLOR_F surface{};
     D2D1_COLOR_F settingsCard{};
+    D2D1_COLOR_F settingsCardBorder{};
+    D2D1_COLOR_F settingsDivider{};
+    D2D1_COLOR_F controlPill{};
+    D2D1_COLOR_F controlPillHover{};
     D2D1_COLOR_F sidebarTint{};
     D2D1_COLOR_F sidebarFallback{};
     D2D1_COLOR_F sidebarBorder{};
@@ -170,6 +174,8 @@ public:
 
     void DrawUsageRing(float centerX, float centerY, float radius, float strokeWidth,
                        double fraction, const D2D1_COLOR_F& trackColor, const D2D1_COLOR_F& arcColor);
+
+    void DrawUpDownChevrons(float centerX, float centerY, const D2D1_COLOR_F& color, float strokeWidth = 1.45f);
 
     void DrawCheckbox(const D2D1_RECT_F& boxRc, bool checked, bool hovered, bool focused,
                       const ThemePalette& palette);

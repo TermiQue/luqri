@@ -74,22 +74,26 @@ ThemePalette ThemePalette::Detect() {
     ThemePalette p;
     p.dark = isDark;
     if (!isDark) {
-        p.surface            = ColorFromHex(0xFCFCFC);
-        p.settingsCard       = ColorFromHex(0xF5F5F5);
-        p.sidebarTint        = ColorFromHex(0xEEF0F4, 0.43f);
-        p.sidebarFallback    = ColorFromHex(0xECEEF2, 1.0f);
+        p.surface            = ColorFromHex(0xFFFFFF);
+        p.settingsCard       = ColorFromHex(0xFFFFFF);
+        p.settingsCardBorder = ColorFromHex(0x000000, 0.085f);
+        p.settingsDivider    = ColorFromHex(0x000000, 0.07f);
+        p.controlPill        = ColorFromHex(0x000000, 0.062f);
+        p.controlPillHover   = ColorFromHex(0x000000, 0.105f);
+        p.sidebarTint        = ColorFromHex(0xE8E8EA, 0.50f);
+        p.sidebarFallback    = ColorFromHex(0xE8E8EA, 1.0f);
         p.sidebarBorder      = ColorFromHex(0x000000, 0.09f);
-        p.navActive          = ColorFromHex(0x000000, 0.085f);
-        p.navHover           = ColorFromHex(0x000000, 0.045f);
+        p.navActive          = ColorFromHex(0x000000, 0.095f);
+        p.navHover           = ColorFromHex(0x000000, 0.048f);
         p.badgeFill          = ColorFromHex(0x000000, 0.07f);
-        p.ink                = ColorFromHex(0x252525);
-        p.muted              = ColorFromHex(0x626262);
+        p.ink                = ColorFromHex(0x1D1D1F);
+        p.muted              = ColorFromHex(0x76767B);
         p.line               = ColorFromHex(0xDADADA);
-        p.hover              = ColorFromHex(0xE5E5E5);
-        p.buttonFill         = ColorFromHex(0xE2E2E2);
-        p.accent             = ColorFromHex(0x087DFF);
+        p.hover              = ColorFromHex(0xEAEAEA);
+        p.buttonFill         = ColorFromHex(0xEAEAEA);
+        p.accent             = ColorFromHex(0x007AFF);
         p.focusRing          = ColorFromHex(0x88B9FF);
-        p.danger             = ColorFromHex(0xB83D35);
+        p.danger             = ColorFromHex(0xD73A32);
 
         p.translationSurface = ColorFromHex(0xFFFFFF);
         p.translationCard    = ColorFromHex(0xF3F3F3);
@@ -97,22 +101,26 @@ ThemePalette ThemePalette::Detect() {
         p.translationAccent  = ColorFromHex(0x007AFF);
         p.translationFocus   = ColorFromHex(0x007AFF, 0.50f);
     } else {
-        p.surface            = ColorFromHex(0x232323);
-        p.settingsCard       = ColorFromHex(0x292929);
-        p.sidebarTint        = ColorFromHex(0x1A1A1D, 0.48f);
-        p.sidebarFallback    = ColorFromHex(0x1A1A1D, 1.0f);
-        p.sidebarBorder      = ColorFromHex(0xFFFFFF, 0.14f);
-        p.navActive          = ColorFromHex(0xFFFFFF, 0.135f);
-        p.navHover           = ColorFromHex(0xFFFFFF, 0.07f);
+        p.surface            = ColorFromHex(0x1E1E1E);
+        p.settingsCard       = ColorFromHex(0x252527);
+        p.settingsCardBorder = ColorFromHex(0xFFFFFF, 0.09f);
+        p.settingsDivider    = ColorFromHex(0xFFFFFF, 0.08f);
+        p.controlPill        = ColorFromHex(0xFFFFFF, 0.10f);
+        p.controlPillHover   = ColorFromHex(0xFFFFFF, 0.15f);
+        p.sidebarTint        = ColorFromHex(0x19191B, 0.50f);
+        p.sidebarFallback    = ColorFromHex(0x19191B, 1.0f);
+        p.sidebarBorder      = ColorFromHex(0xFFFFFF, 0.11f);
+        p.navActive          = ColorFromHex(0xFFFFFF, 0.13f);
+        p.navHover           = ColorFromHex(0xFFFFFF, 0.065f);
         p.badgeFill          = ColorFromHex(0xFFFFFF, 0.12f);
         p.ink                = ColorFromHex(0xF4F4F4);
-        p.muted              = ColorFromHex(0xB8B8B8);
+        p.muted              = ColorFromHex(0x9E9EA4);
         p.line               = ColorFromHex(0x494949);
-        p.hover              = ColorFromHex(0x454545);
-        p.buttonFill         = ColorFromHex(0x434343);
-        p.accent             = ColorFromHex(0x087DFF);
+        p.hover              = ColorFromHex(0x3C3C3E);
+        p.buttonFill         = ColorFromHex(0x3A3A3C);
+        p.accent             = ColorFromHex(0x0A84FF);
         p.focusRing          = ColorFromHex(0x659DFC);
-        p.danger             = ColorFromHex(0xFF9D97);
+        p.danger             = ColorFromHex(0xFF6961);
 
         p.translationSurface = ColorFromHex(0x1E1E1E);
         p.translationCard    = ColorFromHex(0x2A2A2A);
@@ -1035,19 +1043,61 @@ void D2DRenderer::DrawUsageRing(float centerX, float centerY, float radius, floa
     }
 }
 
+void D2DRenderer::DrawUpDownChevrons(float centerX, float centerY,
+                                     const D2D1_COLOR_F& color, float strokeWidth) {
+    if (!target_ || !d2dFactory_) return;
+    ComPtr<ID2D1PathGeometry> path;
+    if (FAILED(d2dFactory_->CreatePathGeometry(&path)) || !path) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(path->Open(&sink)) || !sink) return;
+
+    constexpr float dx = 2.6f;
+    constexpr float gapY = 1.65f;
+    constexpr float tipY = 4.35f;
+
+    // Upper chevron (^)
+    sink->BeginFigure(D2D1::Point2F(centerX - dx, centerY - gapY), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLine(D2D1::Point2F(centerX, centerY - tipY));
+    sink->AddLine(D2D1::Point2F(centerX + dx, centerY - gapY));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+    // Lower chevron (v)
+    sink->BeginFigure(D2D1::Point2F(centerX - dx, centerY + gapY), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLine(D2D1::Point2F(centerX, centerY + tipY));
+    sink->AddLine(D2D1::Point2F(centerX + dx, centerY + gapY));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+    sink->Close();
+
+    D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    ComPtr<ID2D1StrokeStyle> style;
+    d2dFactory_->CreateStrokeStyle(strokeProps, nullptr, 0, &style);
+    if (auto* b = Brush(color)) {
+        target_->DrawGeometry(path.Get(), b, strokeWidth, style.Get());
+    }
+}
+
 void D2DRenderer::DrawCheckbox(const D2D1_RECT_F& boxRc, bool checked, bool hovered, bool focused,
                                const ThemePalette& palette) {
     float cx = (boxRc.left + boxRc.right) * 0.5f;
     float cy = (boxRc.top + boxRc.bottom) * 0.5f;
-    D2D1_RECT_F plate{cx - 9.5f, cy - 9.5f, cx + 9.5f, cy + 9.5f};
+    D2D1_RECT_F plate{cx - 8.25f, cy - 8.25f, cx + 8.25f, cy + 8.25f};
 
-    FillRounded(plate, 4.5f, checked ? palette.accent : palette.buttonFill);
-    if (hovered || focused) {
-        StrokeRounded(plate, 4.5f, palette.focusRing, 1.0f);
-    }
     if (checked) {
-        D2D1_RECT_F mark{cx - 6.0f, cy - 6.0f, cx + 6.0f, cy + 6.0f};
-        DrawSvg(IDR_SVG_CHECK, mark, D2D1::ColorF(1, 1, 1, 1), 1.8f);
+        FillRounded(plate, 4.2f, hovered ? WithAlpha(palette.accent, 0.90f) : palette.accent);
+        if (focused) {
+            StrokeRounded(plate, 4.2f, palette.focusRing, 1.0f);
+        }
+        D2D1_RECT_F mark{cx - 5.2f, cy - 5.2f, cx + 5.2f, cy + 5.2f};
+        DrawSvg(IDR_SVG_CHECK, mark, D2D1::ColorF(1, 1, 1, 1), 2.0f);
+    } else {
+        D2D1_COLOR_F bg = palette.dark ? WithAlpha(palette.ink, 0.07f) : ColorFromHex(0xFFFFFF);
+        D2D1_COLOR_F border = focused
+                                  ? palette.focusRing
+                                  : (hovered ? WithAlpha(palette.ink, 0.40f) : WithAlpha(palette.ink, 0.24f));
+        FillRounded(plate, 4.2f, bg);
+        StrokeRounded(plate, 4.2f, border, 1.0f);
     }
 }
 
