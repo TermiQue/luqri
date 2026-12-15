@@ -1,13 +1,17 @@
 param(
     [ValidateSet('win-x64', 'win-arm64')]
-    [string[]]$Runtime
+    [string[]]$Runtime,
+    [switch]$CleanIntermediates
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$outRoot = Join-Path $root '.build'
+New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
+
 $explicit = $PSBoundParameters.ContainsKey('Runtime')
 if (-not $explicit) {
-    $Runtime = @('win-x64', 'win-arm64')
+    $Runtime = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('win-arm64') } else { @('win-x64') }
 }
 
 function Resolve-VisualStudioInfo {
@@ -65,8 +69,26 @@ function Test-MsvcArm64 {
     return ($null -ne $found)
 }
 
+function Stop-LuqriUnderDirectory {
+    param([string]$DirectoryPrefix)
+    if (-not $DirectoryPrefix -or -not (Test-Path -LiteralPath $DirectoryPrefix)) { return }
+    $normPrefix = ([IO.Path]::GetFullPath($DirectoryPrefix)).TrimEnd('\') + '\'
+    Get-Process -Name 'Luqri' -ErrorAction SilentlyContinue | ForEach-Object {
+        $proc = $_
+        $procPath = $null
+        try { $procPath = $proc.MainModule.FileName } catch {}
+        if ($procPath -and $procPath.StartsWith($normPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            try { $proc.WaitForExit(3000) | Out-Null } catch {}
+        }
+    }
+}
+
+$multiRuntime = ($Runtime.Count -gt 1)
+
 foreach ($rid in $Runtime) {
     $arch = if ($rid -eq 'win-arm64') { 'ARM64' } else { 'x64' }
+    $archLower = $rid.Substring(4)
     if ($rid -eq 'win-arm64' -and -not (Test-MsvcArm64)) {
         if ($explicit) {
             throw "MSVC ARM64 build tools are not installed. Install the C++ ARM64 build tools component in Visual Studio Installer."
@@ -75,12 +97,8 @@ foreach ($rid in $Runtime) {
         continue
     }
 
-    $buildDir = Join-Path $root ".build\cmake-$rid"
-    $outputDir = Join-Path $root ".build\Luqri-$rid"
-    $migrateOutputDir = Join-Path $root ".build\Luqri-Migrate-$rid"
+    $buildDir = Join-Path $outRoot "cmake-$rid"
     New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $migrateOutputDir -Force | Out-Null
 
     $cmakeArgs = @('-S', $root, '-B', $buildDir)
     if ($vsInfo.Generator) {
@@ -91,11 +109,12 @@ foreach ($rid in $Runtime) {
     & cmake @cmakeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $rid ($LASTEXITCODE)." }
 
+    $targetExeName = if ($multiRuntime) { "Luqri-$archLower.exe" } else { 'Luqri.exe' }
+    $finalExe = Join-Path $outRoot $targetExeName
+
     foreach ($lockedCandidate in @(
-        (Join-Path $buildDir "Release\Luqri.exe"),
-        (Join-Path $outputDir "Luqri.exe"),
-        (Join-Path $buildDir "Release\Luqri-Migrate.exe"),
-        (Join-Path $migrateOutputDir "Luqri-Migrate.exe")
+        (Join-Path $buildDir 'Release\Luqri.exe'),
+        $finalExe
     )) {
         $candLeaf = Split-Path -Leaf $lockedCandidate
         Get-ChildItem -Path (Split-Path -Parent $lockedCandidate) -Filter "$candLeaf.*.old" -Force -ErrorAction SilentlyContinue |
@@ -111,35 +130,23 @@ foreach ($rid in $Runtime) {
         }
     }
 
-    & cmake --build $buildDir --config Release --parallel | Out-Host
+    & cmake --build $buildDir --target Luqri --config Release --parallel | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Luqri native build failed for $rid ($LASTEXITCODE)." }
 
-    $builtExe = Join-Path $buildDir "Release\Luqri.exe"
+    $builtExe = Join-Path $buildDir 'Release\Luqri.exe'
     if (-not (Test-Path -LiteralPath $builtExe)) {
-        $builtExe = Join-Path $buildDir "Luqri.exe"
+        $builtExe = Join-Path $buildDir 'Luqri.exe'
     }
     if (-not (Test-Path -LiteralPath $builtExe)) {
         throw "Expected built executable was not found at $builtExe."
     }
 
-    $builtMigrateExe = Join-Path $buildDir "Release\Luqri-Migrate.exe"
-    if (-not (Test-Path -LiteralPath $builtMigrateExe)) {
-        $builtMigrateExe = Join-Path $buildDir "Luqri-Migrate.exe"
+    Copy-Item -LiteralPath $builtExe -Destination $finalExe -Force
+
+    if ($CleanIntermediates) {
+        Stop-LuqriUnderDirectory -DirectoryPrefix $buildDir
+        Remove-Item -LiteralPath $buildDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (-not (Test-Path -LiteralPath $builtMigrateExe)) {
-        throw "Expected migration tool executable was not found at $builtMigrateExe."
-    }
 
-    Get-ChildItem -Path $outputDir -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike "Luqri.exe.*.old" } |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -LiteralPath $builtExe -Destination (Join-Path $outputDir 'Luqri.exe') -Force
-    Copy-Item -LiteralPath (Join-Path $root 'Lucide-LICENSE.txt') -Destination (Join-Path $outputDir 'Lucide-LICENSE.txt') -Force
-
-    Get-ChildItem -Path $migrateOutputDir -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike "Luqri-Migrate.exe.*.old" } |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -LiteralPath $builtMigrateExe -Destination (Join-Path $migrateOutputDir 'Luqri-Migrate.exe') -Force
-
-    Write-Output (Join-Path $outputDir 'Luqri.exe')
+    Write-Output $finalExe
 }

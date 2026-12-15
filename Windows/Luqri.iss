@@ -1,9 +1,7 @@
 #if Architecture == "x64"
-  #define WinArchitecture "x64os"
-  #define SetupBinary "x64"
+  #define WinArchitecture "x64compatible"
 #elif Architecture == "arm64"
   #define WinArchitecture "arm64"
-  #define SetupBinary "x86"
 #else
   #error Unsupported Luqri architecture
 #endif
@@ -16,7 +14,6 @@ AppPublisher=Luqri
 DefaultDirName={localappdata}\Programs\Luqri
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-SetupArchitecture={#SetupBinary}
 ArchitecturesAllowed={#WinArchitecture}
 ArchitecturesInstallIn64BitMode={#WinArchitecture}
 MinVersion=10.0.15063
@@ -33,7 +30,11 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 
 [Languages]
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#elif FileExists(AddBackslash(SourcePath) + "ChineseSimplified.isl")
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [InstallDelete]
@@ -46,8 +47,8 @@ Type: files; Name: "{app}\*.old"
 Type: files; Name: "{app}\*.new"
 
 [Files]
-Source: "{#PublishDir}\Luqri.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PublishDir}\Lucide-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExePath}"; DestDir: "{app}"; DestName: "Luqri.exe"; Flags: ignoreversion
+Source: "Lucide-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Luqri"; Filename: "{app}\Luqri.exe"; WorkingDir: "{app}"

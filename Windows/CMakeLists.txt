@@ -68,8 +68,8 @@ target_link_libraries(Luqri PRIVATE
     runtimeobject
 )
 
-# Standalone legacy v1.0.x cleanup & configuration migration tool (kept separate from Luqri.exe)
-add_executable(LuqriMigrate WIN32
+# Standalone legacy v1.0.x cleanup & configuration migration tool (built on demand via scripts/build-migrate.ps1)
+add_executable(LuqriMigrate WIN32 EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/migrate/migrate_main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/json.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/migrate/migrate.rc"

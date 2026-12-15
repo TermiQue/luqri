@@ -12,7 +12,7 @@
 https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 ```
 
-- 每次发布新版本时，将构建生成的 `latest.json`、`Luqri-Portable-{arch}.zip` 与 `Luqri-Setup-{arch}.exe` 一并上传为该 GitHub Release 的附件（Release Assets）即可。
+- 每次发布新版本时，将构建生成的 `latest.json`、便携单文件 `Luqri.exe`（或 `Luqri-{arch}.exe`）与安装包 `Luqri-Setup-{arch}.exe` 一并上传为该 GitHub Release 的附件（Release Assets）即可。
 - 本地联调或自建镜像测试时，可通过环境变量 `LUQRI_UPDATE_URL` 覆盖清单地址（正式环境强制要求 `https://`；仅当 `LUQRI_UPDATE_URL` 显式指向 `http://127.0.0.1` 或 `http://localhost` 时允许回环 HTTP 调试）。
 
 ---
@@ -33,9 +33,9 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
   "windows": {
     "x64": {
       "portable": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-x64.zip",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri.exe",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "size": 524288
+        "size": 1247744
       },
       "setup": {
         "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-x64.exe",
@@ -45,9 +45,9 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
     },
     "arm64": {
       "portable": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-arm64.zip",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-arm64.exe",
         "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-        "size": 512000
+        "size": 1210000
       },
       "setup": {
         "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-arm64.exe",
@@ -112,14 +112,17 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 
 ---
 
-## 5. 一键打包与自动生成 `latest.json`
+## 5. 一键打包与构建产物规范
 
-执行 `Windows\scripts\package-windows.ps1` 会自动编译并生成便携包、安装包以及填好真实 `sha256` 与 `size` 的 `latest.json`（输出至 `Windows\.build\release\`）：
+执行 `Windows\scripts\package-windows.ps1` 会自动编译便携单文件与安装包，并在打包完成后自动清理所有中间编译目录与多余文件，仅在 `Windows\.build\` 下保留单文件可执行程序与安装包（旧版迁移工具通过 `Windows\scripts\build-migrate.ps1` 按需独立编译）：
 
 ```powershell
-# 同时构建便携版 ZIP、Inno Setup 安装包与 latest.json（附带 .sha256 校验文件）
-powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -Checksum -Notes "版本更新说明"
+# 默认一键构建并清理中间产物，仅保留 Windows\.build\Luqri.exe 与 Windows\.build\Luqri-Setup-x64.exe
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1
 
-# 仅构建便携版 ZIP 与对应的 latest.json（无需本机安装 Inno Setup）
-powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -PortableOnly -Checksum
+# 发布版本时额外生成 latest.json 清单文件
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Manifest -Notes "版本更新说明"
+
+# 按需独立编译旧版清理与配置迁移工具
+powershell -ExecutionPolicy Bypass -File Windows\scripts\build-migrate.ps1
 ```
