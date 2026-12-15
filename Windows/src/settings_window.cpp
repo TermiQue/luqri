@@ -450,20 +450,39 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         std::wstring verLabel = updateStatus_.latestVersion.empty()
                                     ? L"新版本"
                                     : (L"v" + ToWide(updateStatus_.latestVersion));
-        std::wstring upgTip = (updateStatus_.phase == UpdatePhase::ReadyToApply)
-                                  ? (L"新版本 " + verLabel + L" 已就绪，点击前往热更新")
-                                  : (L"发现新版本 " + verLabel + L"，点击前往更新");
-        auto upgFb = registerHit(ControlKind::SidebarUpgradeBtn, upgRc, false, true, 0, {}, {}, upgTip);
+        bool upgClickable = (updateStatus_.phase == UpdatePhase::Available ||
+                             updateStatus_.phase == UpdatePhase::ReadyToApply);
+        std::wstring upgTip;
+        if (updateStatus_.phase == UpdatePhase::Downloading) {
+            upgTip = (updateStatus_.progressPercent >= 0)
+                         ? (L"正在下载更新包 " + verLabel + L"… " + std::to_wstring(updateStatus_.progressPercent) + L"%")
+                         : (L"正在下载更新包 " + verLabel + L"…");
+        } else if (updateStatus_.phase == UpdatePhase::Verifying) {
+            upgTip = L"正在校验更新包 " + verLabel + L"…";
+        } else if (updateStatus_.phase == UpdatePhase::Applying) {
+            upgTip = L"正在应用热更新并重启…";
+        } else if (updateStatus_.phase == UpdatePhase::ReadyToApply) {
+            upgTip = L"新版本 " + verLabel + L" 已就绪，点击立即热更新";
+        } else {
+            upgTip = updateStatus_.manualUpgradeRequired
+                         ? (L"发现新版本 " + verLabel + L"，点击前往下载")
+                         : (L"发现新版本 " + verLabel + L"，点击立即热更新");
+        }
+        auto upgFb = registerHit(ControlKind::SidebarUpgradeBtn, upgRc, false, true,
+                                 upgClickable ? 1 : 0, {}, {}, upgTip);
         if (paint) {
-            D2D1_COLOR_F pillBg = upgFb.pressed
-                                      ? palette_.navActive
-                                      : (upgFb.hovered ? palette_.navHover : WithAlpha(palette_.accent, 0.14f));
+            D2D1_COLOR_F pillBg = (upgClickable && upgFb.pressed)
+                                      ? WithAlpha(palette_.accent, 0.28f)
+                                      : ((upgClickable && upgFb.hovered)
+                                             ? WithAlpha(palette_.accent, 0.22f)
+                                             : WithAlpha(palette_.accent, 0.14f));
             renderer_.FillRounded(upgRc, 6.0f, pillBg);
             float cx = (upgRc.left + upgRc.right) * 0.5f;
             float cy = (upgRc.top + upgRc.bottom) * 0.5f;
+            float iconAlpha = upgClickable ? 1.0f : 0.65f;
             renderer_.DrawSvg(IDR_SVG_CIRCLE_ARROW_UP,
                               D2D1::RectF(cx - 8.5f, cy - 8.5f, cx + 8.5f, cy + 8.5f),
-                              palette_.accent, 1.45f);
+                              WithAlpha(palette_.accent, iconAlpha), 1.45f);
         }
     }
 
@@ -1399,7 +1418,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
         const float headerH = 72.0f;
         const float footerH = 48.0f;
-        const float totalAboutH = headerH + bannerH + kRowHeightDip * 2.0f + footerH;
+        const float totalAboutH = headerH + bannerH + kRowHeightDip + footerH;
 
         D2D1_RECT_F aboutCard = D2D1::RectF(colLeft, y, colRight, y + totalAboutH);
         drawCardPlate(aboutCard);
@@ -1529,30 +1548,6 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 renderer_.DrawCheckbox(toScreenY(D2D1::RectF(colRight - kCardPadXDip - 21.0f, midY - 9.5f,
                                                              colRight - kCardPadXDip - 2.0f, midY + 9.5f)),
                                        preferences_.autoCheckUpdates, acFb.hovered, false, palette_);
-            }
-            cursorY += kRowHeightDip;
-        }
-
-        // Row: 空闲时自动静默热更
-        drawRowDivider(cursorY);
-        {
-            float midY = cursorY + kRowHeightDip * 0.5f;
-            bool allowSilent = preferences_.autoCheckUpdates;
-            if (paint) {
-                renderer_.DrawTextStr(L"空闲时自动静默热更",
-                                      toScreenY(D2D1::RectF(colLeft + kCardPadXDip, cursorY,
-                                                            colRight - 60.0f, cursorY + kRowHeightDip)),
-                                      13.5f, allowSilent ? palette_.ink : palette_.muted);
-            }
-            D2D1_RECT_F aiHit = D2D1::RectF(colRight - kCardPadXDip - 24.0f, midY - 12.0f,
-                                            colRight - kCardPadXDip, midY + 12.0f);
-            auto aiFb = registerHit(ControlKind::AutoInstallUpdateToggle, aiHit, true, allowSilent, 0, {}, {},
-                                    L"发现新版本后自动下载并校验 SHA-256，趁未打开窗口时无感完成热替换与重启。");
-            if (paint) {
-                renderer_.DrawCheckbox(toScreenY(D2D1::RectF(colRight - kCardPadXDip - 21.0f, midY - 9.5f,
-                                                             colRight - kCardPadXDip - 2.0f, midY + 9.5f)),
-                                       allowSilent && preferences_.autoInstallUpdates,
-                                       aiFb.hovered, !allowSilent, palette_);
             }
             cursorY += kRowHeightDip;
         }
@@ -2807,7 +2802,9 @@ void SettingsWindow::UpdateHover(float dipX, float dipY) {
             if (fIdx >= 0 && fIdx < editorFieldCount_ && editorFields_[static_cast<size_t>(fIdx)].enabled) {
                 ibeam = true;
             }
-        } else if ((hr.kind == ControlKind::UrlLink || hr.kind == ControlKind::SidebarUpgradeBtn) && hr.enabled) {
+        } else if (hr.kind == ControlKind::UrlLink && hr.enabled) {
+            hand = true;
+        } else if (hr.kind == ControlKind::SidebarUpgradeBtn && hr.enabled && hr.index == 1) {
             hand = true;
         }
     }
@@ -2942,7 +2939,18 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             break;
 
         case ControlKind::SidebarUpgradeBtn:
-            ScrollToSection(Section::About, true);
+            if (hr.index == 1) {
+                if (updateStatus_.manualUpgradeRequired) {
+                    std::wstring url = updateStatus_.releaseUrl.empty()
+                                           ? L"https://github.com/TermiQue/luqri/releases/latest"
+                                           : ToWide(updateStatus_.releaseUrl);
+                    OpenExternalUrl(hwnd_, url);
+                } else if (session_ && !session_->IsClosed()) {
+                    WindowMessage req;
+                    req.action = WindowAction::ApplyUpdate;
+                    session_->TrySend(req);
+                }
+            }
             break;
 
         case ControlKind::WinMinimize:
@@ -3156,15 +3164,6 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             SaveAndNotify();
             BuildLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
-            break;
-
-        case ControlKind::AutoInstallUpdateToggle:
-            if (preferences_.autoCheckUpdates) {
-                preferences_.autoInstallUpdates = !preferences_.autoInstallUpdates;
-                SaveAndNotify();
-                BuildLayout();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
             break;
 
         default:

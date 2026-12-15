@@ -890,7 +890,6 @@ void MigrateDataDirectorySchema(const std::filesystem::path& dataDir, ExecutionR
     std::string target = oldRoot.Str("Target");
     bool lightweightMode = oldRoot.Field("LightweightMode").AsBool(false);
     bool autoCheckUpdates = oldRoot.Field("AutoCheckUpdates").AsBool(true);
-    bool autoInstallUpdates = oldRoot.Field("AutoInstallUpdates").AsBool(false);
 
     // Migrate suppliers & enabled translation IDs
     std::optional<JsonValue> biliSupplier;
@@ -1076,7 +1075,6 @@ void MigrateDataDirectorySchema(const std::filesystem::path& dataDir, ExecutionR
     if (!target.empty()) newRoot.Set("Target", target);
     newRoot.Set("LightweightMode", lightweightMode);
     newRoot.Set("AutoCheckUpdates", autoCheckUpdates);
-    newRoot.Set("AutoInstallUpdates", autoInstallUpdates);
     newRoot.Set("Suppliers", std::move(suppliersArr));
 
     JsonValue enabledArr = JsonValue::Array();

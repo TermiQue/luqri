@@ -105,7 +105,8 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 - 旧版本（`.NET/WPF` 版或早期过渡版）的残留文件卸载清理、注册表开机自启迁移及旧版配置/密钥结构转换，已完全拆分至独立工具 `Luqri-Migrate-{arch}.exe`（源码位于 `Windows/tools/migrate/`），与新版运行逻辑彻底解耦。
 - 依赖 Windows NTFS 快捷方式分布式链接跟踪（Distributed Link Tracking），即使便携版文件夹被挪动后未曾手动打开便直接重启系统，Windows 仍能自动追踪启动 `Luqri.exe`；程序启动后 `StartupRegistration::ReconcileOnLaunch()` 会按需比对快捷方式目标路径与工作目录，仅在路径变化时静默自愈重写 `Luqri.lnk`。
 
-### 4.3 热更新替换策略
+### 4.3 更新提示与热更新替换策略
+- **按需触发热更新**：后台检测发现新版本后不会静默自动安装，仅在设置界面左下角显示更新图标按钮（并在「设置 → 关于」展示新版本状态）；用户点击左下角更新按钮或「立即热更新」后即刻下载、校验并完成替换重启。
 - **便携版原地原子热替换**：下载并校验 `portable` 包的 `size` 与 `sha256` 后，在内存中零外部依赖解压出 `Luqri.exe`（及 `Lucide-LICENSE.txt`），进一步校验 PE 签名与当前 CPU 架构（`0x8664` / `0xAA64`）；随后利用 Windows 允许在线重命名运行中映像的特性，将当前 `Luqri.exe` 改名为 `Luqri.exe.old`，将新版本原子提升为 `Luqri.exe`（失败自动回滚），拉起新进程 `--startup --wait-pid <oldPid>` 并在旧进程退出后自动清理 `Luqri.exe.old`，全程零黑框闪烁。
 - **安装版静默覆盖升级**：下载并校验 `setup` 安装包的 `size`、`sha256` 与 PE 头后，携带 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR="<当前安装目录>" /LUQRI_HOTUPDATE=1` 参数拉起安装程序并立即退出旧常驻进程，完成文件覆盖、Windows「已安装的应用」版本号同步刷新与后台自动重启。
 

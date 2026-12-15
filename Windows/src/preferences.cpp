@@ -645,7 +645,6 @@ Preferences Preferences::Load() {
         p.target = root.Str("Target");
         p.lightweightMode = root.Field("LightweightMode").AsBool(false);
         p.autoCheckUpdates = root.Field("AutoCheckUpdates").AsBool(true);
-        p.autoInstallUpdates = root.Field("AutoInstallUpdates").AsBool(false);
         p.ocrProvider = CloudProvider::WindowsOcr;
         if (root.HasField("OcrService") && root.Field("OcrService").IsString()) {
             std::string ocrSvc = ToLowerAscii(TrimView(root.Str("OcrService")));
@@ -709,7 +708,6 @@ void Preferences::Save() const {
     if (!target.empty()) root.Set("Target", target);
     root.Set("LightweightMode", lightweightMode);
     root.Set("AutoCheckUpdates", autoCheckUpdates);
-    root.Set("AutoInstallUpdates", autoInstallUpdates);
 
     JsonValue supArr = JsonValue::Array();
     for (const auto& s : suppliers) supArr.Push(s.ToJson());
