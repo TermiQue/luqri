@@ -1,5 +1,6 @@
 .DS_Store
-/macOS/.build/
+/macOS/.build/*
+!/macOS/.build/Luqri-*-macOS-*.dmg
 DerivedData/
 xcuserdata/
 *.xcuserstate
