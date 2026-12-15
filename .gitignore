@@ -1,8 +1,9 @@
 .DS_Store
-.build/
+/macOS/.build/
 DerivedData/
 xcuserdata/
 *.xcuserstate
-/Windows/bin/
-/Windows/obj/
 /Windows/build/
+/Windows/.build/*
+!/Windows/.build/Luqri-*-Windows-*.exe
+!/Windows/.build/Luqri-Setup-*-Windows-*.exe

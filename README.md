@@ -50,13 +50,13 @@ Luqri 用来在当前应用里翻译和提取文字。阅读网页、文档或�
 从 [GitHub Releases](https://github.com/TermiQue/luqri/releases) 下载对应的安装包。
 
 - **macOS**。打开通用 DMG，将 Luqri 拖入「应用程序」后启动。设置可从菜单栏打开。首次使用相关功能时，需依随指引完成权限授权。「由于主播没有米认证苹果开发者，是故需要自行允许软件运行」
-- **Windows**。按处理器架构选择 x64 或 ARM64 安装包。启动后左键点击通知区域的 Luqri 图标即可打开设置。
+- **Windows**。按处理器架构选择 x64 或 ARM64 安装包（或直接运行便携单文件版）。启动后左键点击通知区域的 Luqri 图标即可打开设置。
 
 ### 2 服务供应商 API 获取
 
 - macOS 默认使用 Apple 翻译和 Apple Vision
 
-- Windows 默认使用火山引擎
+- Windows 默认使用 bilibili 翻译和 Windows 原生 OCR（支持按需添加 OpenAI 兼容服务、Google 翻译、Edge 翻译、火山引擎与阿里云）
 
 翻译可同时启用多个服务，OCR 单独选择一个服务。云端翻译会把待译文字发送给所选服务，云端 OCR 会发送框选的截图。
 
@@ -75,9 +75,11 @@ macOS/
   Luqri.xcodeproj/        Xcode 工程
   scripts/               构建应用、生成 DMG 与公证
 Windows/
-  Luqri.Windows.csproj    WPF 工程，源码与资源位于同一目录
-  Luqri.iss               Inno Setup 安装定义
-  scripts/               构建应用与安装程序
+  src/                   C++20 原生源码
+  Icons/                 Lucide 矢量图标资源
+  CMakeLists.txt         CMake 构建配置
+  Luqri.iss              Inno Setup 安装定义
+  scripts/               构建便携单文件与安装程序
 ```
 
 ## 技术栈
@@ -85,14 +87,14 @@ Windows/
 | 平台 | 界面与系统集成 | 翻译、识别与朗读 |
 | --- | --- | --- |
 | macOS | Swift、SwiftUI、AppKit、ScreenCaptureKit | Apple Translation、Vision、AVFoundation、火山引擎和阿里云 API |
-| Windows | C#、.NET 10、WPF、Win32、Windows UI Automation | 火山引擎和阿里云 API、System.Speech |
+| Windows | C++20、Win32、Direct2D / DirectWrite、WIC、DWM、UI Automation | Windows.Media.Ocr、WinHTTP、SAPI 离线朗读、bilibili / Google / Edge / OpenAI 兼容 / 火山引擎 / 阿里云 API |
 
 ## 平台
 
 | 平台 | 系统要求与架构 |
 | --- | --- |
 | macOS | macOS 15.0 及以上 · Apple Silicon、Intel |
-| Windows | 支持 .NET 10 的 Windows 系统 · x64、ARM64 |
+| Windows | Windows 10 (1703) 及以上 · x64、ARM64（100% 系统内置依赖） |
 
 ## 开发
 
@@ -107,7 +109,7 @@ open .build/Luqri.app
 
 正式分发时，设置 `LUQRI_SIGN_IDENTITY` 和 `LUQRI_NOTARY_PROFILE` 后运行 `./scripts/package.sh`，使用 Developer ID 签名并提交 Apple 公证。
 
-**Windows** 使用 .NET 10 SDK。构建脚本默认生成 x64 与 ARM64 的自包含版本。打包安装程序需要 Inno Setup 7.1 或更新版本。
+**Windows** 使用 Visual Studio 2022（C++ x64 与 ARM64 生成工具）与 CMake 3.20+。构建脚本默认生成 x64 与 ARM64 的便携单文件与安装程序（打包安装程序需要 Inno Setup 6）。
 
 ```powershell
 Set-Location Windows
