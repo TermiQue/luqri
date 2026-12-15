@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 2,
+  "version": "1.0.3",
+  "packages": {
+    "Luqri-macOS-arm64.dmg": {
+      "sha256": "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df",
+      "size": 1142682
+    },
+    "Luqri-Setup-Windows-x64.exe": {
+      "sha256": "326920a3cae336a0ff4e56e7aa93e50e2fbab5dd8ff49a103939e9bee9d511be",
+      "size": 2505837
+    },
+    "Luqri-Setup-Windows-arm64.exe": {
+      "sha256": "e008dcd551b71fe4c0b87f91d9154f3d1d532c16df10ce7e296cb3592cd74017",
+      "size": 2463113
+    }
+  }
+}
