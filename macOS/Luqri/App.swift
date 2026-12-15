@@ -26,6 +26,16 @@ enum LuqriApp {
         return NSImage(cgImage: image, size: size)
     }
 
+    static let brandIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "LuqriBrandIcon", withExtension: "png"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        return loadAppIcon(size: NSSize(width: 32, height: 32))
+    }()
+
+    static let aboutAppIcon: NSImage? = loadAppIcon(size: NSSize(width: 40, height: 40))
+
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         let application = NSApplication.shared
@@ -43,13 +53,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private let frontendChannel: WindowChannel?
     private lazy var model = TranslationModel { [weak self] job in
         guard let self else { throw CancellationError() }
-        let reply = try await self.request(.translate(text: job.text, provider: job.provider,
+        let reply = try await self.request(.translate(text: job.text, supplier: job.supplier,
                                                        source: job.source, target: job.target))
         guard let text = reply.text else { throw CloudFailure("翻译服务未返回译文。") }
         return text
     }
     private lazy var screenshotCapture = ScreenshotCapture()
     private lazy var settingsPermissions = SettingsPermissions()
+    private lazy var updateState = UpdateState()
+    private lazy var settingsNavigation = SettingsNavigation()
     private lazy var selectedOCR = OCRProvider.selected()
     private var frontendProcess: WindowProcess?
     private var frontendRequests: [UUID: CheckedContinuation<WindowResult, any Error>] = [:]
@@ -58,6 +70,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var frontendExiting = false
     private var frontendIsIdle: Bool { translationWindow == nil && settingsWindow == nil }
     private var statusItem: NSStatusItem?
+    private var updateMenuItem: NSMenuItem?
+    private var updateStatus = UpdateStatus()
+    private var updateCheckTask: Task<Void, Never>?
+    private var updateScheduleTask: Task<Void, Never>?
     private var shortcuts: GlobalShortcuts?
     private var applicationKeyMonitor: Any?
     private var ocrUsageTracking: Task<Void, Never>?
@@ -98,13 +114,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             })
         } else {
             let shortcuts = GlobalShortcuts(
-                action: { [weak self] command in self?.perform(command) },
+                action: { [weak self] trigger in self?.perform(trigger) },
                 onChange: { [weak self] in self?.shortcutsChanged() }
             )
             self.shortcuts = shortcuts
             shortcuts.install()
             buildMenu()
             scheduleOCRUsageTracking()
+            scheduleUpdateChecks()
         }
     }
 
@@ -128,9 +145,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 })
                 if let shortcuts { session.channel.send(.shortcuts(shortcuts.snapshot)) }
                 sendPermissionStatus(to: session)
+                session.channel.send(.updateStatus(updateStatus))
             }
             session.opening.append((id, message))
-            if !session.closing { session.channel.send(message) }
+            if !session.closing {
+                if case .showSettings = message {
+                    yieldActivationToFrontend(session)
+                }
+                session.channel.send(message)
+            }
         } catch {
             pendingOCR = nil
             showOCRError("无法打开 Luqri 界面。\(error.localizedDescription)", at: NSEvent.mouseLocation)
@@ -159,16 +182,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func handleCoreMessage(_ message: WindowMessage, session: WindowProcess) {
         switch message {
         case .opened(let id): session.opening.removeAll { $0.id == id }
+        case .requestFocus: yieldActivationToFrontend(session)
         case .closing: session.closing = true
         case .discardScreenshot(let id):
             if pendingOCR?.id == id { pendingOCR = nil }
         case .quit: quit()
         case .shortcutEdit(let edit): shortcuts?.perform(edit)
-        case .refreshPermissions: sendPermissionStatus(to: session)
+        case .refreshPermissions:
+            shortcuts?.reinstallIfNeeded()
+            sendPermissionStatus(to: session)
         case .requestPermission(let permission): showPermissionPrompt(permission)
         case .credentialsChanged(let account):
+            Task { await CloudMeter.invalidate(account) }
             if account == .volcengine { scheduleOCRUsageTracking() }
+            if selectedOCR.meter?.account == account, (try? account.load()) == nil {
+                selectedOCR = .appleVision
+                UserDefaults.standard.set(OCRProvider.appleVision.rawValue, forKey: OCRProvider.preferenceKey)
+            }
         case .ocrChanged(let provider): selectedOCR = provider
+        case .checkForUpdates: checkForUpdates()
+        case .autoCheckUpdatesChanged(let enabled):
+            UpdateChecker.setAutoCheckEnabled(enabled)
+            scheduleUpdateChecks()
         case .request(let id, let operation):
             guard coreRequests[id] == nil else { return }
             coreRequests[id] = Task { [weak self, weak session] in
@@ -191,11 +226,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func perform(_ operation: WindowOperation) async throws -> WindowResult {
         try Task.checkCancellation()
         switch operation {
-        case .translate(let text, let provider, let source, let target):
-            let job = TranslationJob(text: text, provider: provider, source: source, target: target)
-            switch provider {
+        case .translate(let text, let supplier, let source, let target):
+            let job = TranslationJob(text: text, supplier: supplier, source: source, target: target)
+            switch supplier.kind {
             case .volcengine: return WindowResult(text: try await Volcengine.translate(job))
             case .aliyun: return WindowResult(text: try await Aliyun.translate(job))
+            case .bilibili, .openAICompatible: return WindowResult(text: try await OpenAICompatibleTranslator.translate(job))
+            case .google: return WindowResult(text: try await GoogleTranslator.translate(job))
+            case .edge: return WindowResult(text: try await EdgeTranslator.translate(job))
             case .apple: throw CloudFailure("Apple 翻译需要翻译窗口。")
             }
         case .recognize(let id, let source):
@@ -212,8 +250,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func handleFrontendMessage(_ message: WindowMessage) {
         guard !frontendExiting else { return }
         switch message {
-        case .showSettings(let id):
-            showSettings()
+        case .showSettings(let id, let section):
+            openSettings(section: section.flatMap(SettingsSection.init(rawValue:)))
             frontendChannel?.send(.opened(id))
         case .showTranslation(let id, let input, let screenshot):
             if let screenshot {
@@ -233,6 +271,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .permissions(let granted, let loginItem):
             settingsPermissions.granted = granted
             settingsPermissions.loginItem = loginItem
+        case .updateStatus(let status):
+            updateState.status = status
         case .result(let id, let result):
             guard let pending = frontendRequests.removeValue(forKey: id) else { return }
             if let error = result.error { pending.resume(throwing: CloudFailure(error)) }
@@ -257,6 +297,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.frontendChannel?.send(.cancel(id))
             }
         }
+    }
+
+    private func yieldActivationToFrontend(_ session: WindowProcess) {
+        let pid = session.process.processIdentifier
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
+        NSApp.yieldActivation(to: app)
+        app.activate()
     }
 
     private func sendPermissionStatus(to session: WindowProcess) {
@@ -298,6 +345,53 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 try? await clock.sleep(for: .seconds(3_600), tolerance: .seconds(60))
             }
         }
+    }
+
+    private func scheduleUpdateChecks() {
+        updateScheduleTask?.cancel()
+        updateScheduleTask = nil
+        guard frontendChannel == nil, UpdateChecker.isAutoCheckEnabled() else { return }
+        let initialDelay: Duration = UpdateChecker.hasDebugURLOverride ? .milliseconds(500) : .seconds(8)
+        updateScheduleTask = Task(priority: .utility) { [weak self] in
+            let clock = ContinuousClock()
+            try? await clock.sleep(for: initialDelay)
+            while !Task.isCancelled {
+                await MainActor.run { self?.checkForUpdates(silent: true) }
+                try? await clock.sleep(for: .seconds(6 * 3_600), tolerance: .seconds(300))
+            }
+        }
+    }
+
+    private func checkForUpdates(silent: Bool = false) {
+        guard frontendChannel == nil else {
+            frontendChannel?.send(.checkForUpdates)
+            return
+        }
+        if updateCheckTask != nil { return }
+        if !silent {
+            var checking = updateStatus
+            checking.phase = .checking
+            checking.error = nil
+            publishUpdateStatus(checking)
+        }
+        updateCheckTask = Task(priority: .utility) { [weak self] in
+            let result = await UpdateChecker.check()
+            await MainActor.run {
+                guard let self else { return }
+                self.updateCheckTask = nil
+                if silent && result.phase == .failed {
+                    // Keep prior state quiet on background network failures.
+                    return
+                }
+                self.publishUpdateStatus(result)
+            }
+        }
+    }
+
+    private func publishUpdateStatus(_ status: UpdateStatus) {
+        updateStatus = status
+        refreshUpdateMenuItem()
+        frontendProcess?.channel.send(.updateStatus(status))
     }
 
     private func handleApplicationKey(_ event: NSEvent) -> NSEvent? {
@@ -343,6 +437,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func applicationWillTerminate(_ notification: Notification) {
         ocrUsageTracking?.cancel()
+        updateScheduleTask?.cancel()
+        updateCheckTask?.cancel()
         if let session = frontendProcess {
             session.channel.send(.quit)
             session.channel.close()
@@ -356,9 +452,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        shortcuts?.reinstallIfNeeded()
         if let window = settingsAwaitingFocus {
             window.makeKeyAndOrderFront(nil)
-            if window.isKeyWindow { finishSettingsRaise(window) }
+            if window.isKeyWindow {
+                if window.firstResponder == nil || window.firstResponder === window,
+                   let target = window.initialFirstResponder {
+                    window.makeFirstResponder(target)
+                }
+                finishSettingsRaise(window)
+            }
         }
         if let panel = translationPanel, !translationHasTakenFocus {
             panel.makeKeyAndOrderFront(nil)
@@ -374,6 +477,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if frontendChannel == nil {
+            showSettings()
+            return false
+        }
         if translationPanel != nil, !translationHasTakenFocus { return false }
         guard let window = settingsWindow else { return true }
         focusSettings(window)
@@ -413,13 +520,61 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.delegate = nil
     }
 
+    private func refreshUpdateMenuItem() {
+        guard let menu = statusItem?.menu else { return }
+        if updateStatus.hasUpdate, let version = updateStatus.latestVersion {
+            let title = "发现新版本 v\(version)"
+            if let existing = updateMenuItem {
+                existing.title = title
+            } else {
+                let item = NSMenuItem(title: title, action: #selector(showUpdateSettings), keyEquivalent: "")
+                item.target = self
+                item.image = LucideIcon.menuImage("circle-arrow-up", size: 15)
+                let insertIndex = max(0, menu.items.count - 1)
+                menu.insertItem(item, at: insertIndex)
+                updateMenuItem = item
+            }
+        } else if let existing = updateMenuItem {
+            menu.removeItem(existing)
+            updateMenuItem = nil
+        }
+    }
+
+    @objc private func showUpdateSettings() {
+        openSettings(section: .about)
+    }
+
     private func refreshMenuShortcuts() {
         guard let shortcuts, let menu = statusItem?.menu else { return }
         for item in menu.items {
             guard let command = Command(rawValue: UInt32(item.tag)) else { continue }
             let binding = shortcuts.binding(for: command)
-            item.keyEquivalent = shortcuts.failed.contains(command) ? "" : binding.key
-            item.keyEquivalentModifierMask = binding.modifierFlags
+            if shortcuts.failed.contains(command) {
+                item.attributedTitle = nil
+                item.title = command.title
+                item.keyEquivalent = ""
+                item.keyEquivalentModifierMask = []
+            } else if binding.isStandardCarbonHotKey {
+                item.attributedTitle = nil
+                item.title = command.title
+                item.keyEquivalent = binding.key
+                item.keyEquivalentModifierMask = binding.modifierFlags
+            } else {
+                item.keyEquivalent = ""
+                item.keyEquivalentModifierMask = []
+                let title = NSMutableAttributedString(
+                    string: command.title,
+                    attributes: [.font: NSFont.menuFont(ofSize: 0)]
+                )
+                title.append(NSAttributedString(
+                    string: "   \(binding.label)",
+                    attributes: [
+                        .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+                        .foregroundColor: NSColor.secondaryLabelColor
+                    ]
+                ))
+                item.attributedTitle = title
+            }
         }
     }
 
@@ -427,11 +582,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let menu = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Luqri")
+        let about = NSMenuItem(title: "关于 Luqri", action: #selector(showUpdateSettings), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        appMenu.addItem(.separator())
         let settings = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 Luqri", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h").target = NSApp
+        let hideOthers = appMenu.addItem(
+            withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h"
+        )
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        hideOthers.target = NSApp
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "").target = NSApp
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Luqri", action: #selector(quit), keyEquivalent: "q").target = self
         appItem.submenu = appMenu
         menu.addItem(appItem)
@@ -458,6 +624,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let windowItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "最小化", action: #selector(minimizeSettings), keyEquivalent: "m").target = self
+        windowMenu.addItem(withTitle: "缩放", action: #selector(zoomSettings), keyEquivalent: "").target = self
         windowItem.submenu = windowMenu
         menu.addItem(windowItem)
         NSApp.mainMenu = menu
@@ -468,7 +635,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let window = NSApp.keyWindow
         switch menuItem.action {
         case #selector(closeFrontWindow): return canClose(window)
-        case #selector(minimizeSettings): return window != nil && window === settingsWindow
+        case #selector(minimizeSettings), #selector(zoomSettings): return window != nil && window === settingsWindow
         default: return true
         }
     }
@@ -491,6 +658,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if let window = NSApp.keyWindow, window === settingsWindow { window.performMiniaturize(nil) }
     }
 
+    @objc private func zoomSettings() {
+        if let window = NSApp.keyWindow, window === settingsWindow { window.performZoom(nil) }
+    }
+
     private func addItem(
         _ title: String, icon: String, action: Selector, to menu: NSMenu,
         configure: (NSMenuItem) -> Void = { _ in }
@@ -503,7 +674,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     @objc private func runCommand(_ sender: NSMenuItem) {
-        if let command = Command(rawValue: UInt32(sender.tag)) { perform(command) }
+        if let command = Command(rawValue: UInt32(sender.tag)) {
+            perform(ShortcutTrigger(command: command))
+        }
     }
 
     @objc private func quit() {
@@ -511,11 +684,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         else { NSApp.terminate(nil) }
     }
 
-    private func perform(_ command: Command) {
+    private func perform(_ trigger: ShortcutTrigger) {
         cancelWork()
-        switch command {
+        switch trigger.command {
         case .translate:
-            translateSelection()
+            translateSelection(preCopyPasteboardChangeCount: trigger.preCopyPasteboardChangeCount)
         case .recognize:
             captureForOCR { provider, screenshot in
                 let text = try await provider.recognize(screenshot.takeImage())
@@ -540,7 +713,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         clearFeedback()
     }
 
-    private func translateSelection() {
+    private func translateSelection(preCopyPasteboardChangeCount: Int? = nil) {
         guard AppPermission.accessibility.isGranted else {
             showPermissionPrompt(.accessibility) { [weak self] in self?.showTranslation() }
             return
@@ -559,7 +732,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let text: String?
             switch await SelectedText.read(from: pid, at: point) {
             case let .text(selection): text = selection
-            case .unavailable: text = await Clipboard.copySelection(from: pid)
+            case .unavailable:
+                if let preCopyPasteboardChangeCount {
+                    text = await Clipboard.readRecentPhysicalCopy(since: preCopyPasteboardChangeCount, from: pid)
+                } else {
+                    text = await Clipboard.copySelection(from: pid)
+                }
             case .protected: text = nil
             }
             guard let self, !Task.isCancelled else { return }
@@ -672,13 +850,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         panel.hasShadow = true
         panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
         panel.hidesOnDeactivate = false
         panel.isMovable = true
         panel.delegate = self
         panel.title = "Luqri 翻译"
         panel.onEscape = { [weak self] in self?.closeTranslation() }
         panel.onEditorReturn = { [weak model = model] in
-            guard let model, !model.enabledProviders.isEmpty,
+            guard let model, !model.enabledSuppliers.isEmpty,
                   model.hasText else { return false }
             model.translate()
             return true
@@ -689,8 +868,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             close: { [weak self] in self?.closeTranslation() },
             openSettings: { [weak self] in
                 guard let self else { return }
+                self.closeTranslation(checkForExit: false)
                 self.showSettings()
-                self.closeTranslation()
             },
             setPinned: { [weak panel] pinned in
                 panel?.level = pinned ? .floating : .normal
@@ -797,12 +976,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     @objc private func showSettings() {
+        openSettings(section: nil)
+    }
+
+    private func openSettings(section: SettingsSection?) {
         guard let frontendChannel else {
             let id = UUID()
-            openFrontend(.showSettings(id), id: id)
+            openFrontend(.showSettings(id, section: section?.rawValue), id: id)
             return
         }
         guard let shortcuts else { return }
+        if let section {
+            settingsNavigation.requestedSection = section
+        }
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
         let window: NSWindow
@@ -812,8 +998,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             window = autoreleasepool {
                 let controller = NSHostingController(rootView: SettingsView(
                     model: model, shortcuts: shortcuts,
+                    updateState: updateState, navigation: settingsNavigation,
                     credentialsChanged: { frontendChannel.send(.credentialsChanged($0)) },
                     ocrChanged: { frontendChannel.send(.ocrChanged($0)) },
+                    checkForUpdates: { frontendChannel.send(.checkForUpdates) },
+                    autoCheckUpdatesChanged: { frontendChannel.send(.autoCheckUpdatesChanged($0)) },
                     permissions: settingsPermissions,
                     refreshPermissions: { frontendChannel.send(.refreshPermissions) },
                     requestPermission: { frontendChannel.send(.requestPermission($0)) },
@@ -828,48 +1017,70 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 controller.sizingOptions = []
                 let window = NSWindow(
                     contentRect: CGRect(origin: .zero, size: SettingsView.preferredSize),
-                    styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered, defer: true
                 )
                 window.contentViewController = controller
                 window.initialFirstResponder = controller.view
                 window.title = "Luqri 设置"
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.minSize = SettingsView.minimumSize
+                window.tabbingMode = .disallowed
+                window.isRestorable = false
                 window.collectionBehavior = [.managed, .primary, .moveToActiveSpace]
                 window.isReleasedWhenClosed = false
                 window.delegate = self
                 return window
             }
             settingsWindow = window
-        }
-        let frame = screen.map { settingsFrame(for: window, screen: $0.frame, visible: $0.visibleFrame) }
-        if let frame {
-            window.setFrame(frame, display: false)
-        } else {
-            window.center()
+            let frame = screen.map { settingsFrame(for: window, screen: $0.frame, visible: $0.visibleFrame) }
+            if let frame {
+                window.setFrame(frame, display: false)
+            } else {
+                window.center()
+            }
         }
         focusSettings(window)
-        if let frame, window.frame != frame {
-            window.setFrame(frame, display: true)
-        }
     }
 
     private func focusSettings(_ window: NSWindow) {
         cancelSettingsRaise()
         settingsAwaitingFocus = window
         window.level = .floating
-        settingsRaiseTask = Task { @MainActor [weak self, weak window] in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled, let window else { return }
-            self?.finishSettingsRaise(window)
-        }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if window.isMiniaturized { window.deminiaturize(nil) }
+        frontendChannel?.send(.requestFocus)
+        activateSettingsWindow(window)
+        settingsRaiseTask = Task { @MainActor [weak self, weak window] in
+            for delay in [40, 100, 460] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, let self, let window, self.settingsAwaitingFocus === window else { return }
+                if NSApp.isActive && window.isKeyWindow {
+                    self.finishSettingsRaise(window)
+                    return
+                }
+                if delay < 460 {
+                    self.frontendChannel?.send(.requestFocus)
+                    self.activateSettingsWindow(window)
+                }
+            }
+            guard !Task.isCancelled, let self, let window else { return }
+            self.finishSettingsRaise(window)
+        }
+    }
+
+    private func activateSettingsWindow(_ window: NSWindow) {
         window.orderFrontRegardless()
         NSApp.activate()
+        NSRunningApplication.current.activate()
         window.makeKeyAndOrderFront(nil)
-        if NSApp.isActive {
-            if window.isKeyWindow { finishSettingsRaise(window) }
-        } else {
-            NSRunningApplication.current.activate()
+        if window.isKeyWindow, window.firstResponder == nil || window.firstResponder === window,
+           let target = window.initialFirstResponder {
+            window.makeFirstResponder(target)
+        }
+        if NSApp.isActive && window.isKeyWindow {
+            finishSettingsRaise(window)
         }
     }
 
@@ -921,6 +1132,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
         panel.hidesOnDeactivate = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
