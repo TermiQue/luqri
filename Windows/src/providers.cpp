@@ -1461,7 +1461,7 @@ std::string CloudServices::Recognize(CloudProvider provider,
     }
     auto avail = prefs.AvailableOcrProviders();
     if (std::find(avail.begin(), avail.end(), provider) == avail.end()) {
-        throw AppError("请先在设置「供应商」中添加" + CloudProviderName(provider) + "。");
+        throw AppError("请先在设置「供应商」中添加并配置" + CloudProviderName(provider) + "密钥。");
     }
     Credentials creds = Preferences::RequireCredentials(provider);
     if (provider == CloudProvider::Aliyun) {

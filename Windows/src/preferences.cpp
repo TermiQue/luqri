@@ -645,7 +645,6 @@ Preferences Preferences::Load() {
         p.target = root.Str("Target");
         p.lightweightMode = root.Field("LightweightMode").AsBool(false);
         p.autoCheckUpdates = root.Field("AutoCheckUpdates").AsBool(true);
-        p.autoInstallUpdates = root.Field("AutoInstallUpdates").AsBool(false);
         p.ocrProvider = CloudProvider::WindowsOcr;
         if (root.HasField("OcrService") && root.Field("OcrService").IsString()) {
             std::string ocrSvc = ToLowerAscii(TrimView(root.Str("OcrService")));
@@ -709,7 +708,6 @@ void Preferences::Save() const {
     if (!target.empty()) root.Set("Target", target);
     root.Set("LightweightMode", lightweightMode);
     root.Set("AutoCheckUpdates", autoCheckUpdates);
-    root.Set("AutoInstallUpdates", autoInstallUpdates);
 
     JsonValue supArr = JsonValue::Array();
     for (const auto& s : suppliers) supArr.Push(s.ToJson());
@@ -797,10 +795,39 @@ bool Preferences::UsesTranslation(std::string_view supplierId) const noexcept {
            enabledTranslationIds.end();
 }
 
+bool Preferences::IsSupplierConfigured(const SupplierConfig& supplier) noexcept {
+    switch (supplier.kind) {
+        case SupplierKind::Bilibili:
+        case SupplierKind::WindowsOcr:
+        case SupplierKind::Google:
+        case SupplierKind::Edge:
+            return true;
+        case SupplierKind::OpenAiCompatible:
+            return !TrimView(supplier.baseUrl).empty() &&
+                   !TrimView(supplier.model).empty() &&
+                   (supplier.allowKeyless || HasStoredSupplierApiKey(supplier.id));
+        case SupplierKind::Volcengine:
+            return HasStoredCredentials(CloudProvider::Volcengine);
+        case SupplierKind::Aliyun:
+            return HasStoredCredentials(CloudProvider::Aliyun);
+    }
+    return false;
+}
+
+std::vector<SupplierConfig> Preferences::ConfiguredTranslationSuppliers() const {
+    std::vector<SupplierConfig> out;
+    for (const auto& s : suppliers) {
+        if (s.SupportsTextTranslation() && IsSupplierConfigured(s)) out.push_back(s);
+    }
+    return out;
+}
+
 std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
     std::vector<SupplierConfig> out;
     for (const auto& s : suppliers) {
-        if (s.SupportsTextTranslation() && UsesTranslation(s.id)) out.push_back(s);
+        if (s.SupportsTextTranslation() && IsSupplierConfigured(s) && UsesTranslation(s.id)) {
+            out.push_back(s);
+        }
     }
     return out;
 }
@@ -808,6 +835,7 @@ std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
 std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
     std::vector<CloudProvider> out;
     for (const auto& s : suppliers) {
+        if (!IsSupplierConfigured(s)) continue;
         if (auto op = s.OcrCloudProvider()) {
             if (std::find(out.begin(), out.end(), *op) == out.end()) {
                 out.push_back(*op);

@@ -177,16 +177,6 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
             }
             break;
 
-        case WindowAction::QueryUiDormant: {
-            if (session_) {
-                WindowMessage rep;
-                rep.action = WindowAction::UiDormantReply;
-                rep.dormant = IsUiDormantForSilentUpdate();
-                session_->TrySend(rep);
-            }
-            break;
-        }
-
         case WindowAction::Prewarm: {
             if (msg.sequence != 0) sequence_ = msg.sequence;
             idleSent_ = false;
@@ -451,21 +441,14 @@ void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
 }
 
 bool FrontendApp::IsIdle() const noexcept {
-    if (!IsUiDormantForSilentUpdate()) return false;
-    if (settingsWindow_ && settingsWindow_->Handle() != nullptr) return false;
-    if (translationWindow_ && translationWindow_->Handle() != nullptr) return false;
-    return true;
-}
-
-bool FrontendApp::IsUiDormantForSilentUpdate() const noexcept {
     if (shuttingDown_) return false;
     if (TickMs() < busyGraceUntilTick_) return false;
     if (screenCapture_.IsSelecting()) return false;
     if (activeOcrJobs_ > 0) return false;
     if (PopupMenu::IsOpen()) return false;
     if (ToastOverlay::IsVisible()) return false;
-    if (settingsWindow_ && settingsWindow_->IsVisible()) return false;
-    if (translationWindow_ && translationWindow_->IsVisible()) return false;
+    if (settingsWindow_ && (settingsWindow_->IsVisible() || settingsWindow_->Handle() != nullptr)) return false;
+    if (translationWindow_ && (translationWindow_->IsVisible() || translationWindow_->Handle() != nullptr)) return false;
     return true;
 }
 

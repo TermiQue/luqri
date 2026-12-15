@@ -12,7 +12,7 @@
 https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 ```
 
-- 每次发布新版本时，将构建生成的 `latest.json`、`Luqri-Portable-{arch}.zip` 与 `Luqri-Setup-{arch}.exe` 一并上传为该 GitHub Release 的附件（Release Assets）即可。
+- 每次发布新版本时，将构建生成的 `latest.json`、`Luqri-{version}-Windows-{arch}.exe` 与 `Luqri-Setup-{version}-Windows-{arch}.exe` 一并上传为该 GitHub Release 的附件（Release Assets）即可。
 - 本地联调或自建镜像测试时，可通过环境变量 `LUQRI_UPDATE_URL` 覆盖清单地址（正式环境强制要求 `https://`；仅当 `LUQRI_UPDATE_URL` 显式指向 `http://127.0.0.1` 或 `http://localhost` 时允许回环 HTTP 调试）。
 
 ---
@@ -33,26 +33,26 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
   "windows": {
     "x64": {
       "portable": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-x64.zip",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-1.0.3-Windows-x64.exe",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "size": 524288
+        "size": 1247744
       },
       "setup": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-x64.exe",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-1.0.3-Windows-x64.exe",
         "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "size": 1482910
+        "size": 2505836
       }
     },
     "arm64": {
       "portable": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Portable-arm64.zip",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-1.0.3-Windows-arm64.exe",
         "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-        "size": 512000
+        "size": 1210000
       },
       "setup": {
-        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-arm64.exe",
+        "url": "https://github.com/TermiQue/luqri/releases/download/v1.0.3/Luqri-Setup-1.0.3-Windows-arm64.exe",
         "sha256": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
-        "size": 1450000
+        "size": 2480000
       }
     }
   }
@@ -80,8 +80,8 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 
 - `<arch>`：客户端在编译期自动匹配 `"x64"` 或 `"arm64"`。
 - `<edition>`：客户端在运行期自动按当前运行形态匹配：
-  - `"portable"`：便携版更新包（支持标准 DEFLATE/STORED `.zip` 压缩包如 `Luqri-Portable-x64.zip`，也兼容直接提供单文件 `Luqri.exe`）。
-  - `"setup"`：安装版更新包（Inno Setup 安装程序，如 `Luqri-Setup-x64.exe`）。
+  - `"portable"`：便携版更新包（直接提供单文件 `Luqri-{version}-Windows-{arch}.exe`，也兼容标准 `.zip` 归档）。
+  - `"setup"`：安装版更新包（Inno Setup 安装程序 `Luqri-Setup-{version}-Windows-{arch}.exe`）。
 
 每个形态对象的字段要求如下：
 
@@ -96,29 +96,33 @@ https://github.com/TermiQue/luqri/releases/latest/download/latest.json
 ## 4. 便携版与安装版双形态机制（仿 Everything）
 
 ### 4.1 形态判别与统一配置目录
-- **安装版（Setup）**：由 `Luqri-Setup-{arch}.exe` 安装，程序目录内包含 `.installed` 标记文件（同时兼容检测 `unins000.exe`）。
-- **便携版（Portable）**：解压 `Luqri-Portable-{arch}.zip` 即用，程序目录无 `.installed` 与 `unins000.exe`，不在程序所在目录生成额外配置文件夹。
+- **安装版（Setup）**：由 `Luqri-Setup-{version}-Windows-{arch}.exe` 安装，程序目录内包含 `.installed` 标记文件（同时兼容检测 `unins000.exe`）。
+- **便携版（Portable）**：单文件 `Luqri-{version}-Windows-{arch}.exe` 直接运行即用，程序目录无 `.installed` 与 `unins000.exe`，不在程序所在目录生成额外配置文件夹。
 - **配置不随可执行文件移动**：两种形态的配置文件 `settings.json`、DPAPI 密钥 `*.bin`、额度缓存及临时更新目录均统一存储在系统用户目录 `%LOCALAPPDATA%\Luqri` 下。便携版可执行文件无论移动到桌面、下载目录或任意工具目录，程序同级目录始终保持干净，且原有配置与密钥不会因移动文件而丢失。
 
 ### 4.2 自愈式开机自启（零注册表读写）
 - 两种形态统一通过 COM `IShellLinkW` + `IPersistFile` 在用户启动文件夹（`FOLDERID_Startup\Luqri.lnk`）创建携带 `--startup` 参数的快捷方式，新版主程序与安装包均完全不读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 注册表。
-- 旧版本（`.NET/WPF` 版或早期过渡版）的残留文件卸载清理、注册表开机自启迁移及旧版配置/密钥结构转换，已完全拆分至独立工具 `Luqri-Migrate-{arch}.exe`（源码位于 `Windows/tools/migrate/`），与新版运行逻辑彻底解耦。
-- 依赖 Windows NTFS 快捷方式分布式链接跟踪（Distributed Link Tracking），即使便携版文件夹被挪动后未曾手动打开便直接重启系统，Windows 仍能自动追踪启动 `Luqri.exe`；程序启动后 `StartupRegistration::ReconcileOnLaunch()` 会按需比对快捷方式目标路径与工作目录，仅在路径变化时静默自愈重写 `Luqri.lnk`。
+- 依赖 Windows NTFS 快捷方式分布式链接跟踪（Distributed Link Tracking），即使便携版文件被挪动后未曾手动打开便直接重启系统，Windows 仍能自动追踪启动程序；程序启动后 `StartupRegistration::ReconcileOnLaunch()` 会按需比对快捷方式目标路径与工作目录，仅在路径变化时静默自愈重写 `Luqri.lnk`。
 
-### 4.3 热更新替换策略
+### 4.3 更新提示与热更新替换策略
+- **按需触发热更新**：后台检测发现新版本后不会静默自动安装，仅在设置界面左下角显示更新图标按钮（并在「设置 → 关于」展示新版本状态）；用户点击左下角更新按钮或「立即热更新」后即刻下载、校验并完成替换重启。
 - **便携版原地原子热替换**：下载并校验 `portable` 包的 `size` 与 `sha256` 后，在内存中零外部依赖解压出 `Luqri.exe`（及 `Lucide-LICENSE.txt`），进一步校验 PE 签名与当前 CPU 架构（`0x8664` / `0xAA64`）；随后利用 Windows 允许在线重命名运行中映像的特性，将当前 `Luqri.exe` 改名为 `Luqri.exe.old`，将新版本原子提升为 `Luqri.exe`（失败自动回滚），拉起新进程 `--startup --wait-pid <oldPid>` 并在旧进程退出后自动清理 `Luqri.exe.old`，全程零黑框闪烁。
 - **安装版静默覆盖升级**：下载并校验 `setup` 安装包的 `size`、`sha256` 与 PE 头后，携带 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR="<当前安装目录>" /LUQRI_HOTUPDATE=1` 参数拉起安装程序并立即退出旧常驻进程，完成文件覆盖、Windows「已安装的应用」版本号同步刷新与后台自动重启。
 
 ---
 
-## 5. 一键打包与自动生成 `latest.json`
+## 5. 一键打包与构建产物规范
 
-执行 `Windows\scripts\package-windows.ps1` 会自动编译并生成便携包、安装包以及填好真实 `sha256` 与 `size` 的 `latest.json`（输出至 `Windows\.build\release\`）：
+执行 `Windows\scripts\package-windows.ps1` 会默认编译 `x64` 与 `arm64` 双架构的便携单文件与安装包，并在打包完成后自动清理所有中间编译目录与临时文件，仅在 `Windows\.build\` 下保留四个标准产物：
+- `Luqri-{version}-Windows-x64.exe`
+- `Luqri-{version}-Windows-arm64.exe`
+- `Luqri-Setup-{version}-Windows-x64.exe`
+- `Luqri-Setup-{version}-Windows-arm64.exe`
 
 ```powershell
-# 同时构建便携版 ZIP、Inno Setup 安装包与 latest.json（附带 .sha256 校验文件）
-powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -Checksum -Notes "版本更新说明"
+# 默认一键构建 x64 与 arm64 双架构单文件及安装包，并清理全部中间产物
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1
 
-# 仅构建便携版 ZIP 与对应的 latest.json（无需本机安装 Inno Setup）
-powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Runtime win-x64 -PortableOnly -Checksum
+# 发布版本时额外生成 latest.json 清单文件
+powershell -ExecutionPolicy Bypass -File Windows\scripts\package-windows.ps1 -Manifest -Notes "版本更新说明"
 ```

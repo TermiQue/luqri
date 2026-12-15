@@ -52,8 +52,7 @@ private:
     bool InitHostWindow();
     void AddTrayIcon() noexcept;
     void RemoveTrayIcon() noexcept;
-    void ShowTrayBalloon(const wchar_t* title, const wchar_t* info, DWORD infoFlags = NIIF_WARNING,
-                         bool isUpdateBalloon = false) noexcept;
+    void ShowTrayBalloon(const wchar_t* title, const wchar_t* info, DWORD infoFlags = NIIF_WARNING) noexcept;
     void ShowTrayContextMenu() noexcept;
     void CaptureExternalForeground() noexcept;
     bool IsExternalWindow(HWND wnd) const noexcept;
@@ -80,15 +79,13 @@ private:
     void CancelAllCloudRequests();
     void TriggerBackgroundVolcOcrSync();
 
-    // Auto-check & hot-update lifecycle
+    // Update check & manual hot-update lifecycle
     void BroadcastUpdateStatus() noexcept;
     void StartUpdateCheck(bool manual);
     void OnUpdateCheckCompleted(const UpdateCheckPayload& payload);
-    void StartDownloadAndStage(bool immediateManualApply);
+    void StartDownloadAndStage();
     void OnUpdateStageProgress(UpdatePhase phase, int percent);
     void OnUpdateStaged(UpdateStagePayload payload);
-    bool IsResidentIdleForSilentUpdate() const noexcept;
-    void TrySilentUpdateIfIdle();
     void ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart);
 
     void OnWorkerStarted() noexcept;
@@ -113,7 +110,6 @@ private:
     bool ownsTrayIcon_ = false;
     UINT wmTaskbarCreated_ = 0;
     bool trayAdded_ = false;
-    bool balloonIsUpdateNotification_ = false;
 
     std::shared_ptr<WindowSession> frontendSession_;
     UniqueHandle frontendProcess_;
@@ -133,11 +129,8 @@ private:
     UpdateStatusSnapshot updateStatus_;
     std::optional<UpdateManifest> latestManifest_;
     std::optional<StagedUpdate> stagedUpdate_;
-    std::string lastNotifiedVersion_;
-    bool pendingImmediateApply_ = false;
     bool applyingHotUpdate_ = false;
     bool handingOverToNewExe_ = false;
-    bool silentApplyTimerRunning_ = false;
 
     std::wstring startupExePath_;
     uint64_t startupExeWriteTime_ = 0;

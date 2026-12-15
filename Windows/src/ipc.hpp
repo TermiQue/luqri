@@ -26,9 +26,7 @@ enum class WindowAction : int {
     CheckUpdate = 15,
     ApplyUpdate = 16,
     PreferencesUpdated = 17,
-    QueryUiDormant = 18,
-    UiDormantReply = 19,
-    Prewarm = 20
+    Prewarm = 18
 };
 
 struct WindowMessage {
@@ -43,7 +41,6 @@ struct WindowMessage {
     std::string supplierId;
     bool ocr = false;
     bool cached = false;
-    bool dormant = false;
     std::optional<std::string> text;
     std::string source;
     std::string target;

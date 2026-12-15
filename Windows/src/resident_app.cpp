@@ -28,15 +28,13 @@ constexpr UINT_PTR kTimerInitOcrAudit        = 1;
 constexpr UINT_PTR kTimerHourlyOcrAudit      = 2;
 constexpr UINT_PTR kTimerInitUpdateCheck     = 3;
 constexpr UINT_PTR kTimerPeriodicUpdateCheck = 4;
-constexpr UINT_PTR kTimerIdleSilentApply     = 5;
-constexpr UINT_PTR kTimerPrewarmFrontend     = 6;
+constexpr UINT_PTR kTimerPrewarmFrontend     = 5;
 
 constexpr UINT kMenuIdTranslate           = 101;
 constexpr UINT kMenuIdRecognize           = 102;
 constexpr UINT kMenuIdScreenshotTranslate = 103;
 constexpr UINT kMenuIdSettings            = 201;
 constexpr UINT kMenuIdQuit                = 202;
-constexpr UINT kMenuIdUpdate              = 203;
 constexpr int  kAboutSectionIndex         = 6;
 
 void EnableNativeDarkMenus() noexcept {
@@ -226,10 +224,8 @@ void ResidentApp::RemoveTrayIcon() noexcept {
     ownsTrayIcon_ = false;
 }
 
-void ResidentApp::ShowTrayBalloon(const wchar_t* title, const wchar_t* info,
-                                  DWORD infoFlags, bool isUpdateBalloon) noexcept {
+void ResidentApp::ShowTrayBalloon(const wchar_t* title, const wchar_t* info, DWORD infoFlags) noexcept {
     if (!trayAdded_ || !hwnd_) return;
-    balloonIsUpdateNotification_ = isUpdateBalloon;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
@@ -324,24 +320,6 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     settingsItem.accentIcon = false;
     items.push_back(std::move(settingsItem));
 
-    if (updateStatus_.phase == UpdatePhase::Available ||
-        updateStatus_.phase == UpdatePhase::Downloading ||
-        updateStatus_.phase == UpdatePhase::Verifying ||
-        updateStatus_.phase == UpdatePhase::ReadyToApply) {
-        PopupMenuItem updItem;
-        updItem.id = static_cast<int>(kMenuIdUpdate);
-        updItem.iconResId = IDR_SVG_SPARKLES;
-        updItem.accentIcon = true;
-        if (updateStatus_.phase == UpdatePhase::ReadyToApply) {
-            updItem.title = L"新版本已就绪 v" + ToWide(updateStatus_.latestVersion);
-            updItem.rightBadge = L"热更新";
-        } else {
-            updItem.title = L"发现新版本 v" + ToWide(updateStatus_.latestVersion);
-            updItem.rightBadge = L"查看";
-        }
-        items.push_back(std::move(updItem));
-    }
-
     PopupMenuItem quitItem;
     quitItem.id = static_cast<int>(kMenuIdQuit);
     quitItem.title = L"退出 Luqri";
@@ -376,9 +354,6 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
                     break;
                 case kMenuIdSettings:
                     OpenSettings();
-                    break;
-                case kMenuIdUpdate:
-                    OpenSettings(kAboutSectionIndex);
                     break;
                 case kMenuIdQuit:
                     CloseFrontendSession(true);
@@ -434,7 +409,7 @@ int ResidentApp::Run() {
 
     if (notifyUpdatedOnLaunch_) {
         std::wstring info = L"已热更新至 Luqri v" LUQRI_VERSION_WSTR L"。";
-        ShowTrayBalloon(L"Luqri 更新完成", info.c_str(), NIIF_INFO, false);
+        ShowTrayBalloon(L"Luqri 更新完成", info.c_str(), NIIF_INFO);
     }
 
     if (openSettingsOnLaunch_) {
@@ -452,10 +427,6 @@ int ResidentApp::Run() {
     KillTimer(hwnd_, kTimerInitUpdateCheck);
     KillTimer(hwnd_, kTimerPeriodicUpdateCheck);
     KillTimer(hwnd_, kTimerPrewarmFrontend);
-    if (silentApplyTimerRunning_) {
-        KillTimer(hwnd_, kTimerIdleSilentApply);
-        silentApplyTimerRunning_ = false;
-    }
     return static_cast<int>(msg.wParam);
 }
 
@@ -877,9 +848,6 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
             // Only retire this frontend session if its sequence matches the latest dispatched message
             if (session && session == frontendSession_ && msg.sequence == frontendSequence_) {
                 CloseFrontendSession(true);
-                if (stagedUpdate_.has_value() && preferences_.autoInstallUpdates) {
-                    TrySilentUpdateIfIdle();
-                }
             }
             break;
         }
@@ -888,12 +856,6 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
             ReloadPreferencesPreservingBindings();
             if (!preferences_.lightweightMode) {
                 PrewarmFrontendIfStandardMode();
-            }
-            if (preferences_.autoCheckUpdates && preferences_.autoInstallUpdates &&
-                latestManifest_.has_value() &&
-                CompareVersionStrings(latestManifest_->version, LUQRI_VERSION_STR) > 0 &&
-                !latestManifest_->requiresManualUpgrade) {
-                StartDownloadAndStage(false);
             }
             break;
         }
@@ -905,17 +867,9 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
         case WindowAction::ApplyUpdate:
             if (latestManifest_.has_value() &&
                 CompareVersionStrings(latestManifest_->version, LUQRI_VERSION_STR) > 0) {
-                StartDownloadAndStage(true);
+                StartDownloadAndStage();
             } else {
                 StartUpdateCheck(true);
-            }
-            break;
-
-        case WindowAction::UiDormantReply:
-            if (msg.dormant && stagedUpdate_.has_value() &&
-                preferences_.autoCheckUpdates && preferences_.autoInstallUpdates &&
-                IsResidentIdleForSilentUpdate()) {
-                ExecuteHotUpdateNow(false);
             }
             break;
 
@@ -1184,31 +1138,16 @@ void ResidentApp::OnUpdateCheckCompleted(const UpdateCheckPayload& payload) {
     updateStatus_.manualUpgradeRequired = res.manifest.requiresManualUpgrade;
     updateStatus_.error.clear();
     BroadcastUpdateStatus();
-
-    ReloadPreferencesPreservingBindings();
-    if (preferences_.autoCheckUpdates && preferences_.autoInstallUpdates && !res.manifest.requiresManualUpgrade) {
-        StartDownloadAndStage(false);
-        return;
-    }
-
-    if (!payload.manual && lastNotifiedVersion_ != res.manifest.version) {
-        lastNotifiedVersion_ = res.manifest.version;
-        std::wstring info = L"发现新版本 v" + ToWide(res.manifest.version) +
-                            L"，点击打开「设置 → 关于」即可一键热更新。";
-        ShowTrayBalloon(L"Luqri 有可用更新", info.c_str(), NIIF_INFO, true);
-    }
 }
 
-void ResidentApp::StartDownloadAndStage(bool immediateManualApply) {
+void ResidentApp::StartDownloadAndStage() {
     if (applyingHotUpdate_ || !latestManifest_.has_value()) return;
 
     if (latestManifest_->requiresManualUpgrade) {
-        if (immediateManualApply) {
-            std::wstring url = ToWide(latestManifest_->releaseUrl.empty()
-                                          ? kDefaultReleasePageUrl
-                                          : latestManifest_->releaseUrl);
-            ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
+        std::wstring url = ToWide(latestManifest_->releaseUrl.empty()
+                                      ? kDefaultReleasePageUrl
+                                      : latestManifest_->releaseUrl);
+        ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
 
@@ -1219,20 +1158,8 @@ void ResidentApp::StartDownloadAndStage(bool immediateManualApply) {
         updateStatus_.progressPercent = 100;
         updateStatus_.error.clear();
         BroadcastUpdateStatus();
-        if (immediateManualApply) {
-            ExecuteHotUpdateNow(true);
-        } else if (preferences_.autoInstallUpdates) {
-            if (!silentApplyTimerRunning_ && hwnd_) {
-                SetTimer(hwnd_, kTimerIdleSilentApply, 5000, nullptr);
-                silentApplyTimerRunning_ = true;
-            }
-            TrySilentUpdateIfIdle();
-        }
+        ExecuteHotUpdateNow(true);
         return;
-    }
-
-    if (immediateManualApply) {
-        pendingImmediateApply_ = true;
     }
 
     bool expected = false;
@@ -1240,7 +1167,6 @@ void ResidentApp::StartDownloadAndStage(bool immediateManualApply) {
         return;
     }
 
-    pendingImmediateApply_ = immediateManualApply;
     updateStatus_.phase = UpdatePhase::Downloading;
     updateStatus_.progressPercent = 0;
     updateStatus_.error.clear();
@@ -1302,9 +1228,6 @@ void ResidentApp::OnUpdateStageProgress(UpdatePhase phase, int percent) {
 void ResidentApp::OnUpdateStaged(UpdateStagePayload payload) {
     if (applyingHotUpdate_) return;
 
-    bool immediate = pendingImmediateApply_;
-    pendingImmediateApply_ = false;
-
     if (!payload.error.empty() || !payload.staged.has_value()) {
         updateStatus_.phase = UpdatePhase::Failed;
         updateStatus_.progressPercent = -1;
@@ -1318,66 +1241,12 @@ void ResidentApp::OnUpdateStaged(UpdateStagePayload payload) {
     updateStatus_.progressPercent = 100;
     updateStatus_.error.clear();
     BroadcastUpdateStatus();
-
-    if (immediate) {
-        ExecuteHotUpdateNow(true);
-        return;
-    }
-
-    ReloadPreferencesPreservingBindings();
-    if (preferences_.autoCheckUpdates && preferences_.autoInstallUpdates) {
-        if (!silentApplyTimerRunning_ && hwnd_) {
-            SetTimer(hwnd_, kTimerIdleSilentApply, 5000, nullptr);
-            silentApplyTimerRunning_ = true;
-        }
-        TrySilentUpdateIfIdle();
-    }
-}
-
-bool ResidentApp::IsResidentIdleForSilentUpdate() const noexcept {
-    if (applyingHotUpdate_) return false;
-    if (PopupMenu::IsOpen()) return false;
-    {
-        std::lock_guard lock(const_cast<std::mutex&>(selectionCancelMutex_));
-        if (activeSelectionCancel_) return false;
-    }
-    {
-        std::lock_guard lock(const_cast<std::mutex&>(requestsMutex_));
-        if (!inFlightRequests_.empty()) return false;
-    }
-    return true;
-}
-
-void ResidentApp::TrySilentUpdateIfIdle() {
-    if (!stagedUpdate_.has_value() || applyingHotUpdate_) return;
-    ReloadPreferencesPreservingBindings();
-    if (!preferences_.autoCheckUpdates || !preferences_.autoInstallUpdates) {
-        if (silentApplyTimerRunning_ && hwnd_) {
-            KillTimer(hwnd_, kTimerIdleSilentApply);
-            silentApplyTimerRunning_ = false;
-        }
-        return;
-    }
-    if (!IsResidentIdleForSilentUpdate()) return;
-
-    if (!frontendSession_ || frontendSession_->IsClosed()) {
-        ExecuteHotUpdateNow(false);
-        return;
-    }
-
-    WindowMessage q;
-    q.action = WindowAction::QueryUiDormant;
-    frontendSession_->TrySend(q);
+    ExecuteHotUpdateNow(true);
 }
 
 void ResidentApp::ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart) {
     if (applyingHotUpdate_ || !stagedUpdate_.has_value()) return;
     applyingHotUpdate_ = true;
-
-    if (silentApplyTimerRunning_ && hwnd_) {
-        KillTimer(hwnd_, kTimerIdleSilentApply);
-        silentApplyTimerRunning_ = false;
-    }
 
     updateStatus_.phase = UpdatePhase::Applying;
     updateStatus_.error.clear();
@@ -1445,11 +1314,7 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
             if (lParam == NIN_BALLOONUSERCLICK) {
-                if (self->balloonIsUpdateNotification_) {
-                    self->OpenSettings(kAboutSectionIndex);
-                } else {
-                    self->OpenSettings();
-                }
+                self->OpenSettings();
                 return 0;
             }
             if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
@@ -1483,9 +1348,6 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (self->frontendSession_ && self->frontendSession_->IsClosed()) {
                 if (self->shortcuts_) self->shortcuts_->Resume();
                 self->CloseFrontendSession(false);
-                if (self->stagedUpdate_.has_value() && self->preferences_.autoInstallUpdates) {
-                    self->TrySilentUpdateIfIdle();
-                }
             }
             return 0;
 
@@ -1526,10 +1388,6 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (wParam == kTimerPeriodicUpdateCheck) {
                 self->StartUpdateCheck(false);
-                return 0;
-            }
-            if (wParam == kTimerIdleSilentApply) {
-                self->TrySilentUpdateIfIdle();
                 return 0;
             }
             if (wParam == kTimerPrewarmFrontend) {

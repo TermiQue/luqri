@@ -182,7 +182,6 @@ public:
     std::string target; // empty = auto select
     bool lightweightMode = false;
     bool autoCheckUpdates = true;
-    bool autoInstallUpdates = false;
     std::vector<SupplierConfig> suppliers;
     std::vector<std::string> enabledTranslationIds;
     CloudProvider ocrProvider = CloudProvider::WindowsOcr;
@@ -199,6 +198,8 @@ public:
     [[nodiscard]] const SupplierConfig* FindSupplier(CloudProvider provider) const noexcept;
 
     [[nodiscard]] bool UsesTranslation(std::string_view supplierId) const noexcept;
+    [[nodiscard]] static bool IsSupplierConfigured(const SupplierConfig& supplier) noexcept;
+    [[nodiscard]] std::vector<SupplierConfig> ConfiguredTranslationSuppliers() const;
     [[nodiscard]] std::vector<SupplierConfig> EnabledTranslationSuppliers() const;
     [[nodiscard]] std::vector<CloudProvider> AvailableOcrProviders() const;
     [[nodiscard]] std::optional<CloudProvider> ActiveOcrProvider() const;

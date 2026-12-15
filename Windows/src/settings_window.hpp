@@ -73,8 +73,7 @@ private:
         LightweightToggle,
         CheckUpdateBtn,
         ApplyUpdateBtn,
-        AutoCheckUpdateToggle,
-        AutoInstallUpdateToggle
+        AutoCheckUpdateToggle
     };
 
     struct HitRegion {

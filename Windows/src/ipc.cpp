@@ -23,7 +23,6 @@ JsonValue WindowMessage::ToJson() const {
     if (!supplierId.empty()) j.Set("SupplierId", supplierId);
     if (ocr) j.Set("Ocr", true);
     if (cached) j.Set("Cached", true);
-    if (dormant) j.Set("Dormant", true);
     if (text) j.Set("Text", *text);
     if (!source.empty()) j.Set("Source", source);
     if (!target.empty()) j.Set("Target", target);
@@ -58,7 +57,6 @@ WindowMessage WindowMessage::FromJson(const JsonValue& j) {
     m.supplierId = j.Str("SupplierId");
     m.ocr = j.Field("Ocr").AsBool(false);
     m.cached = j.Field("Cached").AsBool(false);
-    m.dormant = j.Field("Dormant").AsBool(false);
     m.text = j.OptStr("Text");
     m.source = j.Str("Source");
     m.target = j.Str("Target");
