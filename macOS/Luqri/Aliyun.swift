@@ -105,7 +105,12 @@ enum Aliyun {
     static let translationQuota = MonthlyQuota(.aliyunTranslation, query: queryTranslationUsage)
     static let ocrQuota = MonthlyQuota(.aliyunOCR, query: queryOCRUsage)
     private static let algorithm = "ACS3-HMAC-SHA256"
-    private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    private static let reportTimeStyle = Date.VerbatimFormatStyle(
+        format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+        locale: Locale(identifier: "en_US_POSIX"),
+        timeZone: CloudBilling.zone,
+        calendar: Calendar(identifier: .gregorian)
+    )
 
     static func translate(_ job: TranslationJob) async throws -> String {
         let credentials = try CloudAccount.aliyun.load()
@@ -184,14 +189,10 @@ enum Aliyun {
     }
 
     private static func queryTranslationUsage(_ credentials: CloudCredentials, _ now: Date) async throws -> Decimal {
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = CloudBilling.zone
-        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let data = try await send(.report, query: [
             "ApiName": "translate_standard", "Group": "day",
-            "BeginTime": format.string(from: CloudBilling.monthStart(at: now)),
-            "EndTime": format.string(from: now)
+            "BeginTime": reportTimeStyle.format(CloudBilling.monthStart(at: now)),
+            "EndTime": reportTimeStyle.format(now)
         ], credentials: credentials)
         let report: Report = try decode(data, requiresCode: true)
         return report.result.reduce(0) { $0 + $1.total }
@@ -282,8 +283,8 @@ enum Aliyun {
     }
 
     private static func parameters(_ values: [String: String]) -> String {
-        func encode(_ value: String) -> String { value.addingPercentEncoding(withAllowedCharacters: unreserved)! }
-        return values.map { (encode($0.key), encode($0.value)) }.sorted { $0.0 < $1.0 }
+        return values.map { (CloudText.urlQueryEncode($0.key), CloudText.urlQueryEncode($0.value)) }
+            .sorted { $0.0 < $1.0 }
             .map { "\($0.0)=\($0.1)" }.joined(separator: "&")
     }
 

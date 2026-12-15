@@ -96,6 +96,15 @@ enum CloudDigest {
 }
 
 enum CloudText {
+    static let whitespacesAndNewlines = CharacterSet.whitespacesAndNewlines
+    static let urlQueryAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    static func urlQueryEncode(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: urlQueryAllowed) ?? value
+    }
+
     static func chunks(of text: String, limit: Int) -> some Sequence<Substring> {
         let units = text.utf16
         return sequence(state: Optional(units.startIndex)) { start -> Substring? in
@@ -118,7 +127,7 @@ enum CloudText {
 
     static func trimmedRange(in text: Substring) -> Range<String.Index>? {
         let scalars = text.unicodeScalars
-        let whitespace = CharacterSet.whitespacesAndNewlines
+        let whitespace = whitespacesAndNewlines
         guard let start = scalars.firstIndex(where: { !whitespace.contains($0) }),
               let last = scalars.lastIndex(where: { !whitespace.contains($0) }) else { return nil }
         return start..<scalars.index(after: last)

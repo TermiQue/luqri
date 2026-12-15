@@ -472,8 +472,17 @@ final class TranslationModel {
 
 extension String {
     var hasNonWhitespace: Bool {
-        let whitespace = CharacterSet.whitespacesAndNewlines
-        return unicodeScalars.contains { !whitespace.contains($0) }
+        for scalar in unicodeScalars {
+            let value = scalar.value
+            if value < 128 {
+                if value != 0x20 && value != 0x09 && value != 0x0A && value != 0x0D && value != 0x0B && value != 0x0C {
+                    return true
+                }
+            } else if !CloudText.whitespacesAndNewlines.contains(scalar) {
+                return true
+            }
+        }
+        return false
     }
 
     var containsASCIILetter: Bool {
