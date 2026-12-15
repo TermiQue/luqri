@@ -1,25 +1,35 @@
-# 阿里云
+# 阿里云配置要求
 
-[返回项目说明](../README.md#服务供应商-api-获取)
+[返回服务配置](../README.md#服务配置) · macOS 和 Windows
 
-共需要开通 2 项服务，创建 1 个用户并赋予 3 项权限。
+## 服务与权限
 
-1. [机器翻译](https://mt.console.aliyun.com/service)
+- 在线翻译需开通[机器翻译](https://mt.console.aliyun.com/service)，云端 OCR 需开通[OCR 统一识别](https://ocr.console.aliyun.com/overview)。使用系统 OCR 无需开通云端 OCR。
+- 阿里云账户需有支持编程访问的专用[用户](https://ram.console.aliyun.com/users)，按启用的服务授予业务调用和用量查询权限。`FullAccess` 策略范围较广，授权以实际所需接口为限。
 
-   ![在阿里云控制台开通机器翻译通用版](aliyun.assets/aliyun-translation.png)
+| 用途 | 客户端调用 | 对应策略示例 |
+| --- | --- | --- |
+| 翻译与月用量 | `TranslateGeneral`、`GetTranslateReport` | `AliyunMTFullAccess` |
+| OCR 统一识别 | `RecognizeAllText` | `AliyunOCRFullAccess` |
+| OCR 月用量 | 操作审计 `LookupEvents` | `AliyunActionTrailReadOnlyAccess` |
 
-2. [文字识别](https://ocr.console.aliyun.com/overview)
+## 客户端配置
 
-   ![在阿里云控制台的服务管理与开通页面开通 OCR](aliyun.assets/aliyun-ocr.png)
+- 「设置 → 供应商 → 阿里云」需保存同一用户的 `Access Key ID` 和 `AccessKey Secret`。密钥不得出现在截图、日志或 Issue 中。
+- 使用阿里云翻译时须在「翻译服务」中启用该供应商。使用阿里云识别时须在「OCR 服务」中选中该供应商。
+- Luqri 的内置额度为翻译每月 100 万字符，OCR 每月 200 次。达到额度时客户端可能跳过请求。实际费用以账户账单为准。
 
-3. [创建用户](https://ram.console.aliyun.com/users)
+<details>
+<summary>控制台截图</summary>
 
-   ![在阿里云 RAM 用户列表中新建用户](aliyun.assets/aliyun-ram-users.png)
+![在阿里云控制台开通机器翻译通用版](aliyun.assets/aliyun-translation.png)
 
-   ![填写阿里云 RAM 用户信息并选择 AccessKey 访问](aliyun.assets/aliyun-ram-programmatic-access.png)
+![在阿里云控制台的服务管理与开通页面开通 OCR](aliyun.assets/aliyun-ocr.png)
 
-4. 授予权限：AliyunMTFullAccess 机器翻译、AliyunOCRFullAccess 文字识别、AliyunActionTrailReadOnlyAccess 操作审计
+![在阿里云 RAM 用户列表中新建用户](aliyun.assets/aliyun-ram-users.png)
 
-   ![阿里云 RAM 用户的机器翻译、文字识别和操作审计权限策略](aliyun.assets/aliyun-ram-permissions.png)
+![填写阿里云 RAM 用户信息并选择 AccessKey 访问](aliyun.assets/aliyun-ram-programmatic-access.png)
 
-5. 获取密钥并配置：创建用户完成后保存页面显示的 AccessKey。在 Luqri 设置的「访问密钥」中选择阿里云，填入并保存。
+![阿里云 RAM 用户的机器翻译、文字识别和操作审计权限策略](aliyun.assets/aliyun-ram-permissions.png)
+
+</details>

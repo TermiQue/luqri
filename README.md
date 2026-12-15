@@ -8,18 +8,18 @@
 
 <h1 align="center">Luqri</h1>
 
-<p align="center">一款轻量级原生多平台识别翻译工具</p>
+<p align="center">轻量的原生翻译与文字识别工具，常驻 macOS 菜单栏或 Windows 通知区域</p>
 
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2f745f?style=flat-square" alt="许可证：MIT"></a>
   <a href="#平台"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-426b80?style=flat-square" alt="平台：macOS 和 Windows"></a>
-  <a href="https://github.com/TermiQue/luqri/releases/latest"><img src="README.assets/release.svg" alt="最新版本 v1.0.2"></a>
+  <a href="https://github.com/TermiQue/luqri/releases/latest"><img src="https://img.shields.io/github/v/release/TermiQue/luqri?style=flat-square" alt="最新正式版"></a>
 </p>
 
 ---
 
-## 详细介绍
+[平台与下载](#平台) · [配置服务](#服务配置) · [开发文档](#开发与反馈)
 
 Luqri 用来在当前应用里翻译和提取文字。阅读网页、文档或聊天时，选中文字后使用快捷键即可翻译。遇到无法直接复制的文字，可以框选屏幕区域，将识别结果进行翻译或复制到剪贴板。浮窗也支持手动输入和翻译剪贴板内容。
 
@@ -40,95 +40,49 @@ Luqri 用来在当前应用里翻译和提取文字。阅读网页、文档或�
 - **云端用量：** 在设置中查看翻译和 OCR 用量。
 
   ![macOS 云端用量演示，指针依次悬停在翻译和 OCR 的用量环上，显示用量和额度](README.assets/cloud-usage.webp)
-  
-- 轻量模式：翻译窗口不会在内存驻留，即用即销。
 
-## 快速开始
-
-### 1 下载安装
-
-从 [GitHub Releases](https://github.com/TermiQue/luqri/releases) 下载对应的安装包。
-
-- **macOS**。打开通用 DMG，将 Luqri 拖入「应用程序」后启动。设置可从菜单栏打开。首次使用相关功能时，需依随指引完成权限授权。「由于主播没有米认证苹果开发者，是故需要自行允许软件运行」
-- **Windows**。按处理器架构选择 x64 或 ARM64 安装包（或直接运行便携单文件版）。启动后左键点击通知区域的 Luqri 图标即可打开设置。
-
-### 2 服务供应商 API 获取
-
-- macOS 默认使用 Apple 翻译和 Apple Vision
-
-- Windows 默认使用 bilibili 翻译和 Windows 原生 OCR（支持按需添加 OpenAI 兼容服务、Google 翻译、Edge 翻译、火山引擎与阿里云）
-
-翻译可同时启用多个服务，OCR 单独选择一个服务。云端翻译会把待译文字发送给所选服务，云端 OCR 会发送框选的截图。
-
-下表列出 Luqri 用于检查云端用量的免费额度。数据来自 2026 年 11 月 27 日。二者均需要创建账户并完成实名认证。
-
-| 服务     | 阿里云 [配置教程](docs/aliyun.md) | 火山引擎 [配置教程](docs/volcengine.md) |
-| -------- | ------------- | ------------- |
-| 机器翻译 | 100 万字符/月 | 200 万字符/月 |
-| OCR 识别 | 200 次/月     | 5,000 次（累计） |
-
-## 项目架构
-
-```text
-macOS/
-  Luqri/                 Swift 源码与原生资源
-  Luqri.xcodeproj/        Xcode 工程
-  scripts/               构建应用、生成 DMG 与公证
-Windows/
-  src/                   C++20 原生源码
-  Icons/                 Lucide 矢量图标资源
-  CMakeLists.txt         CMake 构建配置
-  Luqri.iss              Inno Setup 安装定义
-  scripts/               构建便携单文件与安装程序
-```
-
-## 技术栈
-
-| 平台 | 界面与系统集成 | 翻译、识别与朗读 |
-| --- | --- | --- |
-| macOS | Swift、SwiftUI、AppKit、ScreenCaptureKit | Apple Translation、Vision、AVFoundation、火山引擎和阿里云 API |
-| Windows | C++20、Win32、Direct2D / DirectWrite、WIC、DWM、UI Automation | Windows.Media.Ocr、WinHTTP、SAPI 离线朗读、bilibili / Google / Edge / OpenAI 兼容 / 火山引擎 / 阿里云 API |
+- **轻量模式**下，关闭浮窗后可释放窗口进程，菜单栏或托盘和快捷键继续工作。
 
 ## 平台
 
-| 平台 | 系统要求与架构 |
-| --- | --- |
-| macOS | macOS 15.0 及以上 · Apple Silicon、Intel |
-| Windows | Windows 10 (1703) 及以上 · x64、ARM64（100% 系统内置依赖） |
+[下载最新正式版](https://github.com/TermiQue/luqri/releases/latest)
 
-## 开发
+| 平台 | 安装包 | 设置入口 |
+| --- | --- | --- |
+| macOS 15.0 及以上，Apple Silicon | `Luqri-macOS-arm64.dmg` | 菜单栏 Luqri 图标 |
+| Windows 10 1703 及以上，x64 | `Luqri-Setup-Windows-x64.exe` | 通知区域 Luqri 图标 |
+| Windows 10 1703 及以上，ARM64 | `Luqri-Setup-Windows-arm64.exe` | 通知区域 Luqri 图标 |
 
-**macOS** 使用 Xcode 16.3 或更新版本。可在 Xcode 中打开 `macOS/Luqri.xcodeproj`，也可在仓库根目录运行以下命令。
+## 默认快捷键
 
-```sh
-cd macOS
-./scripts/build.sh
-open .build/Luqri.app
-./scripts/package.sh --local  # 生成通用 DMG 与 SHA-256 文件
-```
+| 操作 | macOS | Windows |
+| --- | --- | --- |
+| 选中文字后翻译 | ⌥ D | Alt + 1 |
+| 框选后识别并复制 | ⌥ W | Alt + 2 |
+| 框选后识别并翻译 | ⌥ S | Alt + 3 |
 
-正式分发时，设置 `LUQRI_SIGN_IDENTITY` 和 `LUQRI_NOTARY_PROFILE` 后运行 `./scripts/package.sh`，使用 Developer ID 签名并提交 Apple 公证。
+快捷键可在设置中修改。macOS 取词和截图分别需要辅助功能和屏幕录制权限。Windows 原生 OCR 依赖已安装的识别语言。
 
-**Windows** 使用 Visual Studio 2022（C++ x64 与 ARM64 生成工具）与 CMake 3.20+。构建脚本默认生成 x64 与 ARM64 的便携单文件与安装程序（打包安装程序需要 Inno Setup 6）。
+## 服务配置
 
-```powershell
-Set-Location Windows
-.\scripts\build-windows.ps1
-.\scripts\package-windows.ps1
-```
+macOS 默认使用 Apple 翻译和 Vision，Windows 默认使用 bilibili 在线翻译和 Windows 原生 OCR。使用默认组合无需自行申请云服务密钥。
 
-Windows 打包时可用 `-Runtime win-arm64` 或 `-Runtime win-x64` 选择单个架构。
+两端支持 OpenAI 兼容服务、bilibili、Google 翻译、Edge 翻译、[火山引擎](docs/volcengine.md)或[阿里云](docs/aliyun.md)。服务凭据在「设置 → 供应商」中配置。
 
-两端产物分别写入 `macOS/.build/` 和 `Windows/.build/`。
+- 「翻译服务」可同时启用多个服务。每个启用的在线服务都会收到待译文字，包括截图识别出的文字。
+- 「OCR 服务」每次选择一个。系统 OCR 在本机识别，选择云端 OCR 会将框选图像发给对应供应商。
+- 云端用量按客户端内置额度显示。查询可能有延迟，实际用量与收费请查阅供应商账单。
 
-## 提交 Issus
+## 检查更新
 
-项目很小，是故不接受 PR
+在「设置 → 关于」中可手动检查更新，或关闭自动检查。发现新版本后，由你决定是否更新。macOS 需手动替换应用，Windows 安装版通过安装程序更新并重启。检查失败时可直接访问[发布页](https://github.com/TermiQue/luqri/releases)。
 
-- Question：如果在部署、使用、开发过程中遇到了一些问题，欢迎交流。
-- Bug：如果你发现了什么 bug，欢迎提出。
-- Feature：如果你认为项目需要增加什么功能，欢迎许愿（
+## 开发与反馈
+
+两端都由常驻进程处理快捷键和更新检查，窗口由独立进程管理。架构与打包要求见 [macOS 技术文档](macOS/README.md) 和 [Windows 技术文档](Windows/README.md)。发布前请核对[自动更新与清单规范](docs/auto-update.md)。
+
+欢迎通过 [Issues](https://github.com/TermiQue/luqri/issues) 提问、反馈问题或提出建议。报告问题时请附系统版本、架构、Luqri 版本和复现步骤，隐去密钥及敏感内容。开发请遵循 [协作规范](AGENTS.md)，在对应系统的开发分支上按功能提交，通过 PR 合入 `main`。
 
 ## 许可证
 
-Luqri 采用 [MIT 许可证](LICENSE)
+Luqri 采用 [MIT 许可证](LICENSE)。Lucide 图标的许可随 [macOS](macOS/Luqri/Lucide-LICENSE.txt) 和 [Windows](Windows/Lucide-LICENSE.txt) 源码提供。
