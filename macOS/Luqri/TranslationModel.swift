@@ -3,28 +3,7 @@ import NaturalLanguage
 import Observation
 import Translation
 
-enum Provider: String, CaseIterable, Identifiable, Codable {
-    case apple, volcengine, aliyun
-
-    var id: Self { self }
-    var meter: CloudMeter? {
-        switch self {
-        case .apple: nil
-        case .volcengine: .volcengineTranslation
-        case .aliyun: .aliyunTranslation
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .apple: "Apple 翻译"
-        case .volcengine: "火山引擎"
-        case .aliyun: "阿里云"
-        }
-    }
-}
-
-enum Language: String, CaseIterable, Identifiable, Codable {
+enum Language: String, CaseIterable, Identifiable, Codable, Sendable {
     case simplifiedChinese = "zh-Hans"
     case traditionalChinese = "zh-Hant"
     case english = "en"
@@ -67,9 +46,11 @@ enum Language: String, CaseIterable, Identifiable, Codable {
 struct TranslationJob: Sendable {
     let id = UUID()
     let text: String
-    let provider: Provider
+    let supplier: SupplierConfig
     let source: Language?
     let target: Language
+
+    var supplierID: String { supplier.id }
 
     var appleConfiguration: TranslationSession.Configuration {
         .init(source: source?.locale, target: target.locale)
@@ -111,16 +92,34 @@ final class TranslationModel {
         var value = TranslationOutput.idle
     }
 
-    private var selectedProviders: Set<Provider>
-    private let outputs = Dictionary(uniqueKeysWithValues: Provider.allCases.map { ($0, OutputSlot()) })
-    @ObservationIgnored private var activeJobs: [Provider: UUID] = [:]
+    private(set) var suppliers: [SupplierConfig]
+    private(set) var credentialFlags: [String: Bool]
+    private var enabledIDs: Set<String>
+    private var outputs: [String: OutputSlot]
+    @ObservationIgnored private var activeJobs: [String: UUID] = [:]
     private(set) var isTranslating = false
     private(set) var appleJob: TranslationJob?
     @ObservationIgnored private var detectionTask: Task<Void, Never>?
     @ObservationIgnored private var inputTask: Task<Void, Never>?
-    @ObservationIgnored private var cloudTasks: [Provider: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cloudTasks: [String: Task<Void, Never>] = [:]
 
-    var enabledProviders: [Provider] { Provider.allCases.filter(selectedProviders.contains) }
+    /// Only suppliers with valid credentials (or keyless/built-in) appear in translation selection.
+    var configuredTranslationSuppliers: [SupplierConfig] {
+        suppliers.filter { $0.supportsTextTranslation && isConfigured($0) }
+    }
+
+    var enabledSuppliers: [SupplierConfig] {
+        configuredTranslationSuppliers.filter { enabledIDs.contains($0.id) }
+    }
+
+    /// Only OCR providers whose supplier is added and configured appear in OCR selection.
+    var availableOCRProviders: [OCRProvider] {
+        suppliers.compactMap { supplier in
+            guard let ocr = supplier.ocrProvider, isConfigured(supplier) else { return nil }
+            return ocr
+        }
+    }
+
     var isLoadingInput: Bool { input.status == .loading }
     var inputError: String? {
         if case .failed(let message) = input.status { return message }
@@ -130,36 +129,142 @@ final class TranslationModel {
     init(defaults: UserDefaults = .standard, translateCloud: @escaping (TranslationJob) async throws -> String) {
         self.defaults = defaults
         self.translateCloud = translateCloud
-        if let enabled = defaults.stringArray(forKey: "enabledTranslationProviders") {
-            selectedProviders = Set(enabled.compactMap(Provider.init(rawValue:)))
-        } else {
-            selectedProviders = [Provider(rawValue: defaults.string(forKey: "provider") ?? "") ?? .apple]
+        let loaded = SupplierStore.load(from: defaults)
+        suppliers = loaded.suppliers
+        var flags: [String: Bool] = [:]
+        flags.reserveCapacity(loaded.suppliers.count)
+        for supplier in loaded.suppliers {
+            flags[supplier.id] = supplier.hasStoredCredential()
         }
+        credentialFlags = flags
+        enabledIDs = Set(loaded.enabledIDs)
+        outputs = Dictionary(uniqueKeysWithValues: loaded.suppliers.map { ($0.id, OutputSlot()) })
         source = Language(rawValue: defaults.string(forKey: "sourceLanguage") ?? "")
         target = Language(rawValue: defaults.string(forKey: "targetLanguage") ?? "")
     }
 
-    func setEnabled(_ enabled: Bool, for provider: Provider) {
-        guard selectedProviders.contains(provider) != enabled else { return }
-        if enabled {
-            selectedProviders.insert(provider)
-        } else {
-            selectedProviders.remove(provider)
-            activeJobs[provider] = nil
-            if provider == .apple { appleJob = nil }
-            outputs[provider]?.value = .idle
-            cloudTasks.removeValue(forKey: provider)?.cancel()
-            if !outputs.values.contains(where: { $0.value == .translating }) {
-                detectionTask?.cancel()
-                detectionTask = nil
-                isTranslating = false
-            }
-        }
-        defaults.set(enabledProviders.map(\.rawValue), forKey: "enabledTranslationProviders")
+    func hasCredential(for supplierID: String) -> Bool {
+        credentialFlags[supplierID] ?? false
     }
 
-    func output(for provider: Provider) -> TranslationOutput {
-        outputs[provider]?.value ?? .idle
+    func isConfigured(_ supplier: SupplierConfig) -> Bool {
+        supplier.isConfigured(hasCredential: hasCredential(for: supplier.id))
+    }
+
+    func isEnabled(_ supplierID: String) -> Bool {
+        enabledIDs.contains(supplierID)
+    }
+
+    func canAdd(_ kind: SupplierKind) -> Bool {
+        !kind.isSingleton || !suppliers.contains(where: { $0.kind == kind })
+    }
+
+    @discardableResult
+    func addSupplier(_ kind: SupplierKind) -> SupplierConfig? {
+        guard canAdd(kind) else { return nil }
+        let created = SupplierConfig.make(kind, existing: suppliers)
+        let hasCred = created.hasStoredCredential()
+        suppliers.append(created)
+        credentialFlags[created.id] = hasCred
+        outputs[created.id] = OutputSlot()
+        if created.supportsTextTranslation && created.isConfigured(hasCredential: hasCred) {
+            enabledIDs.insert(created.id)
+        }
+        persistSuppliers()
+        return created
+    }
+
+    func updateSupplier(_ updated: SupplierConfig, autoEnableIfNewlyConfigured: Bool = false) {
+        guard let index = suppliers.firstIndex(where: { $0.id == updated.id }) else { return }
+        let wasConfigured = isConfigured(suppliers[index])
+        suppliers[index] = updated
+        let hasCred = updated.hasStoredCredential()
+        credentialFlags[updated.id] = hasCred
+        let nowConfigured = updated.isConfigured(hasCredential: hasCred)
+        if !nowConfigured {
+            enabledIDs.remove(updated.id)
+            cancelJob(for: updated.id)
+        } else if autoEnableIfNewlyConfigured && !wasConfigured && updated.supportsTextTranslation {
+            enabledIDs.insert(updated.id)
+        }
+        persistSuppliers()
+    }
+
+    /// Refreshes cached credential flags from disk, pruning unconfigured selections and returning an OCR fallback if needed.
+    @discardableResult
+    func refreshCredentials(
+        autoEnableIfNewlyConfigured supplierID: String? = nil,
+        currentOCR: OCRProvider? = nil
+    ) -> OCRProvider? {
+        var flags: [String: Bool] = [:]
+        flags.reserveCapacity(suppliers.count)
+        var changedEnabled = false
+
+        for supplier in suppliers {
+            let wasConfigured = isConfigured(supplier)
+            let hasCred = supplier.hasStoredCredential()
+            flags[supplier.id] = hasCred
+            let nowConfigured = supplier.isConfigured(hasCredential: hasCred)
+            if !nowConfigured {
+                if enabledIDs.remove(supplier.id) != nil { changedEnabled = true }
+                cancelJob(for: supplier.id)
+            } else if supplier.id == supplierID && !wasConfigured && supplier.supportsTextTranslation {
+                if enabledIDs.insert(supplier.id).inserted { changedEnabled = true }
+            }
+        }
+        credentialFlags = flags
+        if changedEnabled { persistSuppliers() }
+
+        if let currentOCR, !availableOCRProviders.contains(currentOCR) {
+            return availableOCRProviders.first ?? .appleVision
+        }
+        return nil
+    }
+
+    /// Removes a user-added supplier, cleans up stored secrets, and returns a fallback OCR provider if needed.
+    @discardableResult
+    func removeSupplier(id: String, currentOCR: OCRProvider) -> (removedAccount: CloudAccount?, fallbackOCR: OCRProvider?) {
+        guard let index = suppliers.firstIndex(where: { $0.id == id }), suppliers[index].canDelete else {
+            return (nil, nil)
+        }
+        let removed = suppliers.remove(at: index)
+        cancelJob(for: id)
+        enabledIDs.remove(id)
+        credentialFlags.removeValue(forKey: id)
+        outputs.removeValue(forKey: id)
+        persistSuppliers()
+
+        if let account = removed.cloudAccount {
+            try? CloudCredentials.remove(from: account.file)
+        } else if removed.kind == .openAICompatible {
+            try? SupplierAPIKey.remove(for: removed.id)
+        }
+
+        let fallbackOCR: OCRProvider?
+        if let ocr = removed.ocrProvider, ocr == currentOCR {
+            fallbackOCR = availableOCRProviders.first ?? .appleVision
+        } else {
+            fallbackOCR = nil
+        }
+        return (removed.cloudAccount, fallbackOCR)
+    }
+
+    func setEnabled(_ enabled: Bool, for supplierID: String) {
+        guard let supplier = suppliers.first(where: { $0.id == supplierID }),
+              enabledIDs.contains(supplierID) != enabled else { return }
+        if enabled {
+            guard isConfigured(supplier) else { return }
+            enabledIDs.insert(supplierID)
+            if outputs[supplierID] == nil { outputs[supplierID] = OutputSlot() }
+        } else {
+            enabledIDs.remove(supplierID)
+            cancelJob(for: supplierID)
+        }
+        persistSuppliers()
+    }
+
+    func output(for supplierID: String) -> TranslationOutput {
+        outputs[supplierID]?.value ?? .idle
     }
 
     func begin(with input: String) {
@@ -169,6 +274,7 @@ final class TranslationModel {
 
     func loadInput(_ load: @escaping () async throws -> String) {
         inputTask?.cancel()
+        inputTask = nil
         input.status = .loading
         inputTask = Task(priority: .userInitiated) { [weak self] in
             do {
@@ -188,13 +294,16 @@ final class TranslationModel {
     }
 
     func translate() {
-        guard !selectedProviders.isEmpty,
-              !isTranslating || !selectedProviders.allSatisfy({ output(for: $0) != .idle }) else { return }
+        let active = enabledSuppliers
+        guard !active.isEmpty,
+              !isTranslating || !active.allSatisfy({ output(for: $0.id) != .idle }) else { return }
         guard hasText, let range = CloudText.trimmedRange(in: text[...]) else { return }
         let input = range == text.startIndex..<text.endIndex ? text : String(text[range])
         clearResults()
         isTranslating = true
-        for provider in enabledProviders { outputs[provider]?.value = .translating }
+        for supplier in active {
+            slot(for: supplier.id).value = .translating
+        }
         if let target {
             startJobs(input, destination: target)
         } else if let source {
@@ -211,18 +320,18 @@ final class TranslationModel {
     }
 
     private func startJobs(_ input: String, destination: Language) {
-        for provider in enabledProviders where output(for: provider) == .translating {
-            if provider == .apple, source == destination {
-                outputs[provider]?.value = .failed("原文和译文语言相同，请选择其他语言。")
+        for supplier in enabledSuppliers where output(for: supplier.id) == .translating {
+            if supplier.kind == .apple, source == destination {
+                slot(for: supplier.id).value = .failed("原文和译文语言相同，请选择其他语言。")
                 continue
             }
-            let job = TranslationJob(text: input, provider: provider, source: source, target: destination)
-            activeJobs[provider] = job.id
-            if provider == .apple {
+            let job = TranslationJob(text: input, supplier: supplier, source: source, target: destination)
+            activeJobs[supplier.id] = job.id
+            if supplier.kind == .apple {
                 appleJob = job
                 continue
             }
-            cloudTasks[provider] = Task { [weak self] in
+            cloudTasks[supplier.id] = Task { [weak self] in
                 guard let translateCloud = self?.translateCloud else { return }
                 do {
                     let translation = try await translateCloud(job)
@@ -265,11 +374,39 @@ final class TranslationModel {
         }
     }
 
+    private func slot(for supplierID: String) -> OutputSlot {
+        if let existing = outputs[supplierID] { return existing }
+        let created = OutputSlot()
+        outputs[supplierID] = created
+        return created
+    }
+
+    private func cancelJob(for supplierID: String) {
+        activeJobs[supplierID] = nil
+        if appleJob?.supplierID == supplierID { appleJob = nil }
+        outputs[supplierID]?.value = .idle
+        cloudTasks.removeValue(forKey: supplierID)?.cancel()
+        if !outputs.values.contains(where: { $0.value == .translating }) {
+            detectionTask?.cancel()
+            detectionTask = nil
+            isTranslating = false
+        }
+    }
+
+    private func persistSuppliers() {
+        let orderedEnabled = suppliers.map(\.id).filter(enabledIDs.contains)
+        SupplierStore.save(suppliers: suppliers, enabledIDs: orderedEnabled, to: defaults)
+    }
+
     private nonisolated static func automaticTarget(for input: String) async -> Language {
         let sample = String(input.prefix(512))
+        let bytes = sample.utf8
+        if bytes.count <= 16, bytes.allSatisfy({ $0 < 128 }), sample.containsASCIILetter {
+            return .simplifiedChinese
+        }
         let detected = NLLanguageRecognizer.dominantLanguage(for: sample)
         if detected == .simplifiedChinese || detected == .traditionalChinese { return .english }
-        if detected == nil, sample.contains(/\p{Han}/) {
+        if detected == nil, sample.containsHan {
             return .english
         }
         return .simplifiedChinese
@@ -293,16 +430,16 @@ final class TranslationModel {
     }
 
     private func finish(_ job: TranslationJob, with outcome: Result<String, any Error>) {
-        guard activeJobs[job.provider] == job.id else { return }
-        activeJobs[job.provider] = nil
+        guard activeJobs[job.supplierID] == job.id else { return }
+        activeJobs[job.supplierID] = nil
         if activeJobs.isEmpty { isTranslating = false }
-        if job.provider == .apple { appleJob = nil }
-        cloudTasks[job.provider] = nil
+        if job.supplier.kind == .apple { appleJob = nil }
+        cloudTasks[job.supplierID] = nil
         switch outcome {
         case .success(let translation):
-            outputs[job.provider]?.value = .translated(translation, language: job.target)
+            slot(for: job.supplierID).value = .translated(translation, language: job.target)
         case .failure(let error):
-            outputs[job.provider]?.value = .failed(Self.message(for: error))
+            slot(for: job.supplierID).value = .failed(Self.message(for: error))
         }
     }
 
@@ -337,5 +474,18 @@ extension String {
     var hasNonWhitespace: Bool {
         let whitespace = CharacterSet.whitespacesAndNewlines
         return unicodeScalars.contains { !whitespace.contains($0) }
+    }
+
+    var containsASCIILetter: Bool {
+        utf8.contains { ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) }
+    }
+
+    var containsHan: Bool {
+        unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x323AF: true
+            default: false
+            }
+        }
     }
 }

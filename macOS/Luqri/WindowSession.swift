@@ -1,18 +1,7 @@
 import Foundation
 
-struct ShortcutSnapshot: Codable {
-    let bindings: [Command: Shortcut]
-    let failed: Set<Command>
-    let message: String?
-}
-
-enum ShortcutEdit: Codable {
-    case suspend, resume, restore
-    case assign(Command, Shortcut)
-}
-
 enum WindowOperation: Codable {
-    case translate(text: String, provider: Provider, source: Language?, target: Language)
+    case translate(text: String, supplier: SupplierConfig, source: Language?, target: Language)
     case recognize(UUID, source: Language?)
     case usage(CloudMeter, forceRefresh: Bool)
 }
@@ -25,9 +14,10 @@ struct WindowResult: Codable {
 }
 
 enum WindowMessage: Codable {
-    case showSettings(UUID)
+    case showSettings(UUID, section: String?)
     case showTranslation(UUID, input: String?, screenshot: UUID?)
     case opened(UUID)
+    case requestFocus
     case closeTranslation
     case discardScreenshot(UUID)
     case closing
@@ -39,6 +29,9 @@ enum WindowMessage: Codable {
     case requestPermission(AppPermission)
     case credentialsChanged(CloudAccount)
     case ocrChanged(OCRProvider)
+    case updateStatus(UpdateStatus)
+    case checkForUpdates
+    case autoCheckUpdatesChanged(Bool)
     case request(UUID, WindowOperation)
     case cancel(UUID)
     case result(UUID, WindowResult)
@@ -51,6 +44,7 @@ final class WindowChannel {
     private let input: FileHandle
     private let output: FileHandle
     private let writer = DispatchQueue(label: "com.termique.luqri.window-messages")
+    private let encoder = JSONEncoder()
     private var receiveTask: Task<Void, Never>?
     private var ended = false
 
@@ -92,8 +86,8 @@ final class WindowChannel {
 
     func send(_ message: WindowMessage) {
         guard !ended else { return }
-        writer.async { [output] in
-            guard var data = try? JSONEncoder().encode(message) else { return }
+        writer.async { [output, encoder] in
+            guard var data = try? encoder.encode(message) else { return }
             data.append(10)
             try? output.write(contentsOf: data)
         }

@@ -6,7 +6,7 @@ import Observation
 @Observable
 final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
     enum Item: Equatable {
-        case source, translation(Provider)
+        case source, translation(String)
     }
 
     private(set) var playing: Item?
@@ -68,15 +68,14 @@ final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
     private static func detectLanguage(_ text: String) -> Language? {
         let sample = String(text.prefix(512))
         let bytes = sample.utf8
-        if bytes.count <= 16, bytes.allSatisfy({ $0 < 128 }),
-           sample.range(of: "[a-zA-Z]", options: .regularExpression) != nil {
+        if bytes.count <= 16, bytes.allSatisfy({ $0 < 128 }), sample.containsASCIILetter {
             return .english
         }
         if let detected = NLLanguageRecognizer.dominantLanguage(for: sample), detected != .undetermined {
             return Language(rawValue: detected.rawValue)
         }
-        if sample.range(of: "\\p{Han}", options: .regularExpression) != nil { return .simplifiedChinese }
-        if sample.range(of: "[a-zA-Z]", options: .regularExpression) != nil { return .english }
+        if sample.containsHan { return .simplifiedChinese }
+        if sample.containsASCIILetter { return .english }
         return nil
     }
 

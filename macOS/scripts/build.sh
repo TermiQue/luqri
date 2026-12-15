@@ -58,8 +58,11 @@ sed -e 's/$(DEVELOPMENT_LANGUAGE)/zh-Hans/g' \
     -e "s/\$(CURRENT_PROJECT_VERSION)/$build_number/g" \
     -e "s/\$(MACOSX_DEPLOYMENT_TARGET)/$deployment_target/g" \
     Luqri/Info.plist > "$app/Contents/Info.plist"
+rm -rf "$app/Contents/Resources/Icons"
+mkdir -p "$app/Contents/Resources/Icons"
 cp Luqri/Icons/*.svg "$app/Contents/Resources/Icons/"
 cp Luqri/LuqriAppIcon.icns "$app/Contents/Resources/"
+cp Luqri/LuqriBrandIcon.png "$app/Contents/Resources/"
 cp Luqri/Lucide-LICENSE.txt "$app/Contents/Resources/"
 codesign --force --sign - "$app"
 codesign --verify --strict --all-architectures "$app"

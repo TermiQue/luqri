@@ -106,6 +106,111 @@ private struct TranslationWindowDragArea: NSViewRepresentable {
     }
 }
 
+enum DisclosureAnimation {
+    static let spring = Animation.spring(response: 0.26, dampingFraction: 0.94)
+    static let unmountDelay = Duration.milliseconds(380)
+}
+
+/// Smoothly expands and collapses vertical content with velocity-preserving spring interpolation.
+/// Uses integer-point height snapping, top-anchored fixed-size layout, and race-safe delayed unmounting
+/// so rapid toggles across multiple rows stay completely free of text jitter or snaps.
+struct SmoothCollapse<Content: View>: View {
+    let isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isMounted: Bool
+    @State private var unmountTask: Task<Void, Never>?
+
+    init(isExpanded: Bool, @ViewBuilder content: @escaping () -> Content) {
+        self.isExpanded = isExpanded
+        self.content = content
+        self._isMounted = State(initialValue: isExpanded)
+    }
+
+    var body: some View {
+        let shouldShowContent = isExpanded || isMounted
+        CollapseTransitionContainer(
+            progress: isExpanded ? 1 : 0,
+            allowsInteraction: isExpanded
+        ) {
+            if shouldShowContent {
+                content()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .animation(reduceMotion ? nil : DisclosureAnimation.spring, value: isExpanded)
+        .onChange(of: isExpanded) { _, expanded in
+            unmountTask?.cancel()
+            unmountTask = nil
+            if expanded {
+                isMounted = true
+            } else if reduceMotion {
+                isMounted = false
+            } else {
+                isMounted = true
+                unmountTask = Task { @MainActor in
+                    try? await Task.sleep(for: DisclosureAnimation.unmountDelay)
+                    guard !Task.isCancelled, !isExpanded else { return }
+                    isMounted = false
+                    unmountTask = nil
+                }
+            }
+        }
+        .onDisappear {
+            unmountTask?.cancel()
+            unmountTask = nil
+        }
+    }
+}
+
+private struct CollapseTransitionContainer<Content: View>: View, Animatable {
+    var progress: CGFloat
+    let allowsInteraction: Bool
+    @ViewBuilder let content: () -> Content
+
+    nonisolated var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let clamped = min(1, max(0, progress))
+        // Keep full opacity across most of the reveal so CoreText font smoothing never snaps at settle.
+        let opacity = clamped >= 0.16 ? 1.0 : Double(clamped / 0.16)
+        CollapseRevealLayout(progress: clamped) {
+            content()
+        }
+        .opacity(opacity)
+        .clipped()
+        .allowsHitTesting(allowsInteraction && clamped > 0.9)
+    }
+}
+
+private struct CollapseRevealLayout: Layout {
+    let progress: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = (proposal.width ?? 0).rounded()
+        guard let subview = subviews.first, progress > 0.001 else {
+            return CGSize(width: width, height: 0)
+        }
+        let natural = subview.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let resolvedWidth = proposal.width ?? natural.width
+        let revealedHeight = (natural.height * progress).rounded()
+        return CGSize(width: resolvedWidth, height: revealedHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first, progress > 0.001 else { return }
+        let natural = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        subview.place(
+            at: CGPoint(x: bounds.minX.rounded(), y: bounds.minY.rounded()),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: natural.height.rounded(.up))
+        )
+    }
+}
+
 private struct PanelButtonStyle: ButtonStyle {
     var prominent = false
     var cornerRadius: CGFloat = 6
@@ -155,15 +260,15 @@ final class TranslationPresentation {
 
     var availableHeight = CGFloat.greatestFiniteMagnitude
     var pinned = false
-    var collapsedProviders = Set<Provider>()
+    var collapsedSuppliers = Set<String>()
     var copiedSource = false
-    var copiedResult: Provider?
+    var copiedResult: String?
     var speech: SpeechPlayback?
     var showEmptyClipboardHint = false
 
     func reset() {
         pinned = false
-        collapsedProviders.removeAll()
+        collapsedSuppliers.removeAll()
         copiedSource = false
         copiedResult = nil
         speech?.stop()
@@ -201,11 +306,11 @@ struct TranslationView: View {
 
     var body: some View {
         let availableHeight = presentation.availableHeight
-        let providers = model.enabledProviders
-        let expanded = hasText ? providers.filter { !presentation.collapsedProviders.contains($0) }.count : 0
+        let suppliers = model.enabledSuppliers
+        let expanded = hasText ? suppliers.filter { !presentation.collapsedSuppliers.contains($0.id) }.count : 0
         let visibleResults = CGFloat(max(1, expanded))
         // Reserve room for the service cards and their controls on short displays.
-        let controlsHeight = 110 + 42 * CGFloat(providers.count) + 50 * visibleResults
+        let controlsHeight = 110 + 42 * CGFloat(suppliers.count) + 50 * visibleResults
         let speechErrorHeight: CGFloat = presentation.speech?.error == nil ? 0 : 32
         let contentHeight = availableHeight - controlsHeight - speechErrorHeight
         let editorLimit = max(TranslationEditor.minimumHeight, contentHeight - 48 * visibleResults)
@@ -216,7 +321,7 @@ struct TranslationView: View {
         )
         let resultHeight = max(24, min(expanded > 1 ? 160 : 220, (contentHeight - editorHeight) / visibleResults))
         TranslationPanelLayout {
-            panelContent(providers: providers, editorHeight: editorHeight, resultHeight: resultHeight)
+            panelContent(suppliers: suppliers, editorHeight: editorHeight, resultHeight: resultHeight)
         }
         .onDisappear { presentation.speech?.stop() }
         .onChange(of: model.text) {
@@ -225,11 +330,12 @@ struct TranslationView: View {
             presentation.speech?.stop()
         }
         .onChange(of: model.isTranslating) {
-            if model.isTranslating { presentation.collapsedProviders.removeAll() }
+            if model.isTranslating { presentation.collapsedSuppliers.removeAll() }
         }
-        .onChange(of: model.enabledProviders) {
-            presentation.collapsedProviders.formIntersection(model.enabledProviders)
-            if case .translation(let provider) = presentation.speech?.playing, !model.enabledProviders.contains(provider) {
+        .onChange(of: model.enabledSuppliers.map(\.id)) {
+            let activeIDs = Set(model.enabledSuppliers.map(\.id))
+            presentation.collapsedSuppliers.formIntersection(activeIDs)
+            if case .translation(let supplierID) = presentation.speech?.playing, !activeIDs.contains(supplierID) {
                 presentation.speech?.stop()
             }
         }
@@ -238,7 +344,7 @@ struct TranslationView: View {
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
     }
 
-    private func panelContent(providers: [Provider], editorHeight: CGFloat, resultHeight: CGFloat) -> some View {
+    private func panelContent(suppliers: [SupplierConfig], editorHeight: CGFloat, resultHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             editor(height: editorHeight)
@@ -251,19 +357,19 @@ struct TranslationView: View {
             if !hasText && presentation.showEmptyClipboardHint {
                 clipboardHint
             }
-            if providers.isEmpty {
+            if suppliers.isEmpty {
                 notice("请先开启翻译服务", action: "打开设置", perform: openSettings)
             } else {
-                ForEach(providers) { provider in
-                    let expanded = !presentation.collapsedProviders.contains(provider) && hasText
+                ForEach(suppliers) { supplier in
+                    let expanded = !presentation.collapsedSuppliers.contains(supplier.id) && hasText
                     TranslationServiceRow(
-                        model: model, provider: provider, expanded: expanded,
+                        model: model, supplier: supplier, expanded: expanded,
                         resultWidth: Self.preferredWidth - 2 * (Self.windowPadding + TranslationServiceRow.resultPadding),
                         resultHeight: resultHeight,
                         copiedResult: $presentation.copiedResult, speech: $presentation.speech
                     ) {
-                        if expanded { presentation.collapsedProviders.insert(provider) }
-                        else { presentation.collapsedProviders.remove(provider) }
+                        if expanded { presentation.collapsedSuppliers.insert(supplier.id) }
+                        else { presentation.collapsedSuppliers.remove(supplier.id) }
                     }
                 }
             }
@@ -356,7 +462,7 @@ struct TranslationView: View {
                 }
                 .buttonStyle(PanelButtonStyle(prominent: true))
                 .help("翻译（Enter）")
-                .disabled(model.isLoadingInput || model.enabledProviders.isEmpty)
+                .disabled(model.isLoadingInput || model.enabledSuppliers.isEmpty)
             }
         }
         .padding(Self.editorPadding)
@@ -385,7 +491,7 @@ struct TranslationView: View {
             pasteAndTranslate()
             return
         }
-        presentation.collapsedProviders.removeAll()
+        presentation.collapsedSuppliers.removeAll()
         model.translate()
     }
 
@@ -396,7 +502,7 @@ struct TranslationView: View {
             focusEditor()
             return
         }
-        presentation.collapsedProviders.removeAll()
+        presentation.collapsedSuppliers.removeAll()
         model.begin(with: input)
     }
 }
@@ -432,30 +538,34 @@ private struct AppleTranslationTask: View {
 private struct TranslationServiceRow: View {
     static let resultPadding: CGFloat = 10
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let model: TranslationModel
-    let provider: Provider
+    let supplier: SupplierConfig
     let expanded: Bool
     let resultWidth: CGFloat
     let resultHeight: CGFloat
-    @Binding var copiedResult: Provider?
+    @Binding var copiedResult: String?
     @Binding var speech: SpeechPlayback?
     let toggleExpanded: () -> Void
 
     var body: some View {
-        let output = model.output(for: provider)
+        let output = model.output(for: supplier.id)
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 toggleExpanded()
-                if expanded, speech?.playing == .translation(provider) { speech?.stop() }
+                if expanded, speech?.playing == .translation(supplier.id) { speech?.stop() }
             } label: {
                 HStack(spacing: 8) {
-                    LucideIcon(name: provider == .volcengine ? "flame" : "languages", size: 14)
+                    LucideIcon(name: supplier.iconName, size: 14)
                         .foregroundStyle(Color.accentColor)
-                    Text(provider.title)
+                    Text(supplier.cardTitle)
                         .font(.system(size: 14, weight: .medium))
+                        .lineLimit(1)
                     Spacer()
-                    LucideIcon(name: expanded ? "chevron-down" : "chevron-right", size: 13)
+                    LucideIcon(name: "chevron-right", size: 13)
                         .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : DisclosureAnimation.spring, value: expanded)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 34)
@@ -463,19 +573,21 @@ private struct TranslationServiceRow: View {
             }
             .buttonStyle(PanelButtonStyle(cornerRadius: 9))
             .accessibilityValue(expanded ? "已展开" : "已折叠")
-            if expanded {
-                Divider().padding(.horizontal, 10)
-                serviceOutput(output, for: provider)
+            SmoothCollapse(isExpanded: expanded) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Divider().padding(.horizontal, 10)
+                    serviceOutput(output, for: supplier.id)
+                }
             }
         }
         .background(RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.055)))
         .onChange(of: output) {
-            if copiedResult == provider { copiedResult = nil }
-            if speech?.playing == .translation(provider) { speech?.stop() }
+            if copiedResult == supplier.id { copiedResult = nil }
+            if speech?.playing == .translation(supplier.id) { speech?.stop() }
         }
     }
 
-    private func serviceOutput(_ output: TranslationOutput, for provider: Provider) -> some View {
+    private func serviceOutput(_ output: TranslationOutput, for supplierID: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             switch output {
             case .translating:
@@ -484,12 +596,12 @@ private struct TranslationServiceRow: View {
                 TranslationResultText(text: error, width: resultWidth, maximumHeight: resultHeight)
             case .translated(let text, let language):
                 TranslationResultText(text: text, width: resultWidth, maximumHeight: resultHeight)
-                let copied = copiedResult == provider
+                let copied = copiedResult == supplierID
                 HStack(spacing: 3) {
-                    SpeechButton(item: .translation(provider), text: text, language: language, speech: $speech)
+                    SpeechButton(item: .translation(supplierID), text: text, language: language, speech: $speech)
                     iconButton(copied ? "check" : "copy", label: copied ? "已复制" : "复制译文") {
                         Clipboard.write(text)
-                        copiedResult = provider
+                        copiedResult = supplierID
                     }
                 }
             case .idle:
