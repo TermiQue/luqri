@@ -669,7 +669,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         std::vector<const SupplierConfig*> transSuppliers;
         transSuppliers.reserve(preferences_.suppliers.size());
         for (const auto& s : preferences_.suppliers) {
-            if (s.SupportsTextTranslation()) {
+            if (s.SupportsTextTranslation() && Preferences::IsSupplierConfigured(s)) {
                 transSuppliers.push_back(&s);
             }
         }
@@ -1944,6 +1944,8 @@ void SettingsWindow::SaveExpandedSupplier() {
                 return;
             }
 
+            const bool wasConfigured = Preferences::IsSupplierConfigured(*sup);
+
             sup->name = name.empty() ? "OpenAI 兼容" : name;
             sup->baseUrl = baseUrl;
             sup->model = model;
@@ -1962,6 +1964,13 @@ void SettingsWindow::SaveExpandedSupplier() {
                 Preferences::RemoveSupplierApiKey(sup->id);
             }
 
+            if (!wasConfigured && Preferences::IsSupplierConfigured(*sup) &&
+                std::find(preferences_.enabledTranslationIds.begin(),
+                          preferences_.enabledTranslationIds.end(), sup->id) ==
+                preferences_.enabledTranslationIds.end()) {
+                preferences_.enabledTranslationIds.push_back(sup->id);
+            }
+
             drafts_.erase(sup->id);
             editorDirty_ = false;
             SaveAndNotify();
@@ -1974,7 +1983,14 @@ void SettingsWindow::SaveExpandedSupplier() {
                 return;
             }
 
+            const bool wasConfigured = Preferences::IsSupplierConfigured(*sup);
             Preferences::SaveCredentials(*mp, Credentials{ak, sk});
+            if (!wasConfigured &&
+                std::find(preferences_.enabledTranslationIds.begin(),
+                          preferences_.enabledTranslationIds.end(), sup->id) ==
+                preferences_.enabledTranslationIds.end()) {
+                preferences_.enabledTranslationIds.push_back(sup->id);
+            }
             if (preferences_.ocrProvider != CloudProvider::WindowsOcr &&
                 preferences_.ocrProvider != *mp &&
                 !Preferences::HasStoredCredentials(preferences_.ocrProvider)) {
@@ -2007,6 +2023,9 @@ void SettingsWindow::ClearExpandedSupplierSecrets() {
             SaveAndNotify();
         } else if (auto mp = sup->MeteredProvider()) {
             Preferences::RemoveCredentials(*mp);
+            if (preferences_.ocrProvider == *mp) {
+                preferences_.ocrProvider = preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+            }
             editorFields_[0].SetText(L"");
             editorFields_[1].SetText(L"");
             drafts_.erase(sup->id);
@@ -2118,10 +2137,10 @@ void SettingsWindow::OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect) {
 
             SupplierConfig created = SupplierConfig::Create(kind, customName);
             std::string newId = created.id;
-            bool supportsTrans = created.SupportsTextTranslation();
+            bool autoEnableNow = created.SupportsTextTranslation() && Preferences::IsSupplierConfigured(created);
 
             preferences_.suppliers.push_back(std::move(created));
-            if (supportsTrans &&
+            if (autoEnableNow &&
                 std::find(preferences_.enabledTranslationIds.begin(),
                           preferences_.enabledTranslationIds.end(), newId) ==
                 preferences_.enabledTranslationIds.end()) {
@@ -2286,7 +2305,7 @@ void SettingsWindow::RefreshVisibleUsageRings() {
 
     for (const auto& sup : preferences_.suppliers) {
         if (auto mp = sup.MeteredProvider()) {
-            if (preferences_.UsesTranslation(sup.id)) {
+            if (Preferences::IsSupplierConfigured(sup) && preferences_.UsesTranslation(sup.id)) {
                 RequestUsage(*mp, false, false);
             }
         }
