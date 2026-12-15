@@ -1,6 +1,6 @@
 param(
     [ValidateSet('win-x64', 'win-arm64')]
-    [string[]]$Runtime,
+    [string[]]$Runtime = @('win-x64', 'win-arm64'),
     [switch]$CleanIntermediates
 )
 
@@ -8,11 +8,6 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $outRoot = Join-Path $root '.build'
 New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
-
-$explicit = $PSBoundParameters.ContainsKey('Runtime')
-if (-not $explicit) {
-    $Runtime = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('win-arm64') } else { @('win-x64') }
-}
 
 function Resolve-VisualStudioInfo {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -73,7 +68,7 @@ function Stop-LuqriUnderDirectory {
     param([string]$DirectoryPrefix)
     if (-not $DirectoryPrefix -or -not (Test-Path -LiteralPath $DirectoryPrefix)) { return }
     $normPrefix = ([IO.Path]::GetFullPath($DirectoryPrefix)).TrimEnd('\') + '\'
-    Get-Process -Name 'Luqri' -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-Process -Name 'Luqri*' -ErrorAction SilentlyContinue | ForEach-Object {
         $proc = $_
         $procPath = $null
         try { $procPath = $proc.MainModule.FileName } catch {}
@@ -84,17 +79,11 @@ function Stop-LuqriUnderDirectory {
     }
 }
 
-$multiRuntime = ($Runtime.Count -gt 1)
-
 foreach ($rid in $Runtime) {
     $arch = if ($rid -eq 'win-arm64') { 'ARM64' } else { 'x64' }
     $archLower = $rid.Substring(4)
     if ($rid -eq 'win-arm64' -and -not (Test-MsvcArm64)) {
-        if ($explicit) {
-            throw "MSVC ARM64 build tools are not installed. Install the C++ ARM64 build tools component in Visual Studio Installer."
-        }
-        Write-Warning "Skipping win-arm64: MSVC ARM64 cross-compiler is not installed on this machine."
-        continue
+        throw "MSVC ARM64 build tools are not installed. Install Microsoft.VisualStudio.Component.VC.Tools.ARM64 in Visual Studio Installer."
     }
 
     $buildDir = Join-Path $outRoot "cmake-$rid"
@@ -109,24 +98,16 @@ foreach ($rid in $Runtime) {
     & cmake @cmakeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for $rid ($LASTEXITCODE)." }
 
-    $targetExeName = if ($multiRuntime) { "Luqri-$archLower.exe" } else { 'Luqri.exe' }
-    $finalExe = Join-Path $outRoot $targetExeName
-
-    foreach ($lockedCandidate in @(
-        (Join-Path $buildDir 'Release\Luqri.exe'),
-        $finalExe
-    )) {
-        $candLeaf = Split-Path -Leaf $lockedCandidate
-        Get-ChildItem -Path (Split-Path -Parent $lockedCandidate) -Filter "$candLeaf.*.old" -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $lockedCandidate) {
-            try {
-                $probe = [IO.File]::Open($lockedCandidate, 'Open', 'ReadWrite', 'None')
-                $probe.Close()
-            } catch {
-                $retired = "$lockedCandidate.$([DateTime]::UtcNow.Ticks).old"
-                Move-Item -LiteralPath $lockedCandidate -Destination $retired -Force
-            }
+    $cmakeBuiltCandidate = Join-Path $buildDir 'Release\Luqri.exe'
+    Get-ChildItem -Path (Split-Path -Parent $cmakeBuiltCandidate) -Filter 'Luqri.exe.*.old' -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $cmakeBuiltCandidate) {
+        try {
+            $probe = [IO.File]::Open($cmakeBuiltCandidate, 'Open', 'ReadWrite', 'None')
+            $probe.Close()
+        } catch {
+            $retired = "$cmakeBuiltCandidate.$([DateTime]::UtcNow.Ticks).old"
+            Move-Item -LiteralPath $cmakeBuiltCandidate -Destination $retired -Force
         }
     }
 
@@ -139,6 +120,23 @@ foreach ($rid in $Runtime) {
     }
     if (-not (Test-Path -LiteralPath $builtExe)) {
         throw "Expected built executable was not found at $builtExe."
+    }
+
+    $fvi = [Diagnostics.FileVersionInfo]::GetVersionInfo($builtExe)
+    $version = '{0}.{1}.{2}' -f $fvi.FileMajorPart, $fvi.FileMinorPart, $fvi.FileBuildPart
+    $targetExeName = "Luqri-$version-Windows-$archLower.exe"
+    $finalExe = Join-Path $outRoot $targetExeName
+
+    Get-ChildItem -Path $outRoot -Filter "$targetExeName.*.old" -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $finalExe) {
+        try {
+            $probe = [IO.File]::Open($finalExe, 'Open', 'ReadWrite', 'None')
+            $probe.Close()
+        } catch {
+            $retired = "$finalExe.$([DateTime]::UtcNow.Ticks).old"
+            Move-Item -LiteralPath $finalExe -Destination $retired -Force
+        }
     }
 
     Copy-Item -LiteralPath $builtExe -Destination $finalExe -Force

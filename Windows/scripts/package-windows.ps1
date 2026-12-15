@@ -1,6 +1,6 @@
 param(
     [ValidateSet('win-x64', 'win-arm64')]
-    [string[]]$Runtime,
+    [string[]]$Runtime = @('win-x64', 'win-arm64'),
     [string]$Compiler = 'ISCC.exe',
     [switch]$PortableOnly,
     [switch]$KeepIntermediates,
@@ -16,11 +16,6 @@ $root = Split-Path -Parent $PSScriptRoot
 $definition = Join-Path $root 'Luqri.iss'
 $outRoot = Join-Path $root '.build'
 New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
-
-$explicitRuntime = $PSBoundParameters.ContainsKey('Runtime')
-if (-not $explicitRuntime) {
-    $Runtime = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('win-arm64') } else { @('win-x64') }
-}
 
 $iscc = $null
 if (-not $PortableOnly) {
@@ -61,7 +56,7 @@ for ($idx = 0; $idx -lt $builtExes.Count; $idx++) {
     if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { continue }
 
     $exeName = Split-Path -Leaf $exe
-    $architecture = if ($exeName -match '-(x64|arm64)\.exe$') {
+    $architecture = if ($exeName -match '-Windows-(x64|arm64)\.exe$') {
         $Matches[1]
     } else {
         $Runtime[$idx].Substring(4)
@@ -87,7 +82,7 @@ for ($idx = 0; $idx -lt $builtExes.Count; $idx++) {
     }
 
     if (-not $PortableOnly -and $iscc) {
-        $setupName = "Luqri-Setup-$architecture.exe"
+        $setupName = "Luqri-Setup-$version-Windows-$architecture.exe"
         $installer = Join-Path $outRoot $setupName
         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
 
