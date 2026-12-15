@@ -196,15 +196,20 @@ struct Shortcut: Codable, Equatable, Sendable {
         UInt32(kVK_Help)
     ]
 
+    private static let functionKeyScalars: [UInt32: UInt32] = [
+        UInt32(kVK_F1): 0xF704, UInt32(kVK_F2): 0xF705, UInt32(kVK_F3): 0xF706, UInt32(kVK_F4): 0xF707,
+        UInt32(kVK_F5): 0xF708, UInt32(kVK_F6): 0xF709, UInt32(kVK_F7): 0xF70A, UInt32(kVK_F8): 0xF70B,
+        UInt32(kVK_F9): 0xF70C, UInt32(kVK_F10): 0xF70D, UInt32(kVK_F11): 0xF70E, UInt32(kVK_F12): 0xF70F,
+        UInt32(kVK_F13): 0xF710, UInt32(kVK_F14): 0xF711, UInt32(kVK_F15): 0xF712, UInt32(kVK_F16): 0xF713,
+        UInt32(kVK_F17): 0xF714, UInt32(kVK_F18): 0xF715, UInt32(kVK_F19): 0xF716, UInt32(kVK_F20): 0xF717
+    ]
+
+    private static let reservedCommandKeys: Set<String> = [
+        ",", "a", "c", "h", "m", "q", "v", "w", "x", "z", "\r"
+    ]
+
     private static func functionKeyString(for keyCode: UInt32) -> String? {
-        let map: [UInt32: UInt32] = [
-            UInt32(kVK_F1): 0xF704, UInt32(kVK_F2): 0xF705, UInt32(kVK_F3): 0xF706, UInt32(kVK_F4): 0xF707,
-            UInt32(kVK_F5): 0xF708, UInt32(kVK_F6): 0xF709, UInt32(kVK_F7): 0xF70A, UInt32(kVK_F8): 0xF70B,
-            UInt32(kVK_F9): 0xF70C, UInt32(kVK_F10): 0xF70D, UInt32(kVK_F11): 0xF70E, UInt32(kVK_F12): 0xF70F,
-            UInt32(kVK_F13): 0xF710, UInt32(kVK_F14): 0xF711, UInt32(kVK_F15): 0xF712, UInt32(kVK_F16): 0xF713,
-            UInt32(kVK_F17): 0xF714, UInt32(kVK_F18): 0xF715, UInt32(kVK_F19): 0xF716, UInt32(kVK_F20): 0xF717
-        ]
-        guard let scalarValue = map[keyCode], let scalar = UnicodeScalar(scalarValue) else { return nil }
+        guard let scalarValue = functionKeyScalars[keyCode], let scalar = UnicodeScalar(scalarValue) else { return nil }
         return String(scalar)
     }
 
@@ -250,7 +255,8 @@ struct Shortcut: Codable, Equatable, Sendable {
     }
 
     static func isSettingsEvent(_ event: NSEvent) -> Bool {
-        [",", "，"].contains(commandKey(for: event) ?? "")
+        guard let key = commandKey(for: event) else { return false }
+        return key == "," || key == "，"
     }
 
     static func isEscapeEvent(_ event: NSEvent) -> Bool {
@@ -272,7 +278,7 @@ struct Shortcut: Codable, Equatable, Sendable {
 
     var isReservedApplicationShortcut: Bool {
         !doubleTap && !modifierOnly && mouseButton == .none
-            && modifierFlags == .command && [",", "a", "c", "h", "m", "q", "v", "w", "x", "z", "\r"].contains(key)
+            && modifierFlags == .command && Self.reservedCommandKeys.contains(key)
     }
 
     func usesSameKeys(as other: Self) -> Bool {
@@ -414,8 +420,14 @@ final class GlobalShortcuts {
             assign(shortcut, to: command)
             resumeAfterRemoteRecording()
         case .restoreSingle(let command):
+            let fallback = command.defaultShortcut
+            if let other = Command.allCases.first(where: { $0 != command && binding(for: $0).usesSameKeys(as: fallback) }) {
+                message = "默认快捷键 \(fallback.label) 已用于「\(other.title)」。"
+                resumeAfterRemoteRecording()
+                return
+            }
             var updated = bindings
-            updated[command] = command.defaultShortcut
+            updated[command] = fallback
             apply(updated, checking: [command])
         case .restore:
             restoreDefaults()
@@ -432,7 +444,8 @@ final class GlobalShortcuts {
     func reinstallIfNeeded() {
         guard handler != nil, !suspendedForRecording, recording == nil else { return }
         let needsTap = Command.allCases.contains { binding(for: $0).needsEventTap }
-        guard needsTap, eventTap == nil, AXIsProcessTrusted() else { return }
+        let tapAlive = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+        guard needsTap, !tapAlive, AXIsProcessTrusted() else { return }
         unregister()
         failed = register(bindings)
         if failed.isEmpty, message?.contains("辅助功能") == true {
@@ -694,8 +707,16 @@ final class GlobalShortcuts {
             sendEdit(.restoreSingle(command))
             return
         }
+        let fallback = command.defaultShortcut
+        if let other = Command.allCases.first(where: { $0 != command && binding(for: $0).usesSameKeys(as: fallback) }) {
+            stopRecording()
+            failed = register(bindings)
+            message = "默认快捷键 \(fallback.label) 已用于「\(other.title)」。"
+            onChange()
+            return
+        }
         var updated = bindings
-        updated[command] = command.defaultShortcut
+        updated[command] = fallback
         apply(updated, checking: [command])
     }
 

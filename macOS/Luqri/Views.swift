@@ -741,7 +741,9 @@ private struct TranslationEditor: NSViewRepresentable {
             let paragraph = storage.rangeOfCharacter(from: paragraphBreaks, options: .backwards, range: range)
             if paragraph.location != NSNotFound {
                 var end = NSMaxRange(paragraph)
-                if storage.character(at: end - 1) == 13, storage.character(at: end) == 10 { end += 1 }
+                if end < storage.length, storage.character(at: end - 1) == 13, storage.character(at: end) == 10 {
+                    end += 1
+                }
                 let prefix = storage.substring(to: end) as NSString
                 if measuredHeight(of: prefix, viewport: viewport) >= maximumHeight {
                     return max(minimumHeight, maximumHeight)
