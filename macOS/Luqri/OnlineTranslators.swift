@@ -297,8 +297,8 @@ enum GoogleTranslator {
     private static func translateChunk(
         _ chunk: String, sourceCode: String, targetCode: String
     ) async throws -> (String, String?) {
-        let queryTail = "&sl=\(formEncode(sourceCode))&tl=\(formEncode(targetCode))"
-        let formBody = Data("q=\(formEncode(chunk))".utf8)
+        let queryTail = "&sl=\(CloudText.urlQueryEncode(sourceCode))&tl=\(CloudText.urlQueryEncode(targetCode))"
+        let formBody = Data("q=\(CloudText.urlQueryEncode(chunk))".utf8)
         var lastError: any Error = CloudFailure("Google 翻译请求失败。")
 
         for (index, base) in endpoints.enumerated() {
@@ -358,12 +358,6 @@ enum GoogleTranslator {
             }
         }
         throw lastError
-    }
-
-    private static let formAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-
-    private static func formEncode(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? value
     }
 }
 
@@ -431,7 +425,7 @@ enum EdgeTranslator {
     private static func translateChunk(
         _ chunk: String, sourceCode: String, targetCode: String
     ) async throws -> (String, String?) {
-        let urlString = "https://edge.microsoft.com/translate/translatetext?from=\(urlEncode(sourceCode))&to=\(urlEncode(targetCode))&isEnterpriseClient=false"
+        let urlString = "https://edge.microsoft.com/translate/translatetext?from=\(CloudText.urlQueryEncode(sourceCode))&to=\(CloudText.urlQueryEncode(targetCode))&isEnterpriseClient=false"
         var request = URLRequest(url: URL(string: urlString)!)
         request.httpMethod = "POST"
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -469,9 +463,9 @@ enum EdgeTranslator {
     private static func translateChunkCognitive(
         _ chunk: String, sourceCode: String, targetCode: String
     ) async throws -> (String, String?) {
-        var urlString = "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=\(urlEncode(targetCode))"
+        var urlString = "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=\(CloudText.urlQueryEncode(targetCode))"
         if !sourceCode.isEmpty {
-            urlString += "&from=\(urlEncode(sourceCode))"
+            urlString += "&from=\(CloudText.urlQueryEncode(sourceCode))"
         }
         let body = try JSONSerialization.data(withJSONObject: [["Text": chunk]])
 
@@ -506,11 +500,5 @@ enum EdgeTranslator {
             return (text, detected)
         }
         throw CloudFailure("Edge 翻译鉴权失效，请重试。")
-    }
-
-    private static let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-
-    private static func urlEncode(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }

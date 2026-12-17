@@ -3,15 +3,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 local_build=0
-architecture=universal
+architecture=arm64
 write_checksum=1
 for option in "$@"; do
     case "$option" in
         --local) local_build=1 ;;
         --arm64) architecture=arm64 ;;
+        --universal) architecture=universal ;;
         --no-sha256) write_checksum=0 ;;
         *)
-            printf '用法：%s [--local] [--arm64] [--no-sha256]\n' "$0" >&2
+            printf '用法：%s [--local] [--arm64 | --universal] [--no-sha256]\n' "$0" >&2
             exit 2
             ;;
     esac
@@ -31,7 +32,8 @@ if [[ $local_build == 0 ]]; then
     suffix=
 fi
 
-mkdir -p .build
+output_dir="${LUQRI_DMG_DIR:-$PWD/.build}"
+mkdir -p .build "$output_dir"
 scratch="$(mktemp -d "$PWD/.build/luqri-package.XXXXXX")"
 mount="$scratch/mount"
 mounted=0
@@ -52,12 +54,17 @@ if [[ $identity != - ]]; then
 fi
 codesign --verify --strict --all-architectures "$app"
 
+expected_version="$(awk '$1 == "MARKETING_VERSION" && $2 == "=" {print $3}' Build.xcconfig)"
 version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+if [[ $version != "$expected_version" ]]; then
+    printf '应用版本号 (%s) 与 Build.xcconfig (%s) 不一致。\n' "$version" "$expected_version" >&2
+    exit 1
+fi
 bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 if [[ $architecture == arm64 ]]; then
-    filename="Luqri-${version}-macOS-arm64.dmg"
+    filename="Luqri-macOS-arm64.dmg"
 else
-    filename="Luqri-${version}-universal${suffix}.dmg"
+    filename="Luqri-macOS-universal${suffix}.dmg"
 fi
 dmg="$scratch/$filename"
 ln -s /Applications "$scratch/stage/Applications"
@@ -90,6 +97,8 @@ if [[ $architecture == arm64 ]]; then
 else
     [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
 fi
+mounted_version="$(plutil -extract CFBundleShortVersionString raw "$mounted_app/Contents/Info.plist")"
+[[ $mounted_version == "$version" ]]
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 hdiutil detach "$mount" >/dev/null
 mounted=0
@@ -97,9 +106,9 @@ mounted=0
 if [[ $write_checksum == 1 ]]; then
     (cd "$scratch" && shasum -a 256 "$filename" > "$filename.sha256")
 fi
-mv "$dmg" "$PWD/.build/$filename"
-printf '%s\n' "$PWD/.build/$filename"
+mv "$dmg" "$output_dir/$filename"
+printf '%s\n' "$output_dir/$filename"
 if [[ $write_checksum == 1 ]]; then
-    mv "$scratch/$filename.sha256" "$PWD/.build/$filename.sha256"
-    printf '%s\n' "$PWD/.build/$filename.sha256"
+    mv "$scratch/$filename.sha256" "$output_dir/$filename.sha256"
+    printf '%s\n' "$output_dir/$filename.sha256"
 fi
