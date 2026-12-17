@@ -1,5 +1,6 @@
 #include "image_translation_window.hpp"
 
+#include <dwmapi.h>
 #include <windowsx.h>
 
 namespace luqri {
@@ -114,7 +115,7 @@ bool ImageTranslationWindow::EnsureWindow() {
 
     SetWindowCloaked(hwnd_, true);
     ApplyDwmWindowFrame(hwnd_, palette_.dark, true);
-    renderer_.Attach(hwnd_, false);
+    renderer_.Attach(hwnd_, false, true);
     tooltip_.Init(hwnd_);
     ApplyTheme();
     SetPinned(pinned_);
@@ -359,9 +360,13 @@ void ImageTranslationWindow::ApplyZoomSize(float widthDip, float heightDip) {
         return;
     }
 
+    // Align right after the DWM VSync boundary so SetWindowPos and the immediate Direct2D
+    // present both land inside the exact same DWM composition frame (eliminates 1-frame jitter).
+    DwmFlush();
+
     applyingZoomPos_ = true;
     SetWindowPos(hwnd_, nullptr, newX, newY, newW, newH,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
     applyingZoomPos_ = false;
 
     winWidthDip_ = static_cast<float>(newW) / scale;
@@ -588,7 +593,7 @@ void ImageTranslationWindow::ShowPaneContextMenu(float dipX, float dipY) {
 void ImageTranslationWindow::Render() {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
     if (!renderer_.BeginDraw()) {
-        renderer_.Attach(hwnd_, false);
+        renderer_.Attach(hwnd_, false, true);
         bitmapsDirty_ = true;
         if (!renderer_.BeginDraw()) return;
     }
@@ -834,6 +839,14 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
+        case WM_WINDOWPOSCHANGING: {
+            auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+            if (wp && (!(wp->flags & SWP_NOMOVE) || !(wp->flags & SWP_NOSIZE))) {
+                wp->flags |= SWP_NOCOPYBITS;
+            }
+            break;
+        }
+
         case WM_NCCALCSIZE:
             if (wParam == TRUE) return 0;
             break;

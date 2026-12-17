@@ -109,7 +109,7 @@ public:
     D2DRenderer();
     ~D2DRenderer() = default;
 
-    bool Attach(HWND hwnd, bool premultipliedAlpha = false);
+    bool Attach(HWND hwnd, bool premultipliedAlpha = false, bool presentImmediately = false);
     void Detach() noexcept;
     void Resize(UINT pixelWidth, UINT pixelHeight, float dpi);
 
@@ -193,6 +193,7 @@ private:
     HWND hwnd_ = nullptr;
     bool premultiplied_ = false;
     bool activePremultiplied_ = false;
+    bool presentImmediately_ = false;
     float dpi_ = 96.0f;
 
     ComPtr<ID2D1Factory1> d2dFactory_;

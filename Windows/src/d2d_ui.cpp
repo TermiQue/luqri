@@ -619,7 +619,7 @@ void D2DRenderer::Detach() noexcept {
     dcCache_ = {};
 }
 
-bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
+bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha, bool presentImmediately) {
     if (!d2dFactory_ || !hwnd) return false;
     if (hwndTarget_ && hwnd_ == hwnd && premultiplied_ == premultipliedAlpha) return true;
 
@@ -627,6 +627,7 @@ bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
     hwnd_ = hwnd;
     premultiplied_ = premultipliedAlpha;
     activePremultiplied_ = premultipliedAlpha;
+    presentImmediately_ = presentImmediately;
     dpi_ = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
 
     RECT rc{};
@@ -640,7 +641,8 @@ bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
                           premultipliedAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
         dpi_, dpi_);
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
-        hwnd, D2D1::SizeU(w, h), D2D1_PRESENT_OPTIONS_NONE);
+        hwnd, D2D1::SizeU(w, h),
+        presentImmediately ? D2D1_PRESENT_OPTIONS_IMMEDIATELY : D2D1_PRESENT_OPTIONS_NONE);
 
     HRESULT hr = d2dFactory_->CreateHwndRenderTarget(rtProps, hwndProps, &hwndTarget_);
     if (FAILED(hr) || !hwndTarget_) {
@@ -669,7 +671,7 @@ void D2DRenderer::Resize(UINT pixelWidth, UINT pixelHeight, float dpi) {
 
 bool D2DRenderer::BeginDraw() {
     if (dcDrawActive_) return target_ != nullptr;
-    if (!hwndTarget_ && hwnd_) Attach(hwnd_, premultiplied_);
+    if (!hwndTarget_ && hwnd_) Attach(hwnd_, premultiplied_, presentImmediately_);
     if (!target_) return false;
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
