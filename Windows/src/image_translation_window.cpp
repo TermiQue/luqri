@@ -545,12 +545,37 @@ void ImageTranslationWindow::Render() {
     drawPanelIconBtn(settingsBtnBounds_, IDR_SVG_SETTINGS, 14.0f, HitZone::SettingsBtn, true, false);
     drawPanelIconBtn(closeBtnBounds_, IDR_SVG_X, 16.0f, HitZone::CloseBtn, true, false);
 
-    // 2. Render images directly on window surface (no nested card plates, no text labels, no supplier subtitle)
+    // 2. Render images directly on window surface with anti-aliased rounded corners (no nested card plates, no labels)
+    auto drawRoundedBitmap = [](ID2D1RenderTarget* target, ID2D1Bitmap* bmp,
+                                const D2D1_RECT_F& dst, float radius) {
+        if (!target || !bmp) return;
+        float dw = dst.right - dst.left;
+        float dh = dst.bottom - dst.top;
+        D2D1_SIZE_F srcSz = bmp->GetSize();
+        if (dw <= 0.0f || dh <= 0.0f || srcSz.width <= 0.0f || srcSz.height <= 0.0f) return;
+
+        D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
+            D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        D2D1_BRUSH_PROPERTIES base = D2D1::BrushProperties(
+            1.0f,
+            D2D1::Matrix3x2F::Scale(dw / srcSz.width, dh / srcSz.height) *
+                D2D1::Matrix3x2F::Translation(dst.left, dst.top));
+        ComPtr<ID2D1BitmapBrush> brush;
+        if (SUCCEEDED(target->CreateBitmapBrush(bmp, bp, base, &brush)) && brush) {
+            float r = std::min({radius, dw * 0.5f, dh * 0.5f});
+            target->FillRoundedRectangle(D2D1::RoundedRect(dst, r, r), brush.Get());
+        } else {
+            target->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    };
+
+    constexpr float kImageCornerRadiusDip = 6.0f;
     ID2D1RenderTarget* rt = renderer_.Target();
     if (showOriginal_) {
         if (rt && sourceBmp_) {
             D2D1_RECT_F dst = FitAspectRect(sourceImgViewport_, source_.width, source_.height);
-            rt->DrawBitmap(sourceBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            drawRoundedBitmap(rt, sourceBmp_.Get(), dst, kImageCornerRadiusDip);
         }
 
         // Direction arrow from original -> translated
@@ -570,7 +595,7 @@ void ImageTranslationWindow::Render() {
 
     if (state_ == State::Ready && rt && translatedBmp_) {
         D2D1_RECT_F dst = FitAspectRect(resultImgViewport_, translated_.width, translated_.height);
-        rt->DrawBitmap(translatedBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        drawRoundedBitmap(rt, translatedBmp_.Get(), dst, kImageCornerRadiusDip);
     } else if (state_ == State::Loading) {
         std::wstring msg = statusText_.empty() ? L"正在翻译图片" : statusText_;
         if (animEnabled) {
@@ -823,9 +848,20 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
             break;
         }
 
+        case WM_NCACTIVATE:
+            if (wParam == FALSE) {
+                return TRUE;
+            }
+            break;
+
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && !self->pinned_) {
-                PostMessageW(hwnd, WM_APP_IMG_CHECK_DEACTIVATE, 0, 0);
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                self->hasDwmBorder_ = SetDwmWindowBorderColor(hwnd, self->palette_.translationOutline);
+            } else {
+                ClearDwmWindowBorder(hwnd);
+                if (!self->pinned_) {
+                    PostMessageW(hwnd, WM_APP_IMG_CHECK_DEACTIVATE, 0, 0);
+                }
             }
             return 0;
 
