@@ -1,5 +1,7 @@
 # macOS 技术要求
 
+**简体中文** · [English](README.en.md)
+
 [项目说明](../README.md) · [自动更新规范](../docs/auto-update.md) · [协作规范](../AGENTS.md)
 
 ## 平台与架构

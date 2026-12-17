@@ -1,5 +1,7 @@
 # 自动更新规范
 
+**简体中文** · [English](auto-update.en.md)
+
 [项目说明](../README.md) · [清单示例](latest.example.json) · [发布规范](../AGENTS.md)
 
 ## 架构要求

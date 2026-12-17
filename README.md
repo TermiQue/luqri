@@ -8,8 +8,9 @@
 
 <h1 align="center">Luqri</h1>
 
-<p align="center">轻量的原生翻译与文字识别工具，常驻 macOS 菜单栏或 Windows 通知区域</p>
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
+<p align="center">轻量的原生翻译与文字识别工具，常驻 macOS 菜单栏或 Windows 通知区域</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2f745f?style=flat-square" alt="许可证：MIT"></a>

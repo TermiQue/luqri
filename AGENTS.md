@@ -1,5 +1,7 @@
 # AGENTS.md
 
+**简体中文** · [English](AGENTS.en.md)
+
 Luqri 是一个轻量级的原生 macOS 和原生 Windows 菜单栏翻译和文本识别工具，支持单词选择翻译，屏幕截图 OCR 和屏幕截图翻译。
 
 ## 核心准则
