@@ -270,7 +270,10 @@ private final class SelectionView: NSView {
             .foregroundColor: NSColor.black
         ]
     )
-    private static let hintSize = hint.size()
+    private static let hintSize: CGSize = {
+        let raw = hint.size()
+        return CGSize(width: ceil(raw.width), height: ceil(raw.height))
+    }()
 
     private let hasHint: Bool
     private let onSelection: (CGRect, CGPoint) -> Void
@@ -378,8 +381,11 @@ private final class SelectionView: NSView {
         guard hasHint else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hint.frame = hintBackground
-        hintText.frame = CGRect(x: 14, y: 8, width: Self.hintSize.width, height: Self.hintSize.height)
+        let bg = hintBackground
+        hint.frame = bg
+        let tx = ((bg.width - Self.hintSize.width) * 0.5).rounded()
+        let ty = ((bg.height - Self.hintSize.height) * 0.5).rounded()
+        hintText.frame = CGRect(x: tx, y: ty, width: Self.hintSize.width, height: Self.hintSize.height)
         hint.isHidden = !shouldShowHint
         CATransaction.commit()
     }

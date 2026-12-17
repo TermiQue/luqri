@@ -181,8 +181,20 @@ private struct CollapseTransitionContainer<Content: View>: View, Animatable {
             content()
         }
         .opacity(opacity)
-        .clipped()
+        .modifier(ConditionalClip(enabled: clamped < 0.999))
         .allowsHitTesting(allowsInteraction && clamped > 0.9)
+    }
+}
+
+private struct ConditionalClip: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.clipped()
+        } else {
+            content
+        }
     }
 }
 
@@ -432,11 +444,9 @@ struct TranslationView: View {
             TranslationEditor(text: editorText, inputError: model.inputError, isLoading: model.isLoadingInput) {
                 editorFocused = $0
             }
-            .overlay(alignment: .topLeading) {
+            .overlay(alignment: .center) {
                 if model.isLoadingInput {
                     LoadingSweepLabel(title: "正在识别文字")
-                        .padding(.leading, TranslationEditor.placeholderLeading)
-                        .padding(.top, TranslationEditor.verticalInset)
                         .allowsHitTesting(false)
                 }
             }
@@ -475,11 +485,11 @@ struct TranslationView: View {
     }
 
     private var clipboardHint: some View {
-        Label {
+        HStack(alignment: .center, spacing: 6) {
+            LucideIcon(name: "lightbulb", size: 13)
+                .foregroundStyle(.secondary)
             Text("剪贴板中没有可翻译的文字")
                 .font(.system(size: 13))
-        } icon: {
-            LucideIcon(name: "lightbulb", size: 13)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

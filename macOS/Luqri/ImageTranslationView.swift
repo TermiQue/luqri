@@ -476,13 +476,13 @@ final class ImageTranslationPanel: NSPanel {
 
         let copyRes = NSMenuItem(title: "复制译图", action: #selector(menuCopyResult), keyEquivalent: "")
         copyRes.target = self
-        copyRes.image = LucideIcon.menuImage("copy", size: 15)
+        copyRes.image = LucideIcon.menuImage("copy", size: 16)
         copyRes.isEnabled = canCopyResult()
         menu.addItem(copyRes)
 
         let copySrc = NSMenuItem(title: "复制原图", action: #selector(menuCopySource), keyEquivalent: "")
         copySrc.target = self
-        copySrc.image = LucideIcon.menuImage("image", size: 15)
+        copySrc.image = LucideIcon.menuImage("image", size: 16)
         copySrc.isEnabled = canCopySource()
         menu.addItem(copySrc)
 
@@ -494,7 +494,7 @@ final class ImageTranslationPanel: NSPanel {
             keyEquivalent: ""
         )
         toggleOrig.target = self
-        toggleOrig.image = LucideIcon.menuImage("image", size: 15)
+        toggleOrig.image = LucideIcon.menuImage("image", size: 16)
         menu.addItem(toggleOrig)
 
         isContextMenuOpen = true
@@ -650,7 +650,7 @@ struct ImageTranslationView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .frame(width: 72, height: 26)
                     }
-                    .buttonStyle(PanelButtonStyle(prominent: true, cornerRadius: 5))
+                    .buttonStyle(PanelButtonStyle(prominent: true))
                 }
                 .padding(.vertical, 8)
             case .idle:
@@ -670,19 +670,19 @@ private struct DirectionArrow: View {
             let cy = size.height * 0.5
             var path = Path()
             if horizontal {
-                path.move(to: CGPoint(x: cx - 7.0, y: cy))
-                path.addLine(to: CGPoint(x: cx + 6.5, y: cy))
-                path.move(to: CGPoint(x: cx + 2.0, y: cy - 4.5))
-                path.addLine(to: CGPoint(x: cx + 6.5, y: cy))
-                path.move(to: CGPoint(x: cx + 2.0, y: cy + 4.5))
-                path.addLine(to: CGPoint(x: cx + 6.5, y: cy))
+                path.move(to: CGPoint(x: cx - 6.75, y: cy))
+                path.addLine(to: CGPoint(x: cx + 6.75, y: cy))
+                path.move(to: CGPoint(x: cx + 2.25, y: cy - 4.5))
+                path.addLine(to: CGPoint(x: cx + 6.75, y: cy))
+                path.move(to: CGPoint(x: cx + 2.25, y: cy + 4.5))
+                path.addLine(to: CGPoint(x: cx + 6.75, y: cy))
             } else {
-                path.move(to: CGPoint(x: cx, y: cy - 7.0))
-                path.addLine(to: CGPoint(x: cx, y: cy + 6.5))
-                path.move(to: CGPoint(x: cx - 4.5, y: cy + 2.0))
-                path.addLine(to: CGPoint(x: cx, y: cy + 6.5))
-                path.move(to: CGPoint(x: cx + 4.5, y: cy + 2.0))
-                path.addLine(to: CGPoint(x: cx, y: cy + 6.5))
+                path.move(to: CGPoint(x: cx, y: cy - 6.75))
+                path.addLine(to: CGPoint(x: cx, y: cy + 6.75))
+                path.move(to: CGPoint(x: cx - 4.5, y: cy + 2.25))
+                path.addLine(to: CGPoint(x: cx, y: cy + 6.75))
+                path.move(to: CGPoint(x: cx + 4.5, y: cy + 2.25))
+                path.addLine(to: CGPoint(x: cx, y: cy + 6.75))
             }
             context.stroke(
                 path,

@@ -283,7 +283,8 @@ private final class PermissionDragView: NSView, NSDraggingSource {
         }
         let caption = NSTextField(wrappingLabelWithString: "拖到「\(destination)」\n\(note)")
         caption.font = .systemFont(ofSize: 11)
-        caption.frame = CGRect(x: 40, y: 6, width: 222, height: 34)
+        let captionHeight = min(40, ceil(caption.sizeThatFits(NSSize(width: 222, height: 40)).height))
+        caption.frame = CGRect(x: 40, y: ((50 - captionHeight) * 0.5).rounded(), width: 222, height: captionHeight)
         addSubview(caption)
         let arrow = NSImageView(frame: CGRect(x: 266, y: 17, width: 16, height: 16))
         arrow.image = LucideIcon.menuImage("arrow-up", size: 16)
