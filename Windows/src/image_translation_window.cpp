@@ -831,6 +831,51 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
             return 0;
         }
 
+        case WM_MOUSEWHEEL: {
+            if (GetForegroundWindow() != hwnd || PopupMenu::IsOpen()) {
+                return 0;
+            }
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta == 0) return 0;
+
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc)) return 0;
+            int centerX = (rc.left + rc.right) / 2;
+            int centerY = (rc.top + rc.bottom) / 2;
+
+            float scale = GetWindowDpiScale(hwnd);
+            float curW = std::max(kMinWinWDip, static_cast<float>(rc.right - rc.left) / scale);
+            float curH = std::max(kMinWinHDip, static_cast<float>(rc.bottom - rc.top) / scale);
+
+            RECT work = GetMonitorWorkArea(POINT{centerX, centerY});
+            float maxW = std::max(kMinWinWDip, static_cast<float>(work.right - work.left) / scale * 0.96f);
+            float maxH = std::max(kMinWinHDip, static_cast<float>(work.bottom - work.top) / scale * 0.96f);
+
+            float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+            float factor = std::pow(1.10f, steps);
+            float minFactor = std::max(kMinWinWDip / curW, kMinWinHDip / curH);
+            float maxFactor = std::min(maxW / curW, maxH / curH);
+            if (minFactor <= maxFactor) {
+                factor = std::clamp(factor, minFactor, maxFactor);
+            } else {
+                return 0;
+            }
+
+            int newW = static_cast<int>(std::lround(curW * factor * scale));
+            int newH = static_cast<int>(std::lround(curH * factor * scale));
+            if (newW == (rc.right - rc.left) && newH == (rc.bottom - rc.top)) {
+                return 0;
+            }
+
+            int newX = centerX - newW / 2;
+            int newY = centerY - newH / 2;
+            SetWindowPos(hwnd, nullptr, newX, newY, newW, newH,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            self->Render();
+            ValidateRect(hwnd, nullptr);
+            return 0;
+        }
+
         case WM_KEYDOWN: {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (wParam == VK_ESCAPE || (ctrl && (wParam == 'W' || wParam == 'w'))) {
