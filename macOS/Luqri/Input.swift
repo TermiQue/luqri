@@ -16,14 +16,6 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
         }
     }
 
-    var icon: String {
-        switch self {
-        case .translate: "languages"
-        case .recognize: "scan-text"
-        case .screenshotTranslate: "languages"
-        }
-    }
-
     var defaultShortcut: Shortcut {
         let (code, symbol): (Int, String) = switch self {
         case .translate: (kVK_ANSI_D, "d")

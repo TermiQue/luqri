@@ -667,6 +667,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         return false
     }
 
+    private enum StatusMenuIcon {
+        case appIcon
+        case lucide(String)
+    }
+
     private func buildMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = LucideIcon.menuImage("languages", size: 18)
@@ -676,25 +681,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.autoenablesItems = false
         menu.delegate = self
         for command in Command.allCases {
-            addItem(command.title, icon: command.icon, action: #selector(runCommand(_:)), to: menu) { entry in
+            let icon: StatusMenuIcon = command == .recognize ? .lucide("scan-text") : .appIcon
+            addItem(command.title, icon: icon, action: #selector(runCommand(_:)), to: menu) { entry in
                 entry.tag = Int(command.rawValue)
             }
         }
         menu.addItem(.separator())
-        addItem("设置…", icon: "settings-2", action: #selector(showSettings), to: menu) { item in
-            item.keyEquivalent = ","
-            item.keyEquivalentModifierMask = .command
-        }
-        addItem("退出 Luqri", icon: "log-out", action: #selector(quit), to: menu)
+        addItem("设置…", icon: .lucide("settings-2"), action: #selector(showSettings), to: menu)
+        addItem("退出 Luqri", icon: .lucide("log-out"), action: #selector(quit), to: menu)
         item.menu = menu
         statusItem = item
         refreshMenuShortcuts()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        var cachedAppIcon: NSImage?
         for item in menu.items {
-            guard let icon = item.representedObject as? String else { continue }
-            item.image = LucideIcon.menuImage(icon, size: 15)
+            guard let icon = item.representedObject as? StatusMenuIcon else { continue }
+            switch icon {
+            case .appIcon:
+                if cachedAppIcon == nil {
+                    cachedAppIcon = LuqriApp.loadAppIcon(size: NSSize(width: 16, height: 16))
+                        ?? LucideIcon.menuImage("languages", size: 15)
+                }
+                item.image = cachedAppIcon
+            case .lucide(let name):
+                item.image = LucideIcon.menuImage(name, size: 15)
+            }
             item.representedObject = nil
         }
         menu.delegate = nil
@@ -709,9 +722,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .readyToInstall: updateStatus.latestVersion.map { "安装包已就绪 v\($0)" }
         default: nil
         }
+        var changed = false
         if let title {
             if let existing = updateMenuItem {
-                existing.title = title
+                if existing.title != title {
+                    existing.title = title
+                    changed = true
+                }
             } else {
                 let item = NSMenuItem(title: title, action: #selector(showUpdateSettings), keyEquivalent: "")
                 item.target = self
@@ -719,10 +736,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 let insertIndex = max(0, menu.items.count - 1)
                 menu.insertItem(item, at: insertIndex)
                 updateMenuItem = item
+                changed = true
             }
         } else if let existing = updateMenuItem {
             menu.removeItem(existing)
             updateMenuItem = nil
+            changed = true
+        }
+        if changed {
+            refreshMenuShortcuts()
         }
     }
 
@@ -732,33 +754,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func refreshMenuShortcuts() {
         guard let shortcuts, let menu = statusItem?.menu else { return }
+        let titleFont = NSFont.menuFont(ofSize: 0)
+        let badgeFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let titleAttributes: [NSAttributedString.Key: Any] = [.font: titleFont]
+        let badgeAttributes: [NSAttributedString.Key: Any] = [
+            .font: badgeFont,
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+
+        var maxCommandTitleWidth: CGFloat = 0
+        var maxBadgeWidth: CGFloat = 0
+        var maxOtherTitleWidth: CGFloat = 0
+        for item in menu.items where !item.isSeparatorItem {
+            if let command = Command(rawValue: UInt32(item.tag)) {
+                let titleWidth = (command.title as NSString).size(withAttributes: titleAttributes).width
+                maxCommandTitleWidth = max(maxCommandTitleWidth, titleWidth)
+                if !shortcuts.failed.contains(command) {
+                    let badge = shortcuts.binding(for: command).label
+                    let badgeWidth = (badge as NSString).size(withAttributes: badgeAttributes).width
+                    maxBadgeWidth = max(maxBadgeWidth, badgeWidth)
+                }
+            } else {
+                let titleWidth = (item.title as NSString).size(withAttributes: titleAttributes).width
+                maxOtherTitleWidth = max(maxOtherTitleWidth, titleWidth)
+            }
+        }
+
+        let tabLocation = max(144, ceil(maxCommandTitleWidth + 24 + maxBadgeWidth), ceil(maxOtherTitleWidth))
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.tabStops = [NSTextTab(textAlignment: .right, location: tabLocation)]
+
         for item in menu.items {
             guard let command = Command(rawValue: UInt32(item.tag)) else { continue }
-            let binding = shortcuts.binding(for: command)
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
             if shortcuts.failed.contains(command) {
                 item.attributedTitle = nil
                 item.title = command.title
-                item.keyEquivalent = ""
-                item.keyEquivalentModifierMask = []
-            } else if binding.isStandardCarbonHotKey {
-                item.attributedTitle = nil
-                item.title = command.title
-                item.keyEquivalent = binding.key
-                item.keyEquivalentModifierMask = binding.modifierFlags
             } else {
-                item.keyEquivalent = ""
-                item.keyEquivalentModifierMask = []
-                let title = NSMutableAttributedString(
-                    string: command.title,
-                    attributes: [.font: NSFont.menuFont(ofSize: 0)]
-                )
-                title.append(NSAttributedString(
-                    string: "   \(binding.label)",
-                    attributes: [
-                        .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
-                        .foregroundColor: NSColor.secondaryLabelColor
-                    ]
-                ))
+                let binding = shortcuts.binding(for: command)
+                let title = NSMutableAttributedString(string: command.title, attributes: titleAttributes)
+                title.append(NSAttributedString(string: "\t\(binding.label)", attributes: badgeAttributes))
+                title.addAttribute(.paragraphStyle, value: paragraphStyle, range: NSRange(location: 0, length: title.length))
                 item.attributedTitle = title
             }
         }
@@ -849,7 +886,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func addItem(
-        _ title: String, icon: String, action: Selector, to menu: NSMenu,
+        _ title: String, icon: StatusMenuIcon, action: Selector, to menu: NSMenu,
         configure: (NSMenuItem) -> Void = { _ in }
     ) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
