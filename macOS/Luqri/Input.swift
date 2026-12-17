@@ -23,7 +23,7 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
         case .translate: (kVK_ANSI_D, "d")
         case .recognize: (kVK_ANSI_W, "w")
         case .screenshotTranslate: (kVK_ANSI_S, "s")
-        case .imageTranslate: (kVK_ANSI_A, "a")
+        case .imageTranslate: (kVK_ANSI_E, "e")
         }
         return Shortcut(keyCode: UInt32(code), modifiers: UInt32(optionKey), key: symbol)
     }

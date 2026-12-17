@@ -175,7 +175,7 @@ struct AppleServicesTests {
         precondition(Command.translate.defaultShortcut.label == "⌥D")
         precondition(Command.recognize.defaultShortcut.label == "⌥W")
         precondition(Command.screenshotTranslate.defaultShortcut.label == "⌥S")
-        precondition(Command.imageTranslate.defaultShortcut.label == "⌥A")
+        precondition(Command.imageTranslate.defaultShortcut.label == "⌥E")
 
         // Reserved single-press Cmd+C vs valid double-tap Cmd+C.
         let singleCopy = Shortcut(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), key: "c", doubleTap: false)
