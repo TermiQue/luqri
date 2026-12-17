@@ -123,7 +123,7 @@ std::string GlobalShortcuts::Change(const CommandInfo& cmd, const Shortcut& shor
 
     for (const auto& other : CommandInfo::All()) {
         if (other.id != cmd.id && preferences_.Binding(other) == shortcut) {
-            return "该组合已用于 Luqri 中的其他操作。";
+            return std::string("该组合已用于「") + other.title + "」。";
         }
     }
 

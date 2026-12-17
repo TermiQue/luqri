@@ -2515,6 +2515,15 @@ void SettingsWindow::CommitRecordedShortcut(Command cmd, const Shortcut& shortcu
     shortcutStatusIsError_ = false;
 
     if (!session_ || !hwnd_) {
+        for (const auto& other : CommandInfo::All()) {
+            if (other.id != cmd && preferences_.Binding(other) == shortcut) {
+                shortcutStatus_ = L"该组合已用于「" + ToWide(other.title) + L"」。";
+                shortcutStatusIsError_ = true;
+                BuildLayout();
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+        }
         preferences_.bindings[cmd] = shortcut;
         SaveAndNotify();
         BuildLayout();

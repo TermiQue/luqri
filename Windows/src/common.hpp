@@ -286,7 +286,21 @@ inline std::string TrimUtf8(std::string_view utf8) {
 }
 
 inline bool HasNonWhitespace(std::string_view utf8) {
-    return !TrimWide(ToWide(utf8)).empty();
+    bool hasNonAscii = false;
+    for (unsigned char c : utf8) {
+        if (c < 0x80) {
+            if (!IsAsciiSpace(c)) return true;
+        } else {
+            hasNonAscii = true;
+            break;
+        }
+    }
+    if (!hasNonAscii) return false;
+    std::wstring wide = ToWide(utf8);
+    for (wchar_t ch : wide) {
+        if (!IsWideSpaceOrZeroWidth(ch)) return true;
+    }
+    return false;
 }
 
 inline char AsciiLower(char c) noexcept {

@@ -50,49 +50,6 @@ void EnableNativeDarkMenus() noexcept {
     if (flushThemes) flushThemes();
 }
 
-std::wstring CurrentExecutablePath() {
-    std::wstring buf(MAX_PATH, L'\0');
-    while (true) {
-        DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (len == 0) return {};
-        if (len < buf.size() - 1) {
-            buf.resize(len);
-            return buf;
-        }
-        buf.resize(buf.size() * 2);
-    }
-}
-
-std::wstring CurrentKernelImagePath() {
-    std::wstring buf(MAX_PATH, L'\0');
-    while (true) {
-        DWORD size = static_cast<DWORD>(buf.size());
-        if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, buf.data(), &size)) {
-            buf.resize(size);
-            return buf;
-        }
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
-            return {};
-        }
-        buf.resize(buf.size() * 2);
-    }
-}
-
-bool StatExecutableSignature(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept {
-    outWriteTime = 0;
-    outSize = 0;
-    if (path.empty()) return false;
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-        return false;
-    }
-    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
-    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
-              static_cast<uint64_t>(fad.nFileSizeLow);
-    return true;
-}
-
 } // namespace
 
 ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch)
@@ -100,8 +57,8 @@ ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool n
       openSettingsOnLaunch_(openSettingsOnLaunch),
       notifyUpdatedOnLaunch_(notifyUpdatedOnLaunch),
       preferences_(Preferences::Load()),
-      startupExePath_(CurrentExecutablePath()) {
-    StatExecutableSignature(startupExePath_, startupExeWriteTime_, startupExeSize_);
+      startupExePath_(ExecutablePath().wstring()) {
+    StatFileSignature(startupExePath_, startupExeWriteTime_, startupExeSize_);
 }
 
 ResidentApp::~ResidentApp() {
@@ -451,11 +408,11 @@ bool ResidentApp::HandoverIfExecutableReplaced(bool openSettingsAfterRestart) no
 
     uint64_t diskWt = 0;
     uint64_t diskSz = 0;
-    if (!StatExecutableSignature(startupExePath_, diskWt, diskSz) || diskSz == 0) {
+    if (!StatFileSignature(startupExePath_, diskWt, diskSz) || diskSz == 0) {
         return false;
     }
 
-    std::wstring kernelImg = CurrentKernelImagePath();
+    std::wstring kernelImg = QueryProcessImagePath(GetCurrentProcess());
     bool renamedAway = !kernelImg.empty() && (_wcsicmp(kernelImg.c_str(), startupExePath_.c_str()) != 0);
     bool diskChanged = (startupExeWriteTime_ != 0 || startupExeSize_ != 0) &&
                        (diskWt != startupExeWriteTime_ || diskSz != startupExeSize_);
@@ -640,7 +597,7 @@ std::shared_ptr<WindowSession> ResidentApp::EnsureFrontendSession() {
 
     CloseFrontendSession(false);
 
-    std::wstring exePath = CurrentExecutablePath();
+    std::wstring exePath = ExecutablePath().wstring();
     if (exePath.empty()) return nullptr;
 
     SECURITY_ATTRIBUTES saInherit{};
