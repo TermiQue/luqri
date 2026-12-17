@@ -13,6 +13,9 @@ struct AppleServicesTests {
         testSuppliersAndMigration()
         testOpenAICompatibleHelpers()
         testEnhancedShortcuts()
+        testImageTranslationPreferencesAndCapabilities()
+        testImageEncodingAndClipboard()
+        try await testImageTranslatorEngineAndVisionLines()
         try await testUpdateCheckerV2()
         testSharedTextHelpers()
         print("All macOS tests passed")
@@ -168,10 +171,11 @@ struct AppleServicesTests {
     }
 
     static func testEnhancedShortcuts() {
-        // Default macOS shortcuts preserved.
+        // Default macOS shortcuts preserved + image translate shortcut.
         precondition(Command.translate.defaultShortcut.label == "⌥D")
         precondition(Command.recognize.defaultShortcut.label == "⌥W")
         precondition(Command.screenshotTranslate.defaultShortcut.label == "⌥S")
+        precondition(Command.imageTranslate.defaultShortcut.label == "⌥A")
 
         // Reserved single-press Cmd+C vs valid double-tap Cmd+C.
         let singleCopy = Shortcut(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), key: "c", doubleTap: false)
@@ -198,6 +202,265 @@ struct AppleServicesTests {
         let decoded = try! JSONDecoder().decode(Shortcut.self, from: legacyJSON)
         precondition(decoded.usesSameKeys(as: Command.translate.defaultShortcut))
         precondition(decoded.isStandardCarbonHotKey && !decoded.doubleTap && !decoded.modifierOnly && decoded.mouseButton == .none)
+    }
+
+    @MainActor
+    static func testImageTranslationPreferencesAndCapabilities() {
+        let suite = "LuqriTests.ImageTranslate.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Default preferences match Windows v1.0.5 defaults (stitched mode, original hidden by default).
+        let def = ImageTranslatePreferences.load(from: defaults)
+        precondition(def.mode == .stitched)
+        precondition(def.nativeProvider == .aliyun)
+        precondition(!def.showOriginal)
+        precondition(def.stitchOCRProvider == .appleVision)
+        precondition(def.stitchTranslationID.isEmpty)
+
+        var edited = def
+        edited.mode = .native
+        edited.nativeProvider = .volcengine
+        edited.showOriginal = true
+        edited.stitchOCRProvider = .aliyun
+        edited.stitchTranslationID = SupplierConfig.bilibiliID
+        edited.save(to: defaults)
+
+        let reloaded = ImageTranslatePreferences.load(from: defaults)
+        precondition(reloaded == edited)
+        precondition(reloaded.activeNativeProvider(available: [.aliyun]) == .aliyun)
+        precondition(reloaded.activeNativeProvider(available: []) == nil)
+        precondition(reloaded.activeStitchOCRProvider(available: [.appleVision], fallback: .appleVision) == .appleVision)
+
+        // Legacy SupplierConfig JSON without capabilities must decode cleanly.
+        let legacyJSON = #"{"id":"aliyun","kind":"aliyun","name":"阿里云","baseURL":"","model":"","allowKeyless":false,"userAgent":""}"#
+        let decodedLegacy = try! JSONDecoder().decode(SupplierConfig.self, from: Data(legacyJSON.utf8))
+        precondition(decodedLegacy.supportsImageTranslation)
+        precondition(!decodedLegacy.capabilities.hasChecked)
+        precondition(decodedLegacy.isTextTranslationEnabled && decodedLegacy.isOCREnabled && decodedLegacy.isImageTranslationEnabled)
+
+        // Capability gating on SupplierConfig.
+        var ali = SupplierConfig.aliyun()
+        ali.capabilities = ProviderCapabilities(
+            textTranslate: CapabilityCheckItem(service: .enabled, usage: .enabled, used: 1200),
+            ocr: CapabilityCheckItem(service: .disabled, detail: "ocrServiceNotOpen"),
+            imageTranslate: CapabilityCheckItem(service: .enabled, usage: .enabled, used: 5),
+            hasChecked: true,
+            checkedAt: .now
+        )
+        let encodedAli = try! JSONEncoder().encode(ali)
+        let decodedAli = try! JSONDecoder().decode(SupplierConfig.self, from: encodedAli)
+        precondition(decodedAli.capabilities.hasChecked)
+        precondition(decodedAli.isTextTranslationEnabled)
+        precondition(!decodedAli.isOCREnabled)
+        precondition(decodedAli.isImageTranslationEnabled)
+
+        // Unified 100 calls/month quota for both cloud image translation providers.
+        precondition(CloudMeter.volcengineImageTranslation.limit == 100)
+        precondition(CloudMeter.aliyunImageTranslation.limit == 100)
+        precondition(CloudMeter.aliyunImageTranslation.unit == "次")
+        precondition(CloudMeter.aliyunImageTranslation.detail(12) == "12 / 100 次")
+
+        // Error classifier checks.
+        precondition(CloudCapabilityClassifier.isAuthFailure("SignatureDoesNotMatch"))
+        precondition(CloudCapabilityClassifier.isAuthFailure("InvalidAccessKeyId"))
+        precondition(!CloudCapabilityClassifier.isAuthFailure("10004 InvalidParameter"))
+        precondition(CloudCapabilityClassifier.isServiceDisabled("ocrServiceNotOpen"))
+        precondition(CloudCapabilityClassifier.isServiceDisabled("阿里云返回 10010 · 未开通"))
+        precondition(!CloudCapabilityClassifier.isServiceDisabled("10004 Missing SourceText"))
+
+        // Volcengine billing row parsing for text vs image translation.
+        let textRowJSON = #"{"ProductZh":"机器翻译","Element":"文本翻译","Unit":"千字符","Count":"12.5"}"#
+        let textRow = try! JSONDecoder().decode(Volcengine.BillingRow.self, from: Data(textRowJSON.utf8))
+        precondition(textRow.characters == 12_500 && textRow.imageCalls == 0)
+
+        let imgRowJSON = #"{"ProductZh":"机器翻译","ConfigName":"图片翻译","Unit":"次","Count":"17"}"#
+        let imgRow = try! JSONDecoder().decode(Volcengine.BillingRow.self, from: Data(imgRowJSON.utf8))
+        precondition(imgRow.imageCalls == 17 && imgRow.characters == 0)
+
+        let imgThousandJSON = #"{"Product":"TranslateImage","Unit":"千张","Count":"0.05"}"#
+        let imgThousand = try! JSONDecoder().decode(Volcengine.BillingRow.self, from: Data(imgThousandJSON.utf8))
+        precondition(imgThousand.imageCalls == 50 && imgThousand.characters == 0)
+    }
+
+    @MainActor
+    static func testImageEncodingAndClipboard() {
+        // 1. Small image padding transform round-trip.
+        let small = solidColorImage(width: 100, height: 50, color: .white)
+        let (prepared, transform) = try! CloudOCRImage.prepareWithTransform(small)
+        precondition(prepared.width == 256 && prepared.height == 256)
+        let paddedBox = CGRect(x: transform.padLeft + 10, y: transform.padTop + 5, width: 40, height: 20)
+        let mapped = transform.mapBackTopDown(paddedBox)
+        precondition(abs(mapped.minX - 10) < 0.5 && abs(mapped.minY - 5) < 0.5)
+        precondition(abs(mapped.width - 40) < 0.5 && abs(mapped.height - 20) < 0.5)
+
+        // 2. EncodeJpegNoPad preserves aspect & dimensions without 256px padding.
+        let jpeg = try! CloudOCRImage.encodeJpegNoPad(small)
+        let decodedJpeg = try! CloudOCRImage.decodeCGImage(from: jpeg)
+        precondition(decodedJpeg.width == 100 && decodedJpeg.height == 50)
+
+        // 3. PNG round-trip.
+        let png = try! CloudOCRImage.encodePNG(small)
+        let decodedPng = try! CloudOCRImage.decodeCGImage(from: png)
+        precondition(decodedPng.width == 100 && decodedPng.height == 50)
+
+        // 4. Clipboard image write using isolated pasteboard (does not clobber user clipboard).
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        precondition(Clipboard.writeImage(small, to: pb))
+        precondition(pb.data(forType: .png) != nil)
+        precondition(pb.data(forType: .tiff) != nil)
+    }
+
+    @MainActor
+    static func testImageTranslatorEngineAndVisionLines() async throws {
+        // 1. Verify top-down RawRGBAImage pixel coordinate convention (top = red, bottom = blue).
+        let splitImg = makeTopRedBottomBlueImage(width: 80, height: 60)
+        let rawSplit = try RawRGBAImage(cgImage: splitImg)
+        let topPx = rawSplit.readPixel(x: 40, y: 10)
+        let botPx = rawSplit.readPixel(x: 40, y: 50)
+        precondition(topPx.r > 220 && topPx.b < 60, "Expected top pixel red, got \(topPx)")
+        precondition(botPx.b > 220 && botPx.r < 60, "Expected bottom pixel blue, got \(botPx)")
+
+        // 2. Verify Vision OCR recognizeLines produces valid top-down bounds.
+        let sampleImg = image("Hello World")
+        let ocrLines = try await ScreenOCR.recognizeLines(sampleImg, source: .english)
+        precondition(!ocrLines.isEmpty)
+        precondition(ocrLines[0].text.lowercased().contains("hello"))
+        precondition(ocrLines[0].bounds.minX >= 0 && ocrLines[0].bounds.minY >= 0)
+        precondition(ocrLines[0].bounds.maxX <= CGFloat(sampleImg.width) + 1 && ocrLines[0].bounds.maxY <= CGFloat(sampleImg.height) + 1)
+
+        // 3. Verify line grouping: paragraph merging, list separation, colon stop, background discontinuity.
+        let syntheticLines = [
+            ImageOCRLine(text: "First line of paragraph", bounds: CGRect(x: 20, y: 20, width: 220, height: 18)),
+            ImageOCRLine(text: "second line continues here", bounds: CGRect(x: 20, y: 42, width: 215, height: 18)),
+            ImageOCRLine(text: "1. First list item", bounds: CGRect(x: 20, y: 66, width: 160, height: 18)),
+            ImageOCRLine(text: "2. Second list item", bounds: CGRect(x: 20, y: 88, width: 170, height: 18)),
+            ImageOCRLine(text: "Label:", bounds: CGRect(x: 20, y: 120, width: 60, height: 18)),
+            ImageOCRLine(text: "Value line", bounds: CGRect(x: 20, y: 142, width: 120, height: 18))
+        ]
+        let grouped = ImageTranslator.groupOcrLines(syntheticLines)
+        precondition(grouped.count == 5, "Expected 5 grouped blocks, got \(grouped.count)")
+        precondition(grouped[0].sourceText == "First line of paragraph second line continues here" && grouped[0].lineCount == 2)
+        precondition(grouped[1].sourceText == "1. First list item")
+        precondition(grouped[2].sourceText == "2. Second list item")
+        precondition(grouped[3].sourceText == "Label:")
+        precondition(grouped[4].sourceText == "Value line")
+
+        // Background boundary prevents merging across red top banner and blue bottom pane.
+        let bgSplitLines = [
+            ImageOCRLine(text: "Header", bounds: CGRect(x: 10, y: 8, width: 60, height: 16)),
+            ImageOCRLine(text: "Body", bounds: CGRect(x: 10, y: 34, width: 60, height: 16))
+        ]
+        let bgGrouped = ImageTranslator.groupOcrLines(bgSplitLines, source: rawSplit)
+        precondition(bgGrouped.count == 2)
+
+        // 4. Verify batch join & split.
+        let joined = ImageTranslator.joinForBatch(grouped)
+        let splitOk = ImageTranslator.splitBatchResult(joined + "\n", expectedCount: grouped.count)
+        precondition(splitOk?.count == grouped.count)
+        precondition(ImageTranslator.splitBatchResult("only one line", expectedCount: grouped.count) == nil)
+
+        // 5. End-to-end Coons-patch inpainting & CoreText redrawing on light + dark accent button + striped background.
+        let uiCard = makeCompositeTestCard(width: 480, height: 220)
+        var cardBlocks = [
+            ImageTextBlock(
+                bounds: CGRect(x: 24, y: 20, width: 220, height: 28),
+                sourceText: "Welcome Back",
+                translatedText: "欢迎回来",
+                avgLineHeight: 26,
+                lineCount: 1,
+                centered: false
+            ),
+            ImageTextBlock(
+                bounds: CGRect(x: 190, y: 92, width: 100, height: 24),
+                sourceText: "Continue",
+                translatedText: "继续",
+                avgLineHeight: 22,
+                lineCount: 1,
+                centered: true
+            ),
+            ImageTextBlock(
+                bounds: CGRect(x: 24, y: 158, width: 320, height: 26),
+                sourceText: "Striped background text",
+                translatedText: "条纹背景上的译文",
+                avgLineHeight: 24,
+                lineCount: 1,
+                centered: false
+            )
+        ]
+        let rendered = try ImageTranslator.renderTranslatedImage(source: uiCard, blocks: cardBlocks)
+        precondition(rendered.width == 480 && rendered.height == 220)
+        // Verify accent button area retains blue pixels around the re-rendered centered text.
+        let rawRendered = try RawRGBAImage(cgImage: rendered)
+        let btnCorner = rawRendered.readPixel(x: 166, y: 104)
+        precondition(btnCorner.b > 200 && btnCorner.r < 60, "Button blue background should stay intact, got \(btnCorner)")
+        // Verify original text box was modified (inpainted & redrawn).
+        let rawOrig = try RawRGBAImage(cgImage: uiCard)
+        var diffCount = 0
+        for y in 20..<48 {
+            for x in 24..<244 {
+                if ImageTranslator.colorDistSq(rawOrig.readPixel(x: x, y: y), rawRendered.readPixel(x: x, y: y)) > 300 {
+                    diffCount += 1
+                }
+            }
+        }
+        precondition(diffCount > 50, "Expected translated text region to be inpainted and redrawn")
+        cardBlocks.removeAll()
+    }
+
+    @MainActor
+    static func solidColorImage(width: Int, height: Int, color: NSColor) -> CGImage {
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
+            color.setFill()
+            bounds.fill()
+            return true
+        }
+        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    }
+
+    @MainActor
+    static func makeTopRedBottomBlueImage(width: Int, height: Int) -> CGImage {
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
+            NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height * 0.5).fill()
+            NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1).setFill()
+            NSRect(x: 0, y: bounds.height * 0.5, width: bounds.width, height: bounds.height * 0.5).fill()
+            return true
+        }
+        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+    }
+
+    @MainActor
+    static func makeCompositeTestCard(width: Int, height: Int) -> CGImage {
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
+            NSColor.white.setFill()
+            bounds.fill()
+            ("Welcome Back" as NSString).draw(at: NSPoint(x: 24, y: 20), withAttributes: [
+                .font: NSFont.boldSystemFont(ofSize: 22),
+                .foregroundColor: NSColor(srgbRed: 0.1, green: 0.1, blue: 0.12, alpha: 1)
+            ])
+            NSColor(srgbRed: 0, green: 0.48, blue: 1, alpha: 1).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 160, y: 84, width: 160, height: 40), xRadius: 8, yRadius: 8).fill()
+            ("Continue" as NSString).draw(at: NSPoint(x: 196, y: 92), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 18, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ])
+            // Vertical striped band at bottom
+            for x in stride(from: 0, to: Int(bounds.width), by: 8) {
+                let c = (x / 8).isMultiple(of: 2)
+                    ? NSColor(srgbRed: 0.90, green: 0.92, blue: 0.96, alpha: 1)
+                    : NSColor(srgbRed: 0.72, green: 0.78, blue: 0.88, alpha: 1)
+                c.setFill()
+                NSRect(x: x, y: 144, width: 8, height: 64).fill()
+            }
+            ("Striped background text" as NSString).draw(at: NSPoint(x: 24, y: 158), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 20),
+                .foregroundColor: NSColor.black
+            ])
+            return true
+        }
+        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
     }
 
     static func testUpdateCheckerV2() async throws {
