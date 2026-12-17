@@ -156,8 +156,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    luqri::CleanupUpdateArtifactsOnStartup();
-
-    luqri::ResidentApp resident(settingsEvent.Get(), openSettings, notifyUpdated);
+    luqri::ResidentApp resident(settingsEvent.Get(), openSettings);
     return resident.Run();
 }

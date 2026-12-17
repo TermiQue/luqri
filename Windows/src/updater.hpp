@@ -4,12 +4,23 @@
 #include "crypto_http.hpp"
 #include "json.hpp"
 
+#include <compare>
+
 namespace luqri {
 
+inline constexpr const char* kRepositoryUrl =
+    "https://github.com/TermiQue/luqri";
 inline constexpr const char* kDefaultLatestJsonUrl =
     "https://github.com/TermiQue/luqri/releases/latest/download/latest.json";
 inline constexpr const char* kDefaultReleasePageUrl =
     "https://github.com/TermiQue/luqri/releases/latest";
+
+inline constexpr int kSupportedManifestSchemaVersion = 2;
+inline constexpr size_t kMaxManifestBytes = 256 * 1024;
+
+inline constexpr const char* kMacOsArm64Package = "Luqri-macOS-arm64.dmg";
+inline constexpr const char* kWindowsX64Package = "Luqri-Setup-Windows-x64.exe";
+inline constexpr const char* kWindowsArm64Package = "Luqri-Setup-Windows-arm64.exe";
 
 enum class UpdatePhase : int {
     Idle = 0,
@@ -18,90 +29,157 @@ enum class UpdatePhase : int {
     Available = 3,
     Downloading = 4,
     Verifying = 5,
-    ReadyToApply = 6,
-    Applying = 7,
+    Applying = 6,
+    Updated = 7,
     Failed = 8
 };
 
-struct UpdateAsset {
-    std::string url;
-    std::string sha256; // 64 lowercase hex chars
-    uint64_t size = 0;  // 0 = unspecified
+struct ReleaseVersion {
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    uint32_t patch = 0;
+
+    auto operator<=>(const ReleaseVersion&) const noexcept = default;
+    bool operator==(const ReleaseVersion&) const noexcept = default;
+
+    [[nodiscard]] std::string ToString() const {
+        return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+    }
+
+    // Strict `major.minor.patch`: decimal non-negative integers, no leading zeros except `0`,
+    // no `v` prefix, no whitespace, no prerelease or build metadata.
+    [[nodiscard]] static std::optional<ReleaseVersion> Parse(std::string_view raw) noexcept;
+};
+
+struct ManifestPackageEntry {
+    uint64_t size = 0;
+    std::string sha256; // exact 64 lowercase hex characters
 };
 
 struct UpdateManifest {
-    int schemaVersion = 1;
+    int schemaVersion = kSupportedManifestSchemaVersion;
+    ReleaseVersion version{};
+    std::unordered_map<std::string, ManifestPackageEntry> packages;
+};
+
+struct UpdatePackageTarget {
     std::string version;
-    std::string tag;
-    std::string publishedAt;
+    std::string filename;
+    uint64_t size = 0;
+    std::string sha256;
+    std::string downloadUrl;
     std::string releaseUrl;
-    std::string notes;
-    std::string minSupportedVersion;
-    UpdateAsset asset;
-    bool requiresManualUpgrade = false;
+
+    bool operator==(const UpdatePackageTarget&) const noexcept = default;
+
+    [[nodiscard]] JsonValue ToJson() const;
+    static std::optional<UpdatePackageTarget> FromJson(const JsonValue& j);
 };
 
 struct UpdateCheckResult {
     bool hasUpdate = false;
-    UpdateManifest manifest;
+    std::optional<UpdatePackageTarget> target;
 };
 
 struct StagedUpdate {
-    std::string version;
-    AppEdition edition = AppEdition::Portable;
-    std::filesystem::path primaryPath;      // Extracted Luqri.exe (Portable) or Luqri-Setup-*.exe (Installed)
-    std::filesystem::path licensePath;      // Optional extracted Lucide-LICENSE.txt (Portable)
-    std::filesystem::path stagingDirectory; // Temp staging directory for cleanup
+    UpdatePackageTarget target;
+    std::filesystem::path installerPath;
+    std::filesystem::path stagingDirectory;
 };
 
 struct UpdateStatusSnapshot {
     UpdatePhase phase = UpdatePhase::Idle;
-    std::string latestVersion;
-    std::string releaseUrl;
-    std::string notes;
-    int progressPercent = -1; // -1 = indeterminate, 0..100 = percentage
-    bool manualUpgradeRequired = false;
+    std::optional<UpdatePackageTarget> target;
+    uint64_t downloadedBytes = 0;
+    uint64_t totalBytes = 0;
+    std::string updatedFromVersion;
     std::string error;
+
+    [[nodiscard]] std::string LatestVersion() const {
+        return target ? target->version : std::string{};
+    }
+    [[nodiscard]] bool HasActiveNotice() const noexcept {
+        return phase == UpdatePhase::Available ||
+               phase == UpdatePhase::Downloading ||
+               phase == UpdatePhase::Verifying ||
+               phase == UpdatePhase::Applying;
+    }
+    [[nodiscard]] bool IsBusy() const noexcept {
+        return phase == UpdatePhase::Checking ||
+               phase == UpdatePhase::Downloading ||
+               phase == UpdatePhase::Verifying ||
+               phase == UpdatePhase::Applying;
+    }
+    [[nodiscard]] int ProgressPercent() const noexcept {
+        if (totalBytes == 0) return -1;
+        uint64_t clamped = std::min(downloadedBytes, totalBytes);
+        return static_cast<int>((clamped * 100ULL) / totalBytes);
+    }
+    [[nodiscard]] std::string ResolvedReleaseUrl() const {
+        if (target && !target->releaseUrl.empty()) {
+            return target->releaseUrl;
+        }
+        return kDefaultReleasePageUrl;
+    }
 
     [[nodiscard]] JsonValue ToJson() const;
     static UpdateStatusSnapshot FromJson(const JsonValue& j);
 };
 
 [[nodiscard]] const char* CurrentArchKey() noexcept;
-[[nodiscard]] const char* EditionManifestKey(AppEdition edition) noexcept;
-[[nodiscard]] const wchar_t* EditionDisplayTitle(AppEdition edition) noexcept;
-
-// Semantic Version 2.0.0 comparison (< 0 if a < b, 0 if equal, > 0 if a > b).
-[[nodiscard]] int CompareVersionStrings(std::string_view a, std::string_view b) noexcept;
-
+[[nodiscard]] const char* CurrentPackageFilename() noexcept;
+[[nodiscard]] bool IsValidSha256Lower(std::string_view value) noexcept;
+[[nodiscard]] bool IsAllowedUpdateUrl(std::string_view url, bool allowLoopbackHttp) noexcept;
+[[nodiscard]] bool HasDebugUpdateUrlOverride() noexcept;
 [[nodiscard]] std::string ResolveManifestUrl(bool* outAllowLoopbackHttp = nullptr);
+[[nodiscard]] std::string ReleaseTagUrl(std::string_view version);
+[[nodiscard]] std::string PackageDownloadUrl(std::string_view version,
+                                             std::string_view filename,
+                                             std::string_view repositoryBaseOverride = {});
+[[nodiscard]] std::wstring FormatByteCount(uint64_t bytes);
 
-[[nodiscard]] UpdateManifest ParseLatestManifest(const JsonValue& root,
-                                                 AppEdition edition,
-                                                 std::string_view currentVersion,
-                                                 bool allowLoopbackHttp = false);
+// Strictly validates UTF-8 without BOM, schemaVersion == 2, exact fields, and no duplicate keys.
+[[nodiscard]] UpdateManifest ParseLatestManifestBytes(std::span<const uint8_t> bytes);
+
+[[nodiscard]] UpdateCheckResult EvaluateManifestUpdate(const UpdateManifest& manifest,
+                                                       std::string_view currentVersion,
+                                                       const char* packageFilename,
+                                                       std::string_view repositoryBaseOverride = {},
+                                                       bool allowLoopbackHttp = false);
 
 [[nodiscard]] UpdateCheckResult FetchLatestManifest(const HttpClient& http,
-                                                    AppEdition edition,
                                                     const CancellationToken& token = {});
 
-[[nodiscard]] std::optional<std::vector<uint8_t>> TryExtractFileFromZip(
-    std::span<const uint8_t> zipBytes,
-    std::string_view fileNameCaseInsensitive,
-    size_t maxUncompressedBytes = 96 * 1024 * 1024);
-
-[[nodiscard]] StagedUpdate DownloadAndStageUpdate(
+// Streams the pinned installer package to a temporary `.part` file, verifies exact size,
+// SHA-256 digest, and PE header, then promotes it into a staging directory.
+// Cleans up temporary files automatically on cancellation or failure.
+[[nodiscard]] StagedUpdate DownloadAndVerifyInstaller(
     const HttpClient& http,
-    const UpdateManifest& manifest,
-    AppEdition edition,
-    const std::function<void(UpdatePhase phase, int percent)>& onProgress = nullptr,
-    const CancellationToken& token = {});
+    const UpdatePackageTarget& target,
+    const std::function<void(uint64_t downloaded, uint64_t total)>& onProgress = nullptr,
+    const std::function<void()>& onVerifying = nullptr,
+    const CancellationToken& token = {},
+    const std::filesystem::path& updatesDirOverride = {});
 
-// Performs atomic in-place PE swap + relaunch (Portable) or launches silent Inno Setup upgrade (Installed).
-// Throws AppError on failure; on success, the caller must exit the current process immediately.
-void ApplyStagedUpdateAndLaunch(const StagedUpdate& staged, bool notifyUpdatedAfterRestart);
+// Re-verifies the staged installer, records pending_update.json, and launches Setup.
+// Throws AppError on failure (after clearing pending_update.json and staging dir).
+// On success, the caller must exit the current process immediately.
+void LaunchVerifiedInstaller(const StagedUpdate& staged);
 
-// Deletes leftover Luqri.exe.old / .new and obsolete cached update files on process startup.
-void CleanupUpdateArtifactsOnStartup() noexcept;
+// Pending-update record persistence for post-restart version verification.
+void RecordPendingUpdate(std::string_view fromVersion,
+                         std::string_view targetVersion,
+                         int64_t nowUnix = NowUnixSeconds(),
+                         const std::filesystem::path& dataDirOverride = {});
+void ClearPendingUpdate(const std::filesystem::path& dataDirOverride = {}) noexcept;
+
+// Cleans up leftover temporary update artifacts and checks whether the running version
+// matches a verified completed upgrade.
+[[nodiscard]] UpdateStatusSnapshot EvaluateStartupUpdateStatus(
+    std::string_view currentVersion = LUQRI_VERSION_STR,
+    int64_t nowUnix = NowUnixSeconds(),
+    const std::filesystem::path& dataDirOverride = {}) noexcept;
+
+void CleanupUpdateDirectory(const std::filesystem::path& updatesDirOverride = {}) noexcept;
 
 } // namespace luqri

@@ -13,7 +13,7 @@ namespace luqri {
 
 class ResidentApp {
 public:
-    ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch = false);
+    ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch);
     ~ResidentApp();
 
     ResidentApp(const ResidentApp&) = delete;
@@ -79,14 +79,17 @@ private:
     void CancelAllCloudRequests();
     void TriggerBackgroundVolcOcrSync();
 
-    // Update check & manual hot-update lifecycle
+    // Auto-update lifecycle (v2 manifest; installed edition only)
+    void ScheduleUpdateChecks(bool includeInitial) noexcept;
     void BroadcastUpdateStatus() noexcept;
     void StartUpdateCheck(bool manual);
     void OnUpdateCheckCompleted(const UpdateCheckPayload& payload);
-    void StartDownloadAndStage();
-    void OnUpdateStageProgress(UpdatePhase phase, int percent);
+    void StartDownloadAndVerify();
+    void CancelUpdateDownload() noexcept;
+    void OnUpdateDownloadProgress(uint64_t downloaded, uint64_t total);
+    void OnUpdateVerifying();
     void OnUpdateStaged(UpdateStagePayload payload);
-    void ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart);
+    void ExecuteVerifiedUpdate();
 
     void OnWorkerStarted() noexcept;
     void OnWorkerFinished() noexcept;
@@ -97,7 +100,6 @@ private:
     HANDLE settingsEvent_ = nullptr;
     HANDLE settingsWaitHandle_ = nullptr;
     bool openSettingsOnLaunch_ = false;
-    bool notifyUpdatedOnLaunch_ = false;
 
     Preferences preferences_;
     CloudServices cloudServices_;
@@ -124,12 +126,13 @@ private:
     std::atomic<bool> volcAuditRunning_{false};
     CancellationSource shutdownCancel_;
 
-    // Update manager state (owned by UI thread except atomic guard)
+    // Update manager state (owned by UI thread except atomic guard & cancel source)
     std::atomic<bool> updateWorkerRunning_{false};
+    std::mutex updateCancelMutex_;
+    std::shared_ptr<CancellationSource> activeUpdateCancel_;
     UpdateStatusSnapshot updateStatus_;
-    std::optional<UpdateManifest> latestManifest_;
     std::optional<StagedUpdate> stagedUpdate_;
-    bool applyingHotUpdate_ = false;
+    bool applyingUpdate_ = false;
     bool handingOverToNewExe_ = false;
 
     std::wstring startupExePath_;

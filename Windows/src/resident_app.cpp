@@ -20,7 +20,9 @@ constexpr UINT WM_APP_FRONTEND_IPC      = WM_APP + 83;
 constexpr UINT WM_APP_FRONTEND_CLOSED   = WM_APP + 84;
 constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 85;
 constexpr UINT WM_APP_UPDATE_PROGRESS   = WM_APP + 86;
-constexpr UINT WM_APP_UPDATE_STAGED     = WM_APP + 87;
+constexpr UINT WM_APP_UPDATE_VERIFYING  = WM_APP + 87;
+constexpr UINT WM_APP_UPDATE_STAGED     = WM_APP + 88;
+constexpr UINT WM_APP_UPDATE_CANCELLED  = WM_APP + 89;
 
 constexpr UINT kTrayIconId = 1;
 
@@ -35,6 +37,7 @@ constexpr UINT kMenuIdRecognize           = 102;
 constexpr UINT kMenuIdScreenshotTranslate = 103;
 constexpr UINT kMenuIdSettings            = 201;
 constexpr UINT kMenuIdQuit                = 202;
+constexpr UINT kMenuIdUpdate              = 203;
 constexpr int  kAboutSectionIndex         = 6;
 
 void EnableNativeDarkMenus() noexcept {
@@ -52,16 +55,16 @@ void EnableNativeDarkMenus() noexcept {
 
 } // namespace
 
-ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch, bool notifyUpdatedOnLaunch)
+ResidentApp::ResidentApp(HANDLE settingsEvent, bool openSettingsOnLaunch)
     : settingsEvent_(settingsEvent),
       openSettingsOnLaunch_(openSettingsOnLaunch),
-      notifyUpdatedOnLaunch_(notifyUpdatedOnLaunch),
       preferences_(Preferences::Load()),
       startupExePath_(ExecutablePath().wstring()) {
     StatFileSignature(startupExePath_, startupExeWriteTime_, startupExeSize_);
 }
 
 ResidentApp::~ResidentApp() {
+    CancelUpdateDownload();
     shutdownCancel_.Cancel();
     CancelAllCloudRequests();
     CancelActiveSelection();
@@ -277,6 +280,33 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     settingsItem.accentIcon = false;
     items.push_back(std::move(settingsItem));
 
+    if (!IsPortableEdition() && updateStatus_.HasActiveNotice() && updateStatus_.target.has_value()) {
+        std::wstring ver = ToWide(updateStatus_.target->version);
+        PopupMenuItem updateItem;
+        updateItem.id = static_cast<int>(kMenuIdUpdate);
+        updateItem.iconResId = IDR_SVG_CIRCLE_ARROW_UP;
+        updateItem.accentIcon = true;
+        switch (updateStatus_.phase) {
+            case UpdatePhase::Available:
+                updateItem.title = L"发现新版本 v" + ver;
+                break;
+            case UpdatePhase::Downloading:
+                updateItem.title = L"正在下载更新 v" + ver + L"…";
+                break;
+            case UpdatePhase::Verifying:
+                updateItem.title = L"正在校验更新 v" + ver + L"…";
+                break;
+            case UpdatePhase::Applying:
+                updateItem.title = L"正在安装更新 v" + ver + L"…";
+                break;
+            default:
+                break;
+        }
+        if (!updateItem.title.empty()) {
+            items.push_back(std::move(updateItem));
+        }
+    }
+
     PopupMenuItem quitItem;
     quitItem.id = static_cast<int>(kMenuIdQuit);
     quitItem.title = L"退出 Luqri";
@@ -311,6 +341,9 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
                     break;
                 case kMenuIdSettings:
                     OpenSettings();
+                    break;
+                case kMenuIdUpdate:
+                    OpenSettings(kAboutSectionIndex);
                     break;
                 case kMenuIdQuit:
                     CloseFrontendSession(true);
@@ -356,18 +389,14 @@ int ResidentApp::Run() {
         SetTimer(hwnd_, kTimerPrewarmFrontend, 250, nullptr);
     }
 
-    // Schedule initial (8s, or 500ms when LUQRI_UPDATE_URL override is active) and periodic (6h) automatic update checks
-    wchar_t customUpdBuf[8]{};
-    UINT initCheckDelayMs = (GetEnvironmentVariableW(L"LUQRI_UPDATE_URL", customUpdBuf, 8) > 0)
-                                ? 500u
-                                : (8u * 1000u);
-    SetTimer(hwnd_, kTimerInitUpdateCheck, initCheckDelayMs, nullptr);
-    SetTimer(hwnd_, kTimerPeriodicUpdateCheck, 6 * 3600 * 1000, nullptr);
-
-    if (notifyUpdatedOnLaunch_) {
-        std::wstring info = L"已热更新至 Luqri v" LUQRI_VERSION_WSTR L"。";
+    // Clean up stale update artifacts and verify whether a pending update completed.
+    updateStatus_ = EvaluateStartupUpdateStatus();
+    if (updateStatus_.phase == UpdatePhase::Updated) {
+        std::wstring info = L"已更新至 Luqri v" LUQRI_VERSION_WSTR L"。";
         ShowTrayBalloon(L"Luqri 更新完成", info.c_str(), NIIF_INFO);
     }
+
+    ScheduleUpdateChecks(true);
 
     if (openSettingsOnLaunch_) {
         PostMessageW(hwnd_, WM_APP_SHOW_SETTINGS, 0, 0);
@@ -403,7 +432,7 @@ void ResidentApp::OnShortcutTriggered(Command cmd, std::optional<DWORD> preCopyC
 }
 
 bool ResidentApp::HandoverIfExecutableReplaced(bool openSettingsAfterRestart) noexcept {
-    if (applyingHotUpdate_ || handingOverToNewExe_) return handingOverToNewExe_;
+    if (applyingUpdate_ || handingOverToNewExe_) return handingOverToNewExe_;
     if (startupExePath_.empty()) return false;
 
     uint64_t diskWt = 0;
@@ -574,7 +603,7 @@ void ResidentApp::OpenSettings(std::optional<int> jumpSection) {
 }
 
 void ResidentApp::PrewarmFrontendIfStandardMode() {
-    if (applyingHotUpdate_) return;
+    if (applyingUpdate_) return;
     ReloadPreferencesPreservingBindings();
     if (preferences_.lightweightMode) return;
 
@@ -810,7 +839,11 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
         }
 
         case WindowAction::PreferencesUpdated: {
+            bool prevAutoCheck = preferences_.autoCheckUpdates;
             ReloadPreferencesPreservingBindings();
+            if (prevAutoCheck != preferences_.autoCheckUpdates) {
+                ScheduleUpdateChecks(false);
+            }
             if (!preferences_.lightweightMode) {
                 PrewarmFrontendIfStandardMode();
             }
@@ -822,12 +855,15 @@ void ResidentApp::OnFrontendMessageOnUiThread(const std::shared_ptr<WindowSessio
             break;
 
         case WindowAction::ApplyUpdate:
-            if (latestManifest_.has_value() &&
-                CompareVersionStrings(latestManifest_->version, LUQRI_VERSION_STR) > 0) {
-                StartDownloadAndStage();
+            if (updateStatus_.target.has_value()) {
+                StartDownloadAndVerify();
             } else {
                 StartUpdateCheck(true);
             }
+            break;
+
+        case WindowAction::CancelUpdate:
+            CancelUpdateDownload();
             break;
 
         case WindowAction::Quit:
@@ -992,6 +1028,20 @@ void ResidentApp::TriggerBackgroundVolcOcrSync() {
     }).detach();
 }
 
+void ResidentApp::ScheduleUpdateChecks(bool includeInitial) noexcept {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    KillTimer(hwnd_, kTimerInitUpdateCheck);
+    KillTimer(hwnd_, kTimerPeriodicUpdateCheck);
+    if (IsPortableEdition() || !preferences_.autoCheckUpdates) {
+        return;
+    }
+    if (includeInitial) {
+        UINT initCheckDelayMs = HasDebugUpdateUrlOverride() ? 500u : (8u * 1000u);
+        SetTimer(hwnd_, kTimerInitUpdateCheck, initCheckDelayMs, nullptr);
+    }
+    SetTimer(hwnd_, kTimerPeriodicUpdateCheck, 6 * 3600 * 1000, nullptr);
+}
+
 void ResidentApp::BroadcastUpdateStatus() noexcept {
     if (!frontendSession_ || frontendSession_->IsClosed()) return;
     WindowMessage msg;
@@ -1001,26 +1051,32 @@ void ResidentApp::BroadcastUpdateStatus() noexcept {
 }
 
 void ResidentApp::StartUpdateCheck(bool manual) {
-    if (applyingHotUpdate_) return;
+    if (applyingUpdate_ || IsPortableEdition()) return;
     ReloadPreferencesPreservingBindings();
     if (!manual && !preferences_.autoCheckUpdates) return;
+    if (!manual && updateStatus_.IsBusy()) return;
 
     bool expected = false;
     if (!updateWorkerRunning_.compare_exchange_strong(expected, true)) return;
 
+    auto cancelSrc = std::make_shared<CancellationSource>();
+    {
+        std::lock_guard lock(updateCancelMutex_);
+        activeUpdateCancel_ = cancelSrc;
+    }
+
     if (manual || updateStatus_.phase == UpdatePhase::Idle || updateStatus_.phase == UpdatePhase::UpToDate) {
         updateStatus_.phase = UpdatePhase::Checking;
-        updateStatus_.progressPercent = -1;
+        updateStatus_.downloadedBytes = 0;
         updateStatus_.error.clear();
         BroadcastUpdateStatus();
     }
 
     HWND hostHwnd = hwnd_;
-    AppEdition edition = DetectAppEdition();
-    CancellationToken token = shutdownCancel_.Token();
+    CancellationToken token = cancelSrc->Token();
 
     OnWorkerStarted();
-    std::thread([this, hostHwnd, manual, edition, token]() {
+    std::thread([this, hostHwnd, manual, token]() {
         struct Guard {
             ResidentApp* app;
             ~Guard() { app->OnWorkerFinished(); }
@@ -1030,7 +1086,7 @@ void ResidentApp::StartUpdateCheck(bool manual) {
         out->manual = manual;
         try {
             HttpClient http;
-            out->result = FetchLatestManifest(http, edition, token);
+            out->result = FetchLatestManifest(http, token);
         } catch (const OperationCancelledError&) {
             updateWorkerRunning_.store(false, std::memory_order_release);
             delete out;
@@ -1048,12 +1104,12 @@ void ResidentApp::StartUpdateCheck(bool manual) {
 }
 
 void ResidentApp::OnUpdateCheckCompleted(const UpdateCheckPayload& payload) {
-    if (applyingHotUpdate_) return;
+    if (applyingUpdate_) return;
 
     if (!payload.error.empty() || !payload.result.has_value()) {
         if (payload.manual) {
             updateStatus_.phase = UpdatePhase::Failed;
-            updateStatus_.progressPercent = -1;
+            updateStatus_.downloadedBytes = 0;
             updateStatus_.error = payload.error.empty() ? "检查更新失败，请稍后重试。" : payload.error;
             BroadcastUpdateStatus();
         } else if (updateStatus_.phase == UpdatePhase::Checking) {
@@ -1065,57 +1121,44 @@ void ResidentApp::OnUpdateCheckCompleted(const UpdateCheckPayload& payload) {
     }
 
     const UpdateCheckResult& res = *payload.result;
-    latestManifest_ = res.manifest;
-
-    if (!res.hasUpdate) {
+    if (!res.hasUpdate || !res.target.has_value()) {
         stagedUpdate_.reset();
+        if (!payload.manual && updateStatus_.phase == UpdatePhase::Updated) {
+            // Preserve post-restart verified update confirmation until user manually checks.
+            return;
+        }
         updateStatus_.phase = UpdatePhase::UpToDate;
-        updateStatus_.latestVersion = LUQRI_VERSION_STR;
-        updateStatus_.releaseUrl = res.manifest.releaseUrl;
-        updateStatus_.notes.clear();
-        updateStatus_.progressPercent = -1;
-        updateStatus_.manualUpgradeRequired = false;
+        updateStatus_.target.reset();
+        updateStatus_.downloadedBytes = 0;
+        updateStatus_.totalBytes = 0;
+        updateStatus_.updatedFromVersion.clear();
         updateStatus_.error.clear();
         BroadcastUpdateStatus();
         return;
     }
 
-    bool alreadyStaged = stagedUpdate_.has_value() &&
-                         stagedUpdate_->version == res.manifest.version &&
-                         GetFileAttributesW(stagedUpdate_->primaryPath.c_str()) != INVALID_FILE_ATTRIBUTES;
-    if (!alreadyStaged) {
+    const UpdatePackageTarget& target = *res.target;
+    if (stagedUpdate_.has_value() && stagedUpdate_->target != target) {
         stagedUpdate_.reset();
     }
 
-    updateStatus_.phase = alreadyStaged ? UpdatePhase::ReadyToApply : UpdatePhase::Available;
-    updateStatus_.latestVersion = res.manifest.version;
-    updateStatus_.releaseUrl = res.manifest.releaseUrl;
-    updateStatus_.notes = res.manifest.notes;
-    updateStatus_.progressPercent = alreadyStaged ? 100 : -1;
-    updateStatus_.manualUpgradeRequired = res.manifest.requiresManualUpgrade;
+    updateStatus_.phase = UpdatePhase::Available;
+    updateStatus_.target = target;
+    updateStatus_.downloadedBytes = 0;
+    updateStatus_.totalBytes = target.size;
+    updateStatus_.updatedFromVersion.clear();
     updateStatus_.error.clear();
     BroadcastUpdateStatus();
 }
 
-void ResidentApp::StartDownloadAndStage() {
-    if (applyingHotUpdate_ || !latestManifest_.has_value()) return;
+void ResidentApp::StartDownloadAndVerify() {
+    if (applyingUpdate_ || IsPortableEdition() || !updateStatus_.target.has_value()) return;
 
-    if (latestManifest_->requiresManualUpgrade) {
-        std::wstring url = ToWide(latestManifest_->releaseUrl.empty()
-                                      ? kDefaultReleasePageUrl
-                                      : latestManifest_->releaseUrl);
-        ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
-    }
-
+    const UpdatePackageTarget pinnedTarget = *updateStatus_.target;
     if (stagedUpdate_.has_value() &&
-        stagedUpdate_->version == latestManifest_->version &&
-        GetFileAttributesW(stagedUpdate_->primaryPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        updateStatus_.phase = UpdatePhase::ReadyToApply;
-        updateStatus_.progressPercent = 100;
-        updateStatus_.error.clear();
-        BroadcastUpdateStatus();
-        ExecuteHotUpdateNow(true);
+        stagedUpdate_->target == pinnedTarget &&
+        GetFileAttributesW(stagedUpdate_->installerPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ExecuteVerifiedUpdate();
         return;
     }
 
@@ -1124,18 +1167,24 @@ void ResidentApp::StartDownloadAndStage() {
         return;
     }
 
+    auto cancelSrc = std::make_shared<CancellationSource>();
+    {
+        std::lock_guard lock(updateCancelMutex_);
+        activeUpdateCancel_ = cancelSrc;
+    }
+
     updateStatus_.phase = UpdatePhase::Downloading;
-    updateStatus_.progressPercent = 0;
+    updateStatus_.target = pinnedTarget;
+    updateStatus_.downloadedBytes = 0;
+    updateStatus_.totalBytes = pinnedTarget.size;
     updateStatus_.error.clear();
     BroadcastUpdateStatus();
 
     HWND hostHwnd = hwnd_;
-    UpdateManifest manifestCopy = *latestManifest_;
-    AppEdition edition = DetectAppEdition();
-    CancellationToken token = shutdownCancel_.Token();
+    CancellationToken token = cancelSrc->Token();
 
     OnWorkerStarted();
-    std::thread([this, hostHwnd, manifestCopy = std::move(manifestCopy), edition, token]() {
+    std::thread([this, hostHwnd, pinnedTarget, token]() {
         struct Guard {
             ResidentApp* app;
             ~Guard() { app->OnWorkerFinished(); }
@@ -1144,20 +1193,27 @@ void ResidentApp::StartDownloadAndStage() {
         auto* out = new UpdateStagePayload();
         try {
             HttpClient http;
-            out->staged = DownloadAndStageUpdate(
+            out->staged = DownloadAndVerifyInstaller(
                 http,
-                manifestCopy,
-                edition,
-                [hostHwnd](UpdatePhase phase, int pct) {
+                pinnedTarget,
+                [hostHwnd](uint64_t downloaded, uint64_t total) {
                     if (IsWindow(hostHwnd)) {
                         PostMessageW(hostHwnd, WM_APP_UPDATE_PROGRESS,
-                                     static_cast<WPARAM>(phase), static_cast<LPARAM>(pct));
+                                     static_cast<WPARAM>(downloaded), static_cast<LPARAM>(total));
+                    }
+                },
+                [hostHwnd]() {
+                    if (IsWindow(hostHwnd)) {
+                        PostMessageW(hostHwnd, WM_APP_UPDATE_VERIFYING, 0, 0);
                     }
                 },
                 token);
         } catch (const OperationCancelledError&) {
             updateWorkerRunning_.store(false, std::memory_order_release);
             delete out;
+            if (!shutdownCancel_.IsCancelled() && IsWindow(hostHwnd)) {
+                PostMessageW(hostHwnd, WM_APP_UPDATE_CANCELLED, 0, 0);
+            }
             return;
         } catch (const std::exception& ex) {
             out->error = ex.what();
@@ -1171,39 +1227,51 @@ void ResidentApp::StartDownloadAndStage() {
     }).detach();
 }
 
-void ResidentApp::OnUpdateStageProgress(UpdatePhase phase, int percent) {
-    if (applyingHotUpdate_) return;
-    if (updateStatus_.phase != UpdatePhase::Downloading &&
-        updateStatus_.phase != UpdatePhase::Verifying) {
-        return;
+void ResidentApp::CancelUpdateDownload() noexcept {
+    std::shared_ptr<CancellationSource> target;
+    {
+        std::lock_guard lock(updateCancelMutex_);
+        target = std::move(activeUpdateCancel_);
     }
-    updateStatus_.phase = phase;
-    updateStatus_.progressPercent = percent;
+    if (target) {
+        target->Cancel();
+    }
+}
+
+void ResidentApp::OnUpdateDownloadProgress(uint64_t downloaded, uint64_t total) {
+    if (applyingUpdate_ || updateStatus_.phase != UpdatePhase::Downloading) return;
+    updateStatus_.downloadedBytes = downloaded;
+    if (total > 0) updateStatus_.totalBytes = total;
+    BroadcastUpdateStatus();
+}
+
+void ResidentApp::OnUpdateVerifying() {
+    if (applyingUpdate_ || updateStatus_.phase != UpdatePhase::Downloading) return;
+    updateStatus_.phase = UpdatePhase::Verifying;
+    updateStatus_.downloadedBytes = updateStatus_.totalBytes;
     BroadcastUpdateStatus();
 }
 
 void ResidentApp::OnUpdateStaged(UpdateStagePayload payload) {
-    if (applyingHotUpdate_) return;
+    if (applyingUpdate_) return;
 
     if (!payload.error.empty() || !payload.staged.has_value()) {
         updateStatus_.phase = UpdatePhase::Failed;
-        updateStatus_.progressPercent = -1;
-        updateStatus_.error = payload.error.empty() ? "下载或校验更新包失败。" : payload.error;
+        updateStatus_.downloadedBytes = 0;
+        updateStatus_.error = payload.error.empty() ? "下载或校验安装包失败。" : payload.error;
         BroadcastUpdateStatus();
         return;
     }
 
     stagedUpdate_ = std::move(*payload.staged);
-    updateStatus_.phase = UpdatePhase::ReadyToApply;
-    updateStatus_.progressPercent = 100;
+    updateStatus_.downloadedBytes = updateStatus_.totalBytes;
     updateStatus_.error.clear();
-    BroadcastUpdateStatus();
-    ExecuteHotUpdateNow(true);
+    ExecuteVerifiedUpdate();
 }
 
-void ResidentApp::ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart) {
-    if (applyingHotUpdate_ || !stagedUpdate_.has_value()) return;
-    applyingHotUpdate_ = true;
+void ResidentApp::ExecuteVerifiedUpdate() {
+    if (applyingUpdate_ || !stagedUpdate_.has_value()) return;
+    applyingUpdate_ = true;
 
     updateStatus_.phase = UpdatePhase::Applying;
     updateStatus_.error.clear();
@@ -1223,7 +1291,8 @@ void ResidentApp::ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart) {
     }
 
     try {
-        ApplyStagedUpdateAndLaunch(*stagedUpdate_, notifyUpdatedAfterRestart);
+        LaunchVerifiedInstaller(*stagedUpdate_);
+        // Old process exits ONLY after Setup successfully launches.
         RemoveTrayIcon();
         if (hwnd_ && IsWindow(hwnd_)) {
             DestroyWindow(hwnd_);
@@ -1231,13 +1300,12 @@ void ResidentApp::ExecuteHotUpdateNow(bool notifyUpdatedAfterRestart) {
         }
         PostQuitMessage(0);
     } catch (const std::exception& ex) {
-        applyingHotUpdate_ = false;
+        applyingUpdate_ = false;
+        stagedUpdate_.reset();
         updateStatus_.phase = UpdatePhase::Failed;
-        updateStatus_.progressPercent = -1;
+        updateStatus_.downloadedBytes = 0;
         updateStatus_.error = ex.what();
-        if (notifyUpdatedAfterRestart) {
-            OpenSettings(kAboutSectionIndex);
-        }
+        OpenSettings(kAboutSectionIndex);
     }
 }
 
@@ -1317,7 +1385,11 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_APP_UPDATE_PROGRESS:
-            self->OnUpdateStageProgress(static_cast<UpdatePhase>(wParam), static_cast<int>(lParam));
+            self->OnUpdateDownloadProgress(static_cast<uint64_t>(wParam), static_cast<uint64_t>(lParam));
+            return 0;
+
+        case WM_APP_UPDATE_VERIFYING:
+            self->OnUpdateVerifying();
             return 0;
 
         case WM_APP_UPDATE_STAGED: {
@@ -1327,6 +1399,19 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
         }
+
+        case WM_APP_UPDATE_CANCELLED:
+            if (!self->applyingUpdate_ &&
+                (self->updateStatus_.phase == UpdatePhase::Downloading ||
+                 self->updateStatus_.phase == UpdatePhase::Verifying)) {
+                self->updateStatus_.phase = self->updateStatus_.target.has_value()
+                                                ? UpdatePhase::Available
+                                                : UpdatePhase::Idle;
+                self->updateStatus_.downloadedBytes = 0;
+                self->updateStatus_.error.clear();
+                self->BroadcastUpdateStatus();
+            }
+            return 0;
 
         case WM_TIMER:
             if (wParam == kTimerInitOcrAudit) {
@@ -1371,7 +1456,7 @@ LRESULT CALLBACK ResidentApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_NCDESTROY: {
             MSG queued{};
-            while (PeekMessageW(&queued, hwnd, WM_APP_DISPATCH_COMMAND, WM_APP_UPDATE_STAGED, PM_REMOVE)) {
+            while (PeekMessageW(&queued, hwnd, WM_APP_DISPATCH_COMMAND, WM_APP_UPDATE_CANCELLED, PM_REMOVE)) {
                 if (queued.message == WM_APP_DISPATCH_COMMAND) {
                     delete reinterpret_cast<PendingCommandDispatch*>(queued.lParam);
                 } else if (queued.message == WM_APP_FRONTEND_IPC) {

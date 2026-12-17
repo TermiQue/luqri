@@ -446,50 +446,39 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         navY += 37.0f;
     }
 
-    const bool hasSidebarUpgrade =
-        updateStatus_.phase == UpdatePhase::Available ||
-        updateStatus_.phase == UpdatePhase::Downloading ||
-        updateStatus_.phase == UpdatePhase::Verifying ||
-        updateStatus_.phase == UpdatePhase::ReadyToApply ||
-        updateStatus_.phase == UpdatePhase::Applying;
+    const bool isPortable = IsPortableEdition();
+    const bool hasSidebarUpgrade = !isPortable && updateStatus_.HasActiveNotice();
     if (hasSidebarUpgrade) {
         D2D1_RECT_F upgRc = D2D1::RectF(14.0f, H - 44.0f, 44.0f, H - 14.0f);
-        std::wstring verLabel = updateStatus_.latestVersion.empty()
-                                    ? L"新版本"
-                                    : (L"v" + ToWide(updateStatus_.latestVersion));
-        bool upgClickable = (updateStatus_.phase == UpdatePhase::Available ||
-                             updateStatus_.phase == UpdatePhase::ReadyToApply);
+        std::string latestVer = updateStatus_.LatestVersion();
+        std::wstring verLabel = latestVer.empty() ? L"新版本" : (L"v" + ToWide(latestVer));
         std::wstring upgTip;
         if (updateStatus_.phase == UpdatePhase::Downloading) {
-            upgTip = (updateStatus_.progressPercent >= 0)
-                         ? (L"正在下载更新包 " + verLabel + L"… " + std::to_wstring(updateStatus_.progressPercent) + L"%")
-                         : (L"正在下载更新包 " + verLabel + L"…");
+            int pct = updateStatus_.ProgressPercent();
+            upgTip = (pct >= 0)
+                         ? (L"正在下载更新 " + verLabel + L"… " + std::to_wstring(pct) + L"%")
+                         : (L"正在下载更新 " + verLabel + L"…");
         } else if (updateStatus_.phase == UpdatePhase::Verifying) {
-            upgTip = L"正在校验更新包 " + verLabel + L"…";
+            upgTip = L"正在校验更新 " + verLabel + L"…";
         } else if (updateStatus_.phase == UpdatePhase::Applying) {
-            upgTip = L"正在应用热更新并重启…";
-        } else if (updateStatus_.phase == UpdatePhase::ReadyToApply) {
-            upgTip = L"新版本 " + verLabel + L" 已就绪，点击立即热更新";
+            upgTip = L"正在启动安装程序…";
         } else {
-            upgTip = updateStatus_.manualUpgradeRequired
-                         ? (L"发现新版本 " + verLabel + L"，点击前往下载")
-                         : (L"发现新版本 " + verLabel + L"，点击立即热更新");
+            upgTip = L"发现新版本 " + verLabel + L"，点击前往更新";
         }
         auto upgFb = registerHit(ControlKind::SidebarUpgradeBtn, upgRc, false, true,
-                                 upgClickable ? 1 : 0, {}, {}, upgTip);
+                                 1, {}, {}, upgTip);
         if (paint) {
-            D2D1_COLOR_F pillBg = (upgClickable && upgFb.pressed)
+            D2D1_COLOR_F pillBg = upgFb.pressed
                                       ? WithAlpha(palette_.accent, 0.28f)
-                                      : ((upgClickable && upgFb.hovered)
+                                      : (upgFb.hovered
                                              ? WithAlpha(palette_.accent, 0.22f)
                                              : WithAlpha(palette_.accent, 0.14f));
             renderer_.FillRounded(upgRc, 6.0f, pillBg);
             float cx = (upgRc.left + upgRc.right) * 0.5f;
             float cy = (upgRc.top + upgRc.bottom) * 0.5f;
-            float iconAlpha = upgClickable ? 1.0f : 0.65f;
             renderer_.DrawSvg(IDR_SVG_CIRCLE_ARROW_UP,
                               D2D1::RectF(cx - 8.5f, cy - 8.5f, cx + 8.5f, cy + 8.5f),
-                              WithAlpha(palette_.accent, iconAlpha), 1.45f);
+                              palette_.accent, 1.45f);
         }
     }
 
@@ -1326,113 +1315,102 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     drawSectionTitle(Section::About, y, L"关于");
     {
         const UpdatePhase upPhase = updateStatus_.phase;
-        const bool isPrimaryApply = (upPhase == UpdatePhase::Available || upPhase == UpdatePhase::ReadyToApply);
-        const bool actionEnabled = (upPhase == UpdatePhase::Idle ||
-                                    upPhase == UpdatePhase::UpToDate ||
-                                    upPhase == UpdatePhase::Failed ||
-                                    isPrimaryApply);
+        const bool hasTarget = updateStatus_.target.has_value();
+        const std::wstring latestVerW = ToWide(updateStatus_.LatestVersion());
+        const bool showDetailBanner = !isPortable &&
+                                      (upPhase == UpdatePhase::Downloading ||
+                                       upPhase == UpdatePhase::Verifying ||
+                                       upPhase == UpdatePhase::Applying ||
+                                       upPhase == UpdatePhase::Failed);
 
         const float innerMaxW = std::max(200.0f, colW - kCardPadXDip * 2.0f);
-        std::wstring statusHeadline;
-        std::wstring statusNotes;
-        D2D1_COLOR_F statusColor = palette_.muted;
-        bool showProgressBar = false;
+        constexpr float kManualBtnW = 72.0f;
+        constexpr float kRecheckBtnW = 72.0f;
+        constexpr float kBannerBtnGap = 8.0f;
+        const float failedActionsW = (upPhase == UpdatePhase::Failed)
+                                         ? (kManualBtnW + (hasTarget ? (kBannerBtnGap + kRecheckBtnW) : 0.0f) + 12.0f)
+                                         : 0.0f;
 
-        switch (upPhase) {
-            case UpdatePhase::Checking:
-                statusHeadline = L"正在从 GitHub 发布页检查最新版本…";
-                statusColor = palette_.muted;
-                break;
-            case UpdatePhase::UpToDate:
-                statusHeadline = L"当前已是最新版本 (v" LUQRI_VERSION_WSTR L")";
-                statusColor = palette_.muted;
-                break;
-            case UpdatePhase::Available:
-                statusHeadline = updateStatus_.manualUpgradeRequired
-                    ? (L"发现新版本 v" + ToWide(updateStatus_.latestVersion) + L"（需前往发布页手动升级）")
-                    : (L"发现新版本 v" + ToWide(updateStatus_.latestVersion));
-                statusColor = palette_.accent;
-                statusNotes = TrimWide(ToWide(updateStatus_.notes));
-                break;
-            case UpdatePhase::Downloading:
-                if (updateStatus_.progressPercent >= 0) {
-                    statusHeadline = L"正在下载更新包 v" + ToWide(updateStatus_.latestVersion) +
-                                     L"… " + std::to_wstring(updateStatus_.progressPercent) + L"%";
-                } else {
-                    statusHeadline = L"正在下载更新包 v" + ToWide(updateStatus_.latestVersion) + L"…";
-                }
-                statusColor = palette_.accent;
-                showProgressBar = true;
-                break;
-            case UpdatePhase::Verifying:
-                statusHeadline = L"正在校验 SHA-256 完整性并解包…";
-                statusColor = palette_.accent;
-                showProgressBar = true;
-                break;
-            case UpdatePhase::ReadyToApply:
-                statusHeadline = L"新版本 v" + ToWide(updateStatus_.latestVersion) +
-                                 L" 已校验就绪，点击「立即热更新」即可替换并重启";
-                statusColor = palette_.accent;
-                statusNotes = TrimWide(ToWide(updateStatus_.notes));
-                break;
-            case UpdatePhase::Applying:
-                statusHeadline = L"正在应用热更新并重启 Luqri…";
-                statusColor = palette_.accent;
-                break;
-            case UpdatePhase::Failed:
-                statusHeadline = ToWide(updateStatus_.error.empty()
-                                            ? "检查或下载更新失败，请稍后重试。"
-                                            : updateStatus_.error);
-                statusColor = palette_.danger;
-                break;
-            case UpdatePhase::Idle:
-            default:
-                break;
-        }
-
-        float headH = 0.0f;
-        float notesH = 0.0f;
+        std::wstring failedErrorW;
+        float failedErrorH = 0.0f;
         float bannerH = 0.0f;
-        if (!statusHeadline.empty()) {
-            headH = std::max(18.0f, std::ceil(renderer_.MeasureText(
-                statusHeadline, innerMaxW, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, true).height));
-            if (!statusNotes.empty()) {
-                notesH = std::min(68.0f, std::ceil(renderer_.MeasureText(
-                    statusNotes, innerMaxW, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, true).height));
+        if (showDetailBanner) {
+            if (upPhase == UpdatePhase::Failed) {
+                failedErrorW = ToWide(updateStatus_.error.empty()
+                                          ? "更新失败，请重试或前往发布页手动下载。"
+                                          : updateStatus_.error);
+                float errMaxW = std::max(140.0f, innerMaxW - failedActionsW);
+                failedErrorH = std::max(25.0f, std::ceil(renderer_.MeasureText(
+                    failedErrorW, errMaxW, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, true).height));
+                bannerH = 10.0f + failedErrorH + 10.0f;
+            } else {
+                // Title row + 6px gap + 5px progress bar
+                bannerH = 10.0f + 16.0f + 6.0f + 5.0f + 10.0f;
             }
-            bannerH = 10.0f + headH +
-                      (showProgressBar ? 11.0f : 0.0f) +
-                      (notesH > 0.0f ? (5.0f + notesH) : 0.0f) +
-                      10.0f;
         }
 
         const float headerH = 64.0f;
+        const float autoCheckRowH = isPortable ? 0.0f : kRowHeightDip;
         const float footerH = 46.0f;
-        const float totalAboutH = headerH + bannerH + kRowHeightDip + footerH;
+        const float totalAboutH = headerH + bannerH + autoCheckRowH + footerH;
 
         D2D1_RECT_F aboutCard = D2D1::RectF(colLeft, y, colRight, y + totalAboutH);
         drawCardPlate(aboutCard);
 
         const wchar_t* updBtnLabel = L"检查更新";
-        if (upPhase == UpdatePhase::Checking) {
-            updBtnLabel = L"检查中…";
-        } else if (upPhase == UpdatePhase::Downloading) {
-            updBtnLabel = L"下载中…";
-        } else if (upPhase == UpdatePhase::Verifying) {
-            updBtnLabel = L"校验中…";
-        } else if (upPhase == UpdatePhase::Applying) {
-            updBtnLabel = L"重启中…";
-        } else if (isPrimaryApply) {
-            updBtnLabel = updateStatus_.manualUpgradeRequired ? L"前往下载" : L"立即热更新";
-        } else if (upPhase == UpdatePhase::Failed) {
-            updBtnLabel = L"重新检查";
+        ControlKind updBtnKind = ControlKind::CheckUpdateBtn;
+        bool updBtnEnabled = true;
+        bool updBtnPrimary = false;
+        std::wstring updBtnUrl;
+
+        if (isPortable) {
+            updBtnLabel = L"手动下载";
+            updBtnKind = ControlKind::UrlLink;
+            updBtnUrl = ToWide(kDefaultReleasePageUrl);
+        } else {
+            switch (upPhase) {
+                case UpdatePhase::Checking:
+                    updBtnLabel = L"检查更新";
+                    updBtnEnabled = false;
+                    break;
+                case UpdatePhase::Available:
+                    updBtnLabel = L"下载更新";
+                    updBtnKind = ControlKind::ApplyUpdateBtn;
+                    updBtnPrimary = true;
+                    break;
+                case UpdatePhase::Downloading:
+                    updBtnLabel = L"取消";
+                    updBtnKind = ControlKind::CancelUpdateBtn;
+                    break;
+                case UpdatePhase::Verifying:
+                    updBtnLabel = L"取消";
+                    updBtnKind = ControlKind::CancelUpdateBtn;
+                    updBtnEnabled = false;
+                    break;
+                case UpdatePhase::Applying:
+                    updBtnLabel = L"启动中…";
+                    updBtnEnabled = false;
+                    break;
+                case UpdatePhase::Failed:
+                    updBtnLabel = L"重试";
+                    updBtnKind = hasTarget ? ControlKind::ApplyUpdateBtn : ControlKind::CheckUpdateBtn;
+                    break;
+                case UpdatePhase::Idle:
+                case UpdatePhase::UpToDate:
+                case UpdatePhase::Updated:
+                default:
+                    updBtnLabel = L"检查更新";
+                    break;
+            }
         }
 
-        float updBtnW = isPrimaryApply ? 90.0f : 78.0f;
+        D2D1_SIZE_F updLabelSz = renderer_.MeasureText(updBtnLabel, 140.0f, 12.5f,
+                                                       updBtnPrimary ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                                                       false);
+        float updBtnW = std::max(60.0f, std::ceil(updLabelSz.width) + 22.0f);
         D2D1_RECT_F updBtnRc = D2D1::RectF(colRight - kCardPadXDip - updBtnW, y + 19.5f,
                                            colRight - kCardPadXDip, y + 44.5f);
-        auto updFb = registerHit(isPrimaryApply ? ControlKind::ApplyUpdateBtn : ControlKind::CheckUpdateBtn,
-                                 updBtnRc, true, actionEnabled);
+        auto updFb = registerHit(updBtnKind, updBtnRc, true, updBtnEnabled, 0, {}, updBtnUrl);
 
         if (paint) {
             D2D1_RECT_F sc = toScreenY(aboutCard);
@@ -1440,14 +1418,16 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                              sc.left + kCardPadXDip + 40.0f, sc.top + 52.0f);
             renderer_.DrawAppIcon(iconRc);
 
+            float brandRight = iconRc.right + 120.0f;
             const std::wstring verOnly = L"v" LUQRI_VERSION_WSTR;
             auto nameLayout = renderer_.CreateLayout(L"Luqri", 140.0f, 32.0f, 16.0f,
                                                      DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false);
             auto verLayout = renderer_.CreateLayout(verOnly, 120.0f, 28.0f, 12.0f,
                                                     DWRITE_FONT_WEIGHT_NORMAL, false, false);
             if (nameLayout && verLayout) {
-                DWRITE_TEXT_METRICS nm{};
+                DWRITE_TEXT_METRICS nm{}, vm{};
                 nameLayout->GetMetrics(&nm);
+                verLayout->GetMetrics(&vm);
                 DWRITE_LINE_METRICS nlm{}, vlm{};
                 UINT32 cnt = 0;
                 nameLayout->GetLineMetrics(&nlm, 1, &cnt);
@@ -1461,61 +1441,192 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 float verTop = baselineY - vlm.baseline;
                 float verLeft = nameLeft + std::ceil(nm.width) + 7.0f;
                 renderer_.DrawTextLayout(verLayout.Get(), verLeft, verTop, palette_.muted);
+                brandRight = verLeft + std::ceil(vm.width) + 12.0f;
+            }
+
+            // Inline update status hint placed to the left of the action button (aligned with macOS).
+            std::wstring hintText;
+            int hintIcon = 0;
+            float hintIconSz = 12.0f;
+            D2D1_COLOR_F hintIconColor = palette_.muted;
+            D2D1_COLOR_F hintColor = palette_.muted;
+            DWRITE_FONT_WEIGHT hintWeight = DWRITE_FONT_WEIGHT_NORMAL;
+            bool hintMono = false;
+
+            if (isPortable) {
+                hintText = L"独立版不参与自动更新";
+            } else {
+                switch (upPhase) {
+                    case UpdatePhase::Checking:
+                        hintText = L"正在检查更新…";
+                        break;
+                    case UpdatePhase::UpToDate:
+                        hintIcon = IDR_SVG_CHECK;
+                        hintText = L"已是最新版本";
+                        break;
+                    case UpdatePhase::Available:
+                        hintIcon = IDR_SVG_CIRCLE_ARROW_UP;
+                        hintIconSz = 13.0f;
+                        hintIconColor = palette_.accent;
+                        hintColor = palette_.ink;
+                        hintWeight = DWRITE_FONT_WEIGHT_MEDIUM;
+                        hintText = L"发现 v" + latestVerW;
+                        if (hasTarget && updateStatus_.target->size > 0) {
+                            hintText += L"（" + FormatByteCount(updateStatus_.target->size) + L"）";
+                        }
+                        break;
+                    case UpdatePhase::Downloading: {
+                        int pct = updateStatus_.ProgressPercent();
+                        hintText = (pct >= 0)
+                                       ? (L"正在下载 " + std::to_wstring(pct) + L"%")
+                                       : L"正在下载…";
+                        hintMono = true;
+                        break;
+                    }
+                    case UpdatePhase::Verifying:
+                        hintText = L"正在校验…";
+                        break;
+                    case UpdatePhase::Applying:
+                        hintText = L"正在启动安装…";
+                        break;
+                    case UpdatePhase::Updated:
+                        hintIcon = IDR_SVG_CHECK;
+                        hintIconColor = palette_.accent;
+                        hintColor = palette_.ink;
+                        hintWeight = DWRITE_FONT_WEIGHT_MEDIUM;
+                        hintText = L"已更新至 v" LUQRI_VERSION_WSTR;
+                        break;
+                    case UpdatePhase::Failed:
+                        hintText = hasTarget ? L"更新失败" : L"检查失败";
+                        break;
+                    case UpdatePhase::Idle:
+                    default:
+                        break;
+                }
+            }
+
+            if (!hintText.empty()) {
+                float hintRight = updBtnRc.left - 10.0f;
+                float availW = hintRight - brandRight;
+                if (availW > 36.0f) {
+                    float iconBlockW = (hintIcon != 0) ? (hintIconSz + 5.0f) : 0.0f;
+                    D2D1_SIZE_F hsz = renderer_.MeasureText(hintText, std::max(20.0f, availW - iconBlockW),
+                                                            12.5f, hintWeight, false, hintMono);
+                    float textW = std::min(std::ceil(hsz.width), std::max(0.0f, availW - iconBlockW));
+                    float totalHintW = iconBlockW + textW;
+                    float startX = hintRight - totalHintW;
+                    float midY = sc.top + headerH * 0.5f;
+                    if (hintIcon != 0 && availW > iconBlockW + 20.0f) {
+                        renderer_.DrawSvg(hintIcon,
+                                          D2D1::RectF(startX, midY - hintIconSz * 0.5f,
+                                                      startX + hintIconSz, midY + hintIconSz * 0.5f),
+                                          hintIconColor, 1.55f);
+                    }
+                    renderer_.DrawTextStr(hintText,
+                                          D2D1::RectF(startX + iconBlockW, sc.top, hintRight, sc.top + headerH),
+                                          12.5f, hintColor, hintWeight,
+                                          DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                          true, false, hintMono);
+                }
             }
         }
 
-        drawFlatButton(updBtnRc, updBtnLabel, updFb, actionEnabled, false, false, 0, isPrimaryApply);
+        drawFlatButton(updBtnRc, updBtnLabel, updFb, updBtnEnabled, false, false, 0, updBtnPrimary);
 
         float cursorY = y + headerH;
 
-        if (bannerH > 0.0f) {
+        if (showDetailBanner) {
             drawRowDivider(cursorY);
-            if (paint) {
+            if (upPhase == UpdatePhase::Failed) {
+                if (paint) {
+                    renderer_.FillRect(toScreenY(D2D1::RectF(colLeft + 1.0f, cursorY + 1.0f,
+                                                             colRight - 1.0f, cursorY + bannerH)),
+                                       WithAlpha(palette_.ink, 0.02f));
+                }
+                float btnMidY = cursorY + bannerH * 0.5f;
+                D2D1_RECT_F manualRc = D2D1::RectF(colRight - kCardPadXDip - kManualBtnW, btnMidY - 12.0f,
+                                                   colRight - kCardPadXDip, btnMidY + 12.0f);
+                auto manualFb = registerHit(ControlKind::UrlLink, manualRc, true, true, 0, {},
+                                            ToWide(kDefaultReleasePageUrl));
+                drawFlatButton(manualRc, L"手动下载", manualFb);
+
+                float errRight = manualRc.left - 12.0f;
+                if (hasTarget) {
+                    D2D1_RECT_F recheckRc = D2D1::RectF(manualRc.left - kBannerBtnGap - kRecheckBtnW, btnMidY - 12.0f,
+                                                        manualRc.left - kBannerBtnGap, btnMidY + 12.0f);
+                    auto recheckFb = registerHit(ControlKind::CheckUpdateBtn, recheckRc, true, true);
+                    drawFlatButton(recheckRc, L"重新检查", recheckFb);
+                    errRight = recheckRc.left - 12.0f;
+                }
+
+                if (paint) {
+                    renderer_.DrawTextStr(failedErrorW,
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, cursorY + 8.0f,
+                                                                std::max(colLeft + kCardPadXDip + 80.0f, errRight),
+                                                                cursorY + bannerH - 8.0f)),
+                                          12.0f, palette_.danger, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                          false, true);
+                }
+            } else if (paint) {
                 renderer_.FillRect(toScreenY(D2D1::RectF(colLeft + 1.0f, cursorY + 1.0f,
                                                          colRight - 1.0f, cursorY + bannerH)),
                                    WithAlpha(palette_.ink, 0.02f));
                 float by = cursorY + 10.0f;
-                renderer_.DrawTextStr(statusHeadline,
+                std::wstring leftLabel;
+                std::wstring rightLabel;
+                float pct = 1.0f;
+                if (upPhase == UpdatePhase::Downloading) {
+                    leftLabel = L"正在下载 Luqri v" + latestVerW;
+                    uint64_t total = updateStatus_.totalBytes > 0
+                                         ? updateStatus_.totalBytes
+                                         : (hasTarget ? updateStatus_.target->size : 0);
+                    if (total > 0) {
+                        rightLabel = FormatByteCount(updateStatus_.downloadedBytes) + L" / " + FormatByteCount(total);
+                        pct = std::clamp(static_cast<float>(updateStatus_.downloadedBytes) / static_cast<float>(total),
+                                         0.02f, 1.0f);
+                    } else {
+                        pct = 0.25f;
+                    }
+                } else if (upPhase == UpdatePhase::Verifying) {
+                    leftLabel = L"正在校验安装包大小与 SHA-256…";
+                    pct = 1.0f;
+                } else {
+                    leftLabel = L"正在启动安装程序并重启 Luqri…";
+                    pct = 1.0f;
+                }
+
+                float rightW = rightLabel.empty() ? 0.0f : 150.0f;
+                renderer_.DrawTextStr(leftLabel,
                                       toScreenY(D2D1::RectF(colLeft + kCardPadXDip, by,
-                                                            colRight - kCardPadXDip, by + headH)),
-                                      12.5f, statusColor, DWRITE_FONT_WEIGHT_MEDIUM,
-                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                                      false, true);
-                by += headH;
-
-                if (showProgressBar) {
-                    by += 6.0f;
-                    D2D1_RECT_F trackRc = toScreenY(D2D1::RectF(colLeft + kCardPadXDip, by,
-                                                                colRight - kCardPadXDip, by + 5.0f));
-                    renderer_.FillRounded(trackRc, 2.5f, palette_.controlPill);
-                    float pct = (upPhase == UpdatePhase::Verifying)
-                                    ? 1.0f
-                                    : ((updateStatus_.progressPercent >= 0)
-                                           ? std::clamp(static_cast<float>(updateStatus_.progressPercent) / 100.0f, 0.04f, 1.0f)
-                                           : 0.35f);
-                    float fillW = (trackRc.right - trackRc.left) * pct;
-                    renderer_.FillRounded(D2D1::RectF(trackRc.left, trackRc.top,
-                                                      trackRc.left + fillW, trackRc.bottom),
-                                          2.5f, palette_.accent);
-                    by += 5.0f;
-                }
-
-                if (notesH > 0.0f) {
-                    by += 5.0f;
-                    renderer_.DrawTextStr(statusNotes,
-                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, by,
-                                                                colRight - kCardPadXDip, by + notesH)),
+                                                            colRight - kCardPadXDip - rightW, by + 16.0f)),
+                                      12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
+                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                      true);
+                if (!rightLabel.empty()) {
+                    renderer_.DrawTextStr(rightLabel,
+                                          toScreenY(D2D1::RectF(colRight - kCardPadXDip - rightW, by,
+                                                                colRight - kCardPadXDip, by + 16.0f)),
                                           12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
-                                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                                          true, true);
+                                          DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                          false, false, true);
                 }
+
+                by += 22.0f;
+                D2D1_RECT_F trackRc = toScreenY(D2D1::RectF(colLeft + kCardPadXDip, by,
+                                                            colRight - kCardPadXDip, by + 5.0f));
+                renderer_.FillRounded(trackRc, 2.5f, palette_.controlPill);
+                float fillW = (trackRc.right - trackRc.left) * pct;
+                renderer_.FillRounded(D2D1::RectF(trackRc.left, trackRc.top,
+                                                  trackRc.left + fillW, trackRc.bottom),
+                                      2.5f, palette_.accent);
             }
             cursorY += bannerH;
         }
 
-        // Row: 自动检查更新
-        drawRowDivider(cursorY);
-        {
+        // Row: 自动检查更新 (installed edition only)
+        if (!isPortable) {
+            drawRowDivider(cursorY);
             float midY = cursorY + kRowHeightDip * 0.5f;
             if (paint) {
                 renderer_.DrawTextStr(L"自动检查更新",
@@ -1526,7 +1637,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             D2D1_RECT_F acHit = D2D1::RectF(colRight - kCardPadXDip - 20.0f, midY - 11.0f,
                                             colRight - kCardPadXDip + 2.0f, midY + 11.0f);
             auto acFb = registerHit(ControlKind::AutoCheckUpdateToggle, acHit, true, true, 0, {}, {},
-                                    L"启动后及后台运行期间自动拉取 GitHub 发布页 latest.json 检查新版本。");
+                                    L"启动约 8 秒后及每隔 6 小时检查 GitHub Releases 清单，仅提示更新，不自动下载。");
             if (paint) {
                 renderer_.DrawCheckbox(toScreenY(D2D1::RectF(colRight - kCardPadXDip - 17.5f, midY - 8.5f,
                                                              colRight - kCardPadXDip - 0.5f, midY + 8.5f)),
@@ -1545,10 +1656,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             drawFlatButton(bRc, label, fb);
             bx += 92.0f;
         };
-        std::wstring releaseLink = updateStatus_.releaseUrl.empty()
-                                       ? L"https://github.com/TermiQue/luqri/releases"
-                                       : ToWide(updateStatus_.releaseUrl);
-        addAboutBtn(L"GitHub 仓库", L"https://github.com/TermiQue/luqri");
+        std::wstring releaseLink = ToWide(updateStatus_.ResolvedReleaseUrl());
+        addAboutBtn(L"GitHub 仓库", ToWide(kRepositoryUrl));
         addAboutBtn(L"版本发布",    releaseLink);
         addAboutBtn(L"问题反馈",    L"https://github.com/TermiQue/luqri/issues");
 
@@ -2950,18 +3059,7 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             break;
 
         case ControlKind::SidebarUpgradeBtn:
-            if (hr.index == 1) {
-                if (updateStatus_.manualUpgradeRequired) {
-                    std::wstring url = updateStatus_.releaseUrl.empty()
-                                           ? L"https://github.com/TermiQue/luqri/releases/latest"
-                                           : ToWide(updateStatus_.releaseUrl);
-                    OpenExternalUrl(hwnd_, url);
-                } else if (session_ && !session_->IsClosed()) {
-                    WindowMessage req;
-                    req.action = WindowAction::ApplyUpdate;
-                    session_->TrySend(req);
-                }
-            }
+            ScrollToSection(Section::About, true);
             break;
 
         case ControlKind::WinMinimize:
@@ -3158,14 +3256,17 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             break;
 
         case ControlKind::ApplyUpdateBtn:
-            if (updateStatus_.manualUpgradeRequired) {
-                std::wstring url = updateStatus_.releaseUrl.empty()
-                                       ? L"https://github.com/TermiQue/luqri/releases/latest"
-                                       : ToWide(updateStatus_.releaseUrl);
-                OpenExternalUrl(hwnd_, url);
-            } else if (session_ && !session_->IsClosed()) {
+            if (session_ && !session_->IsClosed()) {
                 WindowMessage req;
                 req.action = WindowAction::ApplyUpdate;
+                session_->TrySend(req);
+            }
+            break;
+
+        case ControlKind::CancelUpdateBtn:
+            if (session_ && !session_->IsClosed()) {
+                WindowMessage req;
+                req.action = WindowAction::CancelUpdate;
                 session_->TrySend(req);
             }
             break;
