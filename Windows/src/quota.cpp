@@ -48,6 +48,7 @@ std::optional<UsageSnapshot> MonthlyQuota::Read(const Credentials& credentials, 
 }
 
 void MonthlyQuota::RequireCapacity(double used, int amount) const {
+    if (limit_ <= 0.0) return;
     if (used >= limit_) {
         throw AppError(title_ + "已达到本月免费额度（" +
                        FormatIntWithCommas(static_cast<int64_t>(limit_)) + " " + unit_ + "），已跳过请求。");
