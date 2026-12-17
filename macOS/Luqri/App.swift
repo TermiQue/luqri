@@ -91,6 +91,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var imageTranslationWindow: (panel: ImageTranslationPanel, hosting: NSHostingController<ImageTranslationView>)?
     private lazy var imageTranslationState = ImageTranslationState()
     private var imageTranslationHasTakenFocus = false
+    private var imageFocusTask: Task<Void, Never>?
     private var imageTranslationTask: Task<Void, Never>?
     private var lastImageAnchor: CGPoint?
     private var temporarilyHiddenPanels: [NSPanel] = []
@@ -164,8 +165,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             session.opening.append((id, message))
             if !session.closing {
-                if case .showSettings = message {
+                switch message {
+                case .showSettings, .showImageTranslation:
                     yieldActivationToFrontend(session)
+                default:
+                    break
                 }
                 session.channel.send(message)
             }
@@ -643,6 +647,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 return nil
             }
         }
+        if let panel = imageTranslationPanel, window === panel, !panel.isContextMenuOpen, Shortcut.isEscapeEvent(event) {
+            if !event.isARepeat { closeImageTranslation() }
+            return nil
+        }
         return event
     }
 
@@ -683,7 +691,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         if let panel = imageTranslationPanel, !imageTranslationHasTakenFocus {
             panel.makeKeyAndOrderFront(nil)
-            if panel.isKeyWindow { imageTranslationHasTakenFocus = true }
+            if panel.isKeyWindow {
+                if panel.firstResponder == nil || panel.firstResponder === panel,
+                   let target = panel.initialFirstResponder {
+                    panel.makeFirstResponder(target)
+                }
+                imageTranslationHasTakenFocus = true
+                cancelImageFocusRaise()
+            }
         }
     }
 
@@ -769,7 +784,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             } else {
                 let item = NSMenuItem(title: title, action: #selector(showUpdateSettings), keyEquivalent: "")
                 item.target = self
-                item.image = LucideIcon.menuImage("circle-arrow-up", size: 15)
+                item.image = LucideIcon.menuImage("circle-arrow-up", size: 16)
                 let insertIndex = max(0, menu.items.count - 1)
                 menu.insertItem(item, at: insertIndex)
                 updateMenuItem = item
@@ -1342,16 +1357,59 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         )
         imageTranslationPanel = panel
         imageTranslationHasTakenFocus = false
-        panel.orderFrontRegardless()
-        panel.makeKeyAndOrderFront(nil)
+        focusImageTranslation(panel)
 
         startImageTranslationJob(source: cgImage, sourcePNG: imagePNG, sequence: sequence)
+    }
+
+    private func focusImageTranslation(_ panel: ImageTranslationPanel) {
+        cancelImageFocusRaise()
+        frontendChannel?.send(.requestFocus)
+        activateImageTranslationPanel(panel)
+        imageFocusTask = Task { @MainActor [weak self, weak panel] in
+            for delay in [30, 80, 180] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, let self, let panel, self.imageTranslationPanel === panel else { return }
+                if NSApp.isActive && panel.isKeyWindow {
+                    self.imageTranslationHasTakenFocus = true
+                    self.imageFocusTask = nil
+                    return
+                }
+                self.frontendChannel?.send(.requestFocus)
+                self.activateImageTranslationPanel(panel)
+            }
+            guard !Task.isCancelled, let self, let panel, self.imageTranslationPanel === panel else { return }
+            self.imageFocusTask = nil
+            if panel.isKeyWindow { self.imageTranslationHasTakenFocus = true }
+        }
+    }
+
+    private func activateImageTranslationPanel(_ panel: ImageTranslationPanel) {
+        panel.orderFrontRegardless()
+        NSApp.activate()
+        NSRunningApplication.current.activate()
+        panel.makeKeyAndOrderFront(nil)
+        if panel.isKeyWindow {
+            if panel.firstResponder == nil || panel.firstResponder === panel,
+               let target = panel.initialFirstResponder {
+                panel.makeFirstResponder(target)
+            }
+            if NSApp.isActive {
+                imageTranslationHasTakenFocus = true
+                cancelImageFocusRaise()
+            }
+        }
+    }
+
+    private func cancelImageFocusRaise() {
+        imageFocusTask?.cancel()
+        imageFocusTask = nil
     }
 
     private func makeImageTranslationWindow() -> (panel: ImageTranslationPanel, hosting: NSHostingController<ImageTranslationView>) {
         let panel = ImageTranslationPanel(
             contentRect: CGRect(x: 0, y: 0, width: 480, height: 360),
-            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView, .resizable],
+            styleMask: [.borderless, .fullSizeContentView, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -1363,6 +1421,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = false
         panel.isMovable = true
         panel.minSize = ImageTranslationPanel.minimumSize
         panel.delegate = self
@@ -1393,6 +1452,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let hosting = NSHostingController(rootView: view)
         hosting.sizingOptions = []
         panel.contentViewController = hosting
+        panel.initialFirstResponder = hosting.view
         return (panel, hosting)
     }
 
@@ -1599,6 +1659,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func closeImageTranslation(checkForExit: Bool = true) {
+        cancelImageFocusRaise()
         imageTranslationTask?.cancel()
         imageTranslationTask = nil
         imageTranslationState.cancelAppleJob()
@@ -1641,7 +1702,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === translationPanel { translationHasTakenFocus = true }
-        if window === imageTranslationPanel { imageTranslationHasTakenFocus = true }
+        if window === imageTranslationPanel && NSApp.isActive {
+            imageTranslationHasTakenFocus = true
+            cancelImageFocusRaise()
+        }
         if NSApp.isActive { finishSettingsRaise(window) }
     }
 
