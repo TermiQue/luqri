@@ -253,7 +253,7 @@ public:
     CloudProvider ocrProvider = CloudProvider::WindowsOcr;
     ImageTranslateMode imageTranslateMode = ImageTranslateMode::Stitched;
     CloudProvider imageTranslateProvider = CloudProvider::Aliyun;
-    bool imageTranslateShowOriginal = true;
+    bool imageTranslateShowOriginal = false;
     CloudProvider imageStitchOcrProvider = CloudProvider::WindowsOcr;
     std::string imageStitchTranslationId; // empty = auto pick first enabled/configured supplier
     std::unordered_map<Command, Shortcut> bindings;

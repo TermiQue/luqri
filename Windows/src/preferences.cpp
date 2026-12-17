@@ -716,7 +716,7 @@ Preferences Preferences::Load() {
             if (imgSvc == "volcengine") p.imageTranslateProvider = CloudProvider::Volcengine;
             else if (imgSvc == "aliyun") p.imageTranslateProvider = CloudProvider::Aliyun;
         }
-        p.imageTranslateShowOriginal = root.Field("ImageTranslateShowOriginal").AsBool(true);
+        p.imageTranslateShowOriginal = root.Field("ImageTranslateShowOriginal").AsBool(false);
         p.imageStitchOcrProvider = CloudProvider::WindowsOcr;
         if (root.HasField("ImageStitchOcrService") && root.Field("ImageStitchOcrService").IsString()) {
             std::string sOcr = ToLowerAscii(TrimView(root.Str("ImageStitchOcrService")));

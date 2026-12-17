@@ -585,13 +585,35 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         y += 24.0f;
     };
 
+    // Pre-compute unified dropdown width across all picker controls so every combo aligns identically.
+    float unifiedComboW = 96.0f;
+    auto considerComboLabel = [&](std::wstring_view label) {
+        D2D1_SIZE_F sz = renderer_.MeasureText(label, 240.0f, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, false);
+        unifiedComboW = std::max(unifiedComboW, std::ceil(sz.width) + 32.0f);
+    };
+    {
+        const TranslationLanguage* srcL = preferences_.source.empty() ? nullptr : TranslationLanguage::Find(preferences_.source);
+        const TranslationLanguage* dstL = preferences_.target.empty() ? nullptr : TranslationLanguage::Find(preferences_.target);
+        considerComboLabel(srcL ? ToWide(srcL->title) : L"自动检测");
+        considerComboLabel(dstL ? ToWide(dstL->title) : L"自动选择");
+        considerComboLabel(ToWide(CloudProviderName(preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr))));
+        considerComboLabel(preferences_.imageTranslateMode == ImageTranslateMode::Native ? L"原生" : L"拼接");
+        if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+            considerComboLabel(ToWide(CloudProviderName(*activeImg)));
+        }
+        considerComboLabel(ToWide(CloudProviderName(preferences_.ActiveImageStitchOcrProvider())));
+        if (auto stSup = preferences_.ActiveImageStitchTranslationSupplier()) {
+            considerComboLabel(ToWide(stSup->DisplayName()));
+        }
+        unifiedComboW = std::min(unifiedComboW, 180.0f);
+    }
+
     // Rounded pill picker control with up-down selector chevrons
     auto measureComboRect = [&](float rowY, std::wstring_view label) -> D2D1_RECT_F {
-        D2D1_SIZE_F sz = renderer_.MeasureText(label, 240.0f, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, false);
-        float w = std::max(88.0f, std::ceil(sz.width) + 32.0f);
+        (void)label;
         float top = rowY + (kRowHeightDip - 24.0f) * 0.5f;
         float rightEdge = colRight - kCardPadXDip;
-        return D2D1::RectF(rightEdge - w, top, rightEdge, top + 24.0f);
+        return D2D1::RectF(rightEdge - unifiedComboW, top, rightEdge, top + 24.0f);
     };
 
     auto drawOriginalCombo = [&](const D2D1_RECT_F& contentRc, std::wstring_view label, HitFeedback fb) {
@@ -1226,48 +1248,21 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                               12.5f, palette_.muted);
                     }
 
-                    auto formatCapTip = [&](const wchar_t* featName, const CapabilityCheckItem& item,
-                                            UsageKind kind) -> std::wstring {
+                    auto formatCapTip = [&](const wchar_t* featName, const CapabilityCheckItem& item) -> std::wstring {
                         if (checking) {
-                            return std::wstring(L"正在检测") + featName + L"功能与用量…";
+                            return std::wstring(L"正在检测") + featName + L"…";
                         }
                         if (!hasCreds) {
                             return std::wstring(featName) + L"未开通（请先保存密钥）";
                         }
-                        std::wstring tip;
                         if (!sup.capabilities.hasChecked || item.service == CapabilityState::Unknown) {
-                            tip = std::wstring(featName) + L"未检测";
-                        } else if (item.service == CapabilityState::Enabled) {
-                            tip = std::wstring(featName) + L"已开通";
-                        } else {
-                            tip = std::wstring(featName) + L"未开通";
+                            return std::wstring(featName) + L"未检测";
                         }
-                        if (item.service == CapabilityState::Enabled && sup.capabilities.hasChecked) {
-                            if (item.usage == CapabilityState::Enabled) {
-                                if (item.used.has_value()) {
-                                    wchar_t ubuf[96]{};
-                                    int slot = mpOpt.has_value() ? UsageSlotIndex(*mpOpt, kind) : -1;
-                                    double lim = (slot >= 0) ? usageSlots_[static_cast<size_t>(slot)].limit : 0.0;
-                                    if (kind == UsageKind::Translation) {
-                                        std::swprintf(ubuf, std::size(ubuf), L"\n用量正常 · %.2f/%.2f万字符",
-                                                      *item.used / 10000.0, lim / 10000.0);
-                                    } else {
-                                        std::swprintf(ubuf, std::size(ubuf), L"\n用量正常 · %.0f/%.0f次",
-                                                      *item.used, lim);
-                                    }
-                                    tip += ubuf;
-                                } else {
-                                    tip += L"\n用量查询可用";
-                                }
-                            } else if (item.usage == CapabilityState::Disabled) {
-                                tip += L"\n用量查询不可用";
-                            } else {
-                                tip += L"\n用量暂未确认";
-                            }
+                        if (item.service == CapabilityState::Enabled) {
+                            return std::wstring(featName) + L"已开通";
                         }
-                        if (!item.detail.empty() && item.service != CapabilityState::Enabled) {
-                            tip += L"\n" + ToWide(item.detail);
-                        } else if (!item.detail.empty() && item.usage != CapabilityState::Enabled) {
+                        std::wstring tip = std::wstring(featName) + L"未开通";
+                        if (!item.detail.empty()) {
                             tip += L"\n" + ToWide(item.detail);
                         }
                         return tip;
@@ -1277,12 +1272,11 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                         int iconId;
                         const wchar_t* name;
                         const CapabilityCheckItem& item;
-                        UsageKind kind;
                     };
                     const std::array<StatusIconSpec, 3> stSpecs{{
-                        {IDR_SVG_TYPE,      L"文本翻译", sup.capabilities.textTranslate,  UsageKind::Translation},
-                        {IDR_SVG_SCAN_TEXT, L"OCR 识别", sup.capabilities.ocr,            UsageKind::Ocr},
-                        {IDR_SVG_IMAGE,     L"图片翻译", sup.capabilities.imageTranslate, UsageKind::ImageTranslation},
+                        {IDR_SVG_TYPE,      L"文本翻译", sup.capabilities.textTranslate},
+                        {IDR_SVG_SCAN_TEXT, L"OCR 识别", sup.capabilities.ocr},
+                        {IDR_SVG_IMAGE,     L"图片翻译", sup.capabilities.imageTranslate},
                     }};
 
                     float bx = fieldLeft;
@@ -1291,7 +1285,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                         bool isOpen = hasCreds && sup.capabilities.hasChecked &&
                                       sp.item.service == CapabilityState::Enabled;
                         D2D1_RECT_F badgeRc = D2D1::RectF(bx, ey + 2.0f, bx + 28.0f, ey + 24.0f);
-                        std::wstring tip = formatCapTip(sp.name, sp.item, sp.kind);
+                        std::wstring tip = formatCapTip(sp.name, sp.item);
                         auto bFb = registerHit(ControlKind::EditorCapStatusIcon, badgeRc, true, true,
                                                si, sup.id, {}, std::move(tip));
                         if (paint) {
