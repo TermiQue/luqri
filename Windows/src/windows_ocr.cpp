@@ -186,7 +186,14 @@ bool ShouldInsertSpaceBetweenWords(std::wstring_view prevW, const Rect& prevRc,
     return true;
 }
 
-RawBitmap PrepareBitmapForOcr(const RawBitmap& rawSrc, int maxEngineDim) {
+struct PreparedOcrBitmap {
+    RawBitmap bitmap;
+    OcrImage::CanvasTransform transform;
+};
+
+PreparedOcrBitmap PrepareBitmapForOcr(const RawBitmap& rawSrc, int maxEngineDim) {
+    const int origW = rawSrc.width;
+    const int origH = rawSrc.height;
     RawBitmap src = rawSrc;
     for (size_t i = 0; i + 3 < src.bgra.size(); i += 4) {
         uint32_t a = src.bgra[i + 3];
@@ -271,7 +278,14 @@ RawBitmap PrepareBitmapForOcr(const RawBitmap& rawSrc, int maxEngineDim) {
             std::memcpy(dstRow + static_cast<size_t>(kEdgePadPx + scaled.width + x) * 4, lastPx, 4);
         }
     }
-    return padded;
+    OcrImage::CanvasTransform tr;
+    tr.origWidth = origW;
+    tr.origHeight = origH;
+    tr.scaleX = (origW > 0) ? static_cast<double>(scaled.width) / static_cast<double>(origW) : 1.0;
+    tr.scaleY = (origH > 0) ? static_cast<double>(scaled.height) / static_cast<double>(origH) : 1.0;
+    tr.padX = kEdgePadPx;
+    tr.padY = kEdgePadPx;
+    return PreparedOcrBitmap{std::move(padded), tr};
 }
 
 ComPtr<ISoftwareBitmap> CreateSoftwareBitmapFromRaw(const RawBitmap& bmp) {
@@ -515,16 +529,16 @@ ComPtr<IOcrResult> RunRecognizeAsync(IOcrEngine* engine,
     return result;
 }
 
-std::string ExtractFormattedParagraphs(IOcrResult* result) {
-    if (!result) return {};
+std::vector<luqri::OcrLine> ExtractLines(IOcrResult* result, const OcrImage::CanvasTransform& tr) {
+    std::vector<luqri::OcrLine> extractedLines;
+    if (!result) return extractedLines;
     ComPtr<IVectorView<OcrLine*>> linesVec;
     UINT32 lineCount = 0;
     if (FAILED(result->get_Lines(&linesVec)) || !linesVec ||
         FAILED(linesVec->get_Size(&lineCount)) || lineCount == 0) {
-        return {};
+        return extractedLines;
     }
 
-    std::vector<luqri::OcrLine> extractedLines;
     extractedLines.reserve(lineCount);
 
     for (UINT32 li = 0; li < lineCount; ++li) {
@@ -588,11 +602,12 @@ std::string ExtractFormattedParagraphs(IOcrResult* result) {
 
         std::string lineUtf8 = TrimUtf8(ToUtf8(joinedWide));
         if (!lineUtf8.empty()) {
-            extractedLines.push_back(luqri::OcrLine{std::move(lineUtf8), lineBounds});
+            OcrRect mapped = tr.MapBack(lineBounds);
+            extractedLines.push_back(luqri::OcrLine{std::move(lineUtf8), mapped});
         }
     }
 
-    return luqri::OcrLine::Paragraphs(extractedLines);
+    return extractedLines;
 }
 
 RawBitmap DecodeImageBytesToRawBitmap(std::span<const uint8_t> imageBytes) {
@@ -641,9 +656,9 @@ RawBitmap DecodeImageBytesToRawBitmap(std::span<const uint8_t> imageBytes) {
 
 } // namespace
 
-std::string Recognize(const RawBitmap& bitmap,
-                      std::string_view preferredLanguageCode,
-                      const CancellationToken& token) {
+std::vector<luqri::OcrLine> RecognizeLines(const RawBitmap& bitmap,
+                                           std::string_view preferredLanguageCode,
+                                           const CancellationToken& token) {
     if (bitmap.Empty()) {
         throw AppError("无效的截图图像。");
     }
@@ -663,10 +678,10 @@ std::string Recognize(const RawBitmap& bitmap,
     }
 
     auto engines = ResolveCandidateEngines(ocrStatics.Get(), preferredLanguageCode);
-    RawBitmap prepared = PrepareBitmapForOcr(bitmap, static_cast<int>(maxEngineDim));
+    PreparedOcrBitmap prepared = PrepareBitmapForOcr(bitmap, static_cast<int>(maxEngineDim));
     token.ThrowIfCancelled();
 
-    ComPtr<ISoftwareBitmap> softwareBmp = CreateSoftwareBitmapFromRaw(prepared);
+    ComPtr<ISoftwareBitmap> softwareBmp = CreateSoftwareBitmapFromRaw(prepared.bitmap);
 
     auto getEngineTagLower = [](IOcrEngine* eng) -> std::string {
         if (!eng) return {};
@@ -683,7 +698,8 @@ std::string Recognize(const RawBitmap& bitmap,
     for (size_t idx = 0; idx < engines.size(); ++idx) {
         token.ThrowIfCancelled();
         ComPtr<IOcrResult> result = RunRecognizeAsync(engines[idx].Get(), softwareBmp.Get(), token);
-        std::string text = TrimUtf8(ExtractFormattedParagraphs(result.Get()));
+        auto lines = ExtractLines(result.Get(), prepared.transform);
+        std::string text = TrimUtf8(luqri::OcrLine::Paragraphs(lines));
         if (!text.empty()) {
             // If auto-detecting with a CJK primary recognizer and the image turned out to be 100% pure Latin/ASCII,
             // upgrade via an installed English recognizer when available for native Latin dictionary accuracy.
@@ -696,19 +712,31 @@ std::string Recognize(const RawBitmap& bitmap,
                     if (StartsWithIgnoreCase(getEngineTagLower(engines[j].Get()), "en")) {
                         token.ThrowIfCancelled();
                         ComPtr<IOcrResult> enRes = RunRecognizeAsync(engines[j].Get(), softwareBmp.Get(), token);
-                        std::string enText = TrimUtf8(ExtractFormattedParagraphs(enRes.Get()));
+                        auto enLines = ExtractLines(enRes.Get(), prepared.transform);
+                        std::string enText = TrimUtf8(luqri::OcrLine::Paragraphs(enLines));
                         if (!enText.empty()) {
-                            return enText;
+                            return enLines;
                         }
                         break;
                     }
                 }
             }
-            return text;
+            return lines;
         }
     }
 
     throw AppError("选区中没有识别到文字。");
+}
+
+std::string Recognize(const RawBitmap& bitmap,
+                      std::string_view preferredLanguageCode,
+                      const CancellationToken& token) {
+    auto lines = RecognizeLines(bitmap, preferredLanguageCode, token);
+    std::string text = TrimUtf8(luqri::OcrLine::Paragraphs(lines));
+    if (text.empty()) {
+        throw AppError("选区中没有识别到文字。");
+    }
+    return text;
 }
 
 std::string RecognizeEncoded(std::span<const uint8_t> imageBytes,

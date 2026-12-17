@@ -100,6 +100,7 @@ struct SmoothScroller {
 
 bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept;
 bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept;
+bool WriteClipboardImage(HWND owner, int width, int height, const uint8_t* bgra) noexcept;
 
 // Shared Direct2D 1.3 (ID2D1DeviceContext5) + DirectWrite + WIC rendering engine.
 class D2DRenderer {

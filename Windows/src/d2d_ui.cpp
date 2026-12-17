@@ -493,6 +493,56 @@ bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept {
     return ok;
 }
 
+bool WriteClipboardImage(HWND owner, int width, int height, const uint8_t* bgra) noexcept {
+    if (width <= 0 || height <= 0 || !bgra) return false;
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    const size_t imageBytes = rowBytes * static_cast<size_t>(height);
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
+    if (!mem) {
+        CloseClipboard();
+        return false;
+    }
+
+    auto* dst = static_cast<uint8_t*>(GlobalLock(mem));
+    if (!dst) {
+        GlobalFree(mem);
+        CloseClipboard();
+        return false;
+    }
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = width;
+    bih.biHeight = height; // bottom-up DIB for maximum clipboard compatibility across apps
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(imageBytes);
+    std::memcpy(dst, &bih, sizeof(bih));
+
+    uint8_t* pixels = dst + sizeof(bih);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* srcRow = bgra + static_cast<size_t>(height - 1 - y) * rowBytes;
+        uint8_t* dstRow = pixels + static_cast<size_t>(y) * rowBytes;
+        for (int x = 0; x < width; ++x) {
+            dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+            dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+            dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
+            dstRow[x * 4 + 3] = 0xFF;
+        }
+    }
+    GlobalUnlock(mem);
+
+    bool ok = (SetClipboardData(CF_DIB, mem) != nullptr);
+    if (!ok) GlobalFree(mem);
+    CloseClipboard();
+    return ok;
+}
+
 // ======================== D2DRenderer ========================
 
 namespace {

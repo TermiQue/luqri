@@ -12,6 +12,10 @@ std::string Recognize(const RawBitmap& bitmap,
                       std::string_view preferredLanguageCode = {},
                       const CancellationToken& token = {});
 
+std::vector<luqri::OcrLine> RecognizeLines(const RawBitmap& bitmap,
+                                           std::string_view preferredLanguageCode = {},
+                                           const CancellationToken& token = {});
+
 std::string RecognizeEncoded(std::span<const uint8_t> imageBytes,
                              std::string_view preferredLanguageCode = {},
                              const CancellationToken& token = {});
