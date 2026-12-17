@@ -211,8 +211,8 @@ PreparedOcrBitmap PrepareBitmapForOcr(const RawBitmap& rawSrc, int maxEngineDim)
     int targetH = src.height;
     bool upscaleCubic = false;
 
-    // Upscale tiny single-line/word crops 2x so small UI glyphs are recognized reliably by Windows.Media.Ocr
-    if ((src.height < 64 || (src.width < 160 && src.height < 96)) &&
+    // Upscale small/medium UI crops 2x so 11-15px glyphs (e.g. buttons, labels) are recognized reliably.
+    if ((src.height < 64 || (src.width <= 960 && src.height <= 640)) &&
         src.width * 2 <= innerLimit && src.height * 2 <= innerLimit) {
         targetW = src.width * 2;
         targetH = src.height * 2;

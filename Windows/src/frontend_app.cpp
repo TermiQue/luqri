@@ -684,7 +684,7 @@ void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
             }
             workToken.ThrowIfCancelled();
 
-            auto blocks = ImageTranslator::GroupOcrLines(lines);
+            auto blocks = ImageTranslator::GroupOcrLines(lines, &bmp);
             if (blocks.empty()) {
                 throw AppError("选区中没有识别到文字。");
             }
