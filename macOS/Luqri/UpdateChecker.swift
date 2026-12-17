@@ -241,7 +241,7 @@ enum UpdateChecker {
     static var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             .flatMap { let t = $0.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : t }
-            ?? "1.0.4"
+            ?? "1.0.5"
     }
 
     static var updatesDirectory: URL {
