@@ -103,6 +103,7 @@ public:
     };
 
     static constexpr double kFreeCharacters = 2'000'000.0;
+    static constexpr double kFreeImageCalls = 0.0; // 按量计费，仅记录用量不设硬拦截
 
     explicit VolcengineService(const HttpClient& client);
 
@@ -116,22 +117,40 @@ public:
                           const Credentials& credentials,
                           const CancellationToken& token);
 
-    std::optional<UsageSnapshot> ReadUsage(bool ocr, bool cached,
+    std::vector<OcrLine> RecognizeLines(std::span<const uint8_t> formPayload,
+                                        const Credentials& credentials,
+                                        const CancellationToken& token);
+
+    std::vector<uint8_t> TranslateImage(std::span<const uint8_t> jpegBytes,
+                                        const TranslationLanguage* source,
+                                        const TranslationLanguage& target,
+                                        const Credentials& credentials,
+                                        const CancellationToken& token);
+
+    std::optional<UsageSnapshot> ReadUsage(UsageKind kind, bool cached,
                                            const Credentials& credentials,
+                                           const CancellationToken& token);
+
+    ProviderCapabilities CheckCapabilities(const Credentials& credentials,
                                            const CancellationToken& token);
 
 private:
     JsonValue SendSigned(const Operation& op,
                          std::span<const uint8_t> payload,
                          const Credentials& credentials,
-                         const CancellationToken& token) const;
+                         const CancellationToken& token,
+                         int timeoutMs = 20000) const;
 
+    std::pair<double, double> QueryBillingUsage(const Credentials& credentials, int64_t nowUnix,
+                                                const CancellationToken& token) const;
     double QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix, const CancellationToken& token) const;
+    double QueryImageTranslationUsage(const Credentials& credentials, int64_t nowUnix, const CancellationToken& token) const;
     VolcengineOcrUsage::AuditMap QueryOcrUsage(const Credentials& credentials, int64_t beginUnix, int64_t endUnix,
                                                const CancellationToken& token) const;
 
     const HttpClient& client_;
     MonthlyQuota translationQuota_;
+    MonthlyQuota imageQuota_;
     VolcengineOcrUsage ocrUsage_;
 };
 
@@ -145,6 +164,7 @@ public:
 
     static constexpr double kFreeCharacters = 1'000'000.0;
     static constexpr double kFreeOcrCalls   = 200.0;
+    static constexpr double kFreeImageCalls = 100.0;
 
     explicit AliyunService(const HttpClient& client);
 
@@ -158,8 +178,21 @@ public:
                           const Credentials& credentials,
                           const CancellationToken& token);
 
-    std::optional<UsageSnapshot> ReadUsage(bool ocr, bool cached,
+    std::vector<OcrLine> RecognizeLines(std::span<const uint8_t> jpegBody,
+                                        const Credentials& credentials,
+                                        const CancellationToken& token);
+
+    std::vector<uint8_t> TranslateImage(std::span<const uint8_t> jpegBytes,
+                                        const TranslationLanguage* source,
+                                        const TranslationLanguage& target,
+                                        const Credentials& credentials,
+                                        const CancellationToken& token);
+
+    std::optional<UsageSnapshot> ReadUsage(UsageKind kind, bool cached,
                                            const Credentials& credentials,
+                                           const CancellationToken& token);
+
+    ProviderCapabilities CheckCapabilities(const Credentials& credentials,
                                            const CancellationToken& token);
 
 private:
@@ -175,14 +208,19 @@ private:
                          std::span<const uint8_t> body,
                          const char* contentType,
                          const Credentials& credentials,
-                         const CancellationToken& token) const;
+                         const CancellationToken& token,
+                         int timeoutMs = 20000) const;
 
+    double QueryTranslateReport(const char* apiName, const Credentials& credentials, int64_t nowUnix,
+                                const CancellationToken& token) const;
     double QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix, const CancellationToken& token) const;
+    double QueryImageTranslationUsage(const Credentials& credentials, int64_t nowUnix, const CancellationToken& token) const;
     double QueryOcrUsage(const Credentials& credentials, int64_t nowUnix, const CancellationToken& token) const;
 
     const HttpClient& client_;
     MonthlyQuota translationQuota_;
     MonthlyQuota ocrQuota_;
+    MonthlyQuota imageQuota_;
 };
 
 class CloudServices {
@@ -200,9 +238,22 @@ public:
                           std::span<const uint8_t> payload,
                           const CancellationToken& token);
 
+    std::vector<OcrLine> RecognizeLines(CloudProvider provider,
+                                        std::span<const uint8_t> payload,
+                                        const CancellationToken& token);
+
+    std::vector<uint8_t> TranslateImage(CloudProvider provider,
+                                        std::span<const uint8_t> jpegBytes,
+                                        const TranslationLanguage* source,
+                                        const TranslationLanguage& target,
+                                        const CancellationToken& token);
+
     std::optional<UsageSnapshot> ReadUsage(CloudProvider provider,
-                                           bool ocr,
+                                           UsageKind kind,
                                            bool cached,
+                                           const CancellationToken& token);
+
+    ProviderCapabilities CheckCapabilities(CloudProvider provider,
                                            const CancellationToken& token);
 
     static bool HasQuota(CloudProvider provider) noexcept {
