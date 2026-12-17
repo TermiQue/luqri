@@ -7,12 +7,14 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
     case translate = 1
     case recognize
     case screenshotTranslate
+    case imageTranslate
 
     var title: String {
         switch self {
         case .translate: "划词翻译"
         case .recognize: "OCR 识别"
         case .screenshotTranslate: "OCR 翻译"
+        case .imageTranslate: "图片翻译"
         }
     }
 
@@ -21,6 +23,7 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
         case .translate: (kVK_ANSI_D, "d")
         case .recognize: (kVK_ANSI_W, "w")
         case .screenshotTranslate: (kVK_ANSI_S, "s")
+        case .imageTranslate: (kVK_ANSI_A, "a")
         }
         return Shortcut(keyCode: UInt32(code), modifiers: UInt32(optionKey), key: symbol)
     }
@@ -1460,6 +1463,20 @@ enum Clipboard {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+    }
+
+    @discardableResult
+    static func writeImage(_ image: CGImage, to pasteboard: NSPasteboard = .general) -> Bool {
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+        let item = NSPasteboardItem()
+        var wrote = item.setData(png, forType: .png)
+        if let tiff = rep.tiffRepresentation {
+            wrote = item.setData(tiff, forType: .tiff) || wrote
+        }
+        guard wrote else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
     }
 }
 

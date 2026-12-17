@@ -103,20 +103,28 @@ final class TranslationModel {
     @ObservationIgnored private var inputTask: Task<Void, Never>?
     @ObservationIgnored private var cloudTasks: [String: Task<Void, Never>] = [:]
 
-    /// Only suppliers with valid credentials (or keyless/built-in) appear in translation selection.
+    /// Only suppliers with valid credentials (or keyless/built-in) and enabled capability appear in translation selection.
     var configuredTranslationSuppliers: [SupplierConfig] {
-        suppliers.filter { $0.supportsTextTranslation && isConfigured($0) }
+        suppliers.filter { $0.isTextTranslationEnabled && isConfigured($0) }
     }
 
     var enabledSuppliers: [SupplierConfig] {
         configuredTranslationSuppliers.filter { enabledIDs.contains($0.id) }
     }
 
-    /// Only OCR providers whose supplier is added and configured appear in OCR selection.
+    /// Only OCR providers whose supplier is added, configured, and enabled appear in OCR selection.
     var availableOCRProviders: [OCRProvider] {
         suppliers.compactMap { supplier in
-            guard let ocr = supplier.ocrProvider, isConfigured(supplier) else { return nil }
+            guard supplier.isOCREnabled, let ocr = supplier.ocrProvider, isConfigured(supplier) else { return nil }
             return ocr
+        }
+    }
+
+    /// Only native image translation accounts whose supplier is added, configured, and enabled appear in native mode.
+    var availableImageTranslateAccounts: [CloudAccount] {
+        suppliers.compactMap { supplier in
+            guard supplier.isImageTranslationEnabled, let account = supplier.cloudAccount, isConfigured(supplier) else { return nil }
+            return account
         }
     }
 
@@ -249,11 +257,51 @@ final class TranslationModel {
         return (removed.cloudAccount, fallbackOCR)
     }
 
+    func supplier(for account: CloudAccount) -> SupplierConfig? {
+        suppliers.first { $0.cloudAccount == account }
+    }
+
+    func resetCapabilities(for account: CloudAccount) {
+        guard let index = suppliers.firstIndex(where: { $0.cloudAccount == account }) else { return }
+        guard suppliers[index].capabilities != ProviderCapabilities() else { return }
+        suppliers[index].capabilities = ProviderCapabilities()
+        persistSuppliers()
+    }
+
+    @discardableResult
+    func applyCapabilities(
+        _ capabilities: ProviderCapabilities,
+        for account: CloudAccount,
+        autoEnableOnFirstConfig: Bool,
+        currentOCR: OCRProvider
+    ) -> OCRProvider? {
+        guard let index = suppliers.firstIndex(where: { $0.cloudAccount == account }) else { return nil }
+        suppliers[index].capabilities = capabilities
+        let supplierID = suppliers[index].id
+
+        if capabilities.textTranslate.service == .disabled {
+            enabledIDs.remove(supplierID)
+            cancelJob(for: supplierID)
+        } else if autoEnableOnFirstConfig,
+                  capabilities.textTranslate.service == .enabled,
+                  isConfigured(suppliers[index]) {
+            enabledIDs.insert(supplierID)
+            if outputs[supplierID] == nil { outputs[supplierID] = OutputSlot() }
+        }
+        persistSuppliers()
+
+        if capabilities.ocr.service == .disabled,
+           suppliers[index].ocrProvider == currentOCR {
+            return availableOCRProviders.first ?? .appleVision
+        }
+        return nil
+    }
+
     func setEnabled(_ enabled: Bool, for supplierID: String) {
         guard let supplier = suppliers.first(where: { $0.id == supplierID }),
               enabledIDs.contains(supplierID) != enabled else { return }
         if enabled {
-            guard isConfigured(supplier) else { return }
+            guard supplier.isTextTranslationEnabled, isConfigured(supplier) else { return }
             enabledIDs.insert(supplierID)
             if outputs[supplierID] == nil { outputs[supplierID] = OutputSlot() }
         } else {
@@ -398,7 +446,7 @@ final class TranslationModel {
         SupplierStore.save(suppliers: suppliers, enabledIDs: orderedEnabled, to: defaults)
     }
 
-    private nonisolated static func automaticTarget(for input: String) async -> Language {
+    nonisolated static func automaticTarget(for input: String) async -> Language {
         let sample = String(input.prefix(512))
         let bytes = sample.utf8
         if bytes.count <= 16, bytes.allSatisfy({ $0 < 128 }), sample.containsASCIILetter {
@@ -443,7 +491,7 @@ final class TranslationModel {
         }
     }
 
-    private static func message(for error: any Error) -> String {
+    static func message(for error: any Error) -> String {
         if error is CancellationError { return "翻译已取消。" }
         guard let translationError = error as? TranslationError else { return error.localizedDescription }
         #if compiler(>=6.2)
