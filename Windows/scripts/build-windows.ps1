@@ -9,6 +9,33 @@ $root = Split-Path -Parent $PSScriptRoot
 $outRoot = Join-Path $root '.build'
 New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
 
+function Get-ValidatedProjectVersion {
+    param([string]$WinRoot)
+    $cmakeText = Get-Content -LiteralPath (Join-Path $WinRoot 'CMakeLists.txt') -Raw -Encoding UTF8
+    if ($cmakeText -notmatch 'project\s*\(\s*Luqri\s+VERSION\s+(\d+\.\d+\.\d+)\b') {
+        throw 'Failed to read Luqri VERSION from CMakeLists.txt.'
+    }
+    $cmakeVer = $Matches[1]
+
+    $rcText = Get-Content -LiteralPath (Join-Path $WinRoot 'Luqri.rc') -Raw -Encoding UTF8
+    $rcComma = $cmakeVer.Replace('.', ',')
+    if ($rcText -notmatch "FILEVERSION\s+$rcComma,0\b" -or
+        $rcText -notmatch "PRODUCTVERSION\s+$rcComma,0\b" -or
+        $rcText -notmatch '"FileVersion"\s*,\s*"' + [regex]::Escape("$cmakeVer.0") + '"' -or
+        $rcText -notmatch '"ProductVersion"\s*,\s*"' + [regex]::Escape($cmakeVer) + '"') {
+        throw "Version mismatch: Luqri.rc does not match CMakeLists.txt ($cmakeVer)."
+    }
+
+    $manifestText = Get-Content -LiteralPath (Join-Path $WinRoot 'app.manifest') -Raw -Encoding UTF8
+    if ($manifestText -notmatch 'assemblyIdentity\s+version="' + [regex]::Escape("$cmakeVer.0") + '"') {
+        throw "Version mismatch: app.manifest does not match CMakeLists.txt ($cmakeVer)."
+    }
+
+    return $cmakeVer
+}
+
+$expectedVersion = Get-ValidatedProjectVersion -WinRoot $root
+
 function Resolve-VisualStudioInfo {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $installPath = $null
@@ -124,7 +151,10 @@ foreach ($rid in $Runtime) {
 
     $fvi = [Diagnostics.FileVersionInfo]::GetVersionInfo($builtExe)
     $version = '{0}.{1}.{2}' -f $fvi.FileMajorPart, $fvi.FileMinorPart, $fvi.FileBuildPart
-    $targetExeName = "Luqri-$version-Windows-$archLower.exe"
+    if ($version -ne $expectedVersion) {
+        throw "Built executable version ($version) does not match expected version ($expectedVersion)."
+    }
+    $targetExeName = "Luqri-Windows-$archLower.exe"
     $finalExe = Join-Path $outRoot $targetExeName
 
     Get-ChildItem -Path $outRoot -Filter "$targetExeName.*.old" -Force -ErrorAction SilentlyContinue |

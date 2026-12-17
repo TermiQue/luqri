@@ -2,19 +2,18 @@ param(
     [ValidateSet('win-x64', 'win-arm64')]
     [string[]]$Runtime = @('win-x64', 'win-arm64'),
     [string]$Compiler = 'ISCC.exe',
+    [string]$OutputDir = '',
     [switch]$PortableOnly,
     [switch]$KeepIntermediates,
     [switch]$Manifest,
-    [string]$RepoUrl = 'https://github.com/TermiQue/luqri',
-    [string]$Tag = '',
-    [string]$Notes = '',
-    [string]$MinSupportedVersion = '1.0.0'
+    [string]$MacOsDmg = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $definition = Join-Path $root 'Luqri.iss'
-$outRoot = Join-Path $root '.build'
+$defaultOutRoot = Join-Path $root '.build'
+$outRoot = if ($OutputDir) { $OutputDir } else { $defaultOutRoot }
 New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
 
 $iscc = $null
@@ -46,9 +45,8 @@ if (-not $KeepIntermediates) {
 }
 $builtExes = @(& $buildScript @buildParams)
 
-$cleanRepoUrl = $RepoUrl.TrimEnd('/')
 $detectedVersion = $null
-$windowsArchMap = [ordered]@{}
+$setupPackages = [ordered]@{}
 $keptFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 
 for ($idx = 0; $idx -lt $builtExes.Count; $idx++) {
@@ -62,27 +60,26 @@ for ($idx = 0; $idx -lt $builtExes.Count; $idx++) {
         $Runtime[$idx].Substring(4)
     }
 
+    $destExe = Join-Path $outRoot $exeName
+    if ([IO.Path]::GetFullPath($exe) -ne [IO.Path]::GetFullPath($destExe)) {
+        Copy-Item -LiteralPath $exe -Destination $destExe -Force
+        $exe = $destExe
+    }
+
     [void]$keptFiles.Add(([IO.Path]::GetFullPath($exe)))
 
     $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
     $version = '{0}.{1}.{2}' -f $fileVersion.FileMajorPart, $fileVersion.FileMinorPart, $fileVersion.FileBuildPart
-    if (-not $detectedVersion) { $detectedVersion = $version }
-
-    $effectiveTag = if ($Tag) { $Tag } else { "v$version" }
-    $portableHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    $portableSize = (Get-Item -LiteralPath $exe).Length
-    Write-Output $exe
-
-    $archEntry = [ordered]@{
-        portable = [ordered]@{
-            url    = "$cleanRepoUrl/releases/download/$effectiveTag/$exeName"
-            sha256 = $portableHash
-            size   = [int64]$portableSize
-        }
+    if (-not $detectedVersion) {
+        $detectedVersion = $version
+    } elseif ($detectedVersion -ne $version) {
+        throw "Version mismatch across architectures: $detectedVersion vs $version."
     }
 
+    Write-Output $exe
+
     if (-not $PortableOnly -and $iscc) {
-        $setupName = "Luqri-Setup-$version-Windows-$architecture.exe"
+        $setupName = "Luqri-Setup-Windows-$architecture.exe"
         $installer = Join-Path $outRoot $setupName
         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
 
@@ -91,33 +88,41 @@ for ($idx = 0; $idx -lt $builtExes.Count; $idx++) {
 
         [void]$keptFiles.Add(([IO.Path]::GetFullPath($installer)))
         $setupHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-        $setupSize = (Get-Item -LiteralPath $installer).Length
-        Write-Output $installer
-
-        $archEntry['setup'] = [ordered]@{
-            url    = "$cleanRepoUrl/releases/download/$effectiveTag/$setupName"
+        $setupSize = [int64](Get-Item -LiteralPath $installer).Length
+        $setupPackages[$setupName] = [ordered]@{
             sha256 = $setupHash
-            size   = [int64]$setupSize
+            size   = $setupSize
+        }
+        Write-Output $installer
+    }
+}
+
+if ($Manifest) {
+    if (-not $detectedVersion) {
+        throw 'Cannot generate latest.json: no executables were built.'
+    }
+    if (-not $setupPackages.Contains('Luqri-Setup-Windows-x64.exe') -or
+        -not $setupPackages.Contains('Luqri-Setup-Windows-arm64.exe')) {
+        throw 'Cannot generate v2 latest.json: both x64 and arm64 Setup installers are required.'
+    }
+    if (-not $MacOsDmg -or -not (Test-Path -LiteralPath $MacOsDmg)) {
+        throw 'Cannot generate v2 latest.json: provide -MacOsDmg pointing to the signed Luqri-macOS-arm64.dmg.'
+    }
+
+    $macHash = (Get-FileHash -LiteralPath $MacOsDmg -Algorithm SHA256).Hash.ToLowerInvariant()
+    $macSize = [int64](Get-Item -LiteralPath $MacOsDmg).Length
+
+    $manifestObj = [ordered]@{
+        schemaVersion = 2
+        version       = $detectedVersion
+        packages      = [ordered]@{
+            'Luqri-macOS-arm64.dmg'         = [ordered]@{ sha256 = $macHash; size = $macSize }
+            'Luqri-Setup-Windows-x64.exe'   = $setupPackages['Luqri-Setup-Windows-x64.exe']
+            'Luqri-Setup-Windows-arm64.exe' = $setupPackages['Luqri-Setup-Windows-arm64.exe']
         }
     }
 
-    $windowsArchMap[$architecture] = $archEntry
-}
-
-if ($Manifest -and $detectedVersion -and $windowsArchMap.Count -gt 0) {
-    $effectiveTag = if ($Tag) { $Tag } else { "v$detectedVersion" }
-    $manifestObj = [ordered]@{
-        schemaVersion       = 1
-        version             = $detectedVersion
-        tag                 = $effectiveTag
-        publishedAt         = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        releaseUrl          = "$cleanRepoUrl/releases/tag/$effectiveTag"
-        notes               = $Notes
-        minSupportedVersion = $MinSupportedVersion
-        windows             = $windowsArchMap
-    }
-
-    $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6) + "`n"
+    $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6).Replace("`r`n", "`n") + "`n"
     $latestJsonPath = Join-Path $outRoot 'latest.json'
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($latestJsonPath, $manifestJson, $utf8NoBom)
@@ -125,7 +130,7 @@ if ($Manifest -and $detectedVersion -and $windowsArchMap.Count -gt 0) {
     Write-Output $latestJsonPath
 }
 
-if (-not $KeepIntermediates) {
+if (-not $KeepIntermediates -and ([IO.Path]::GetFullPath($outRoot) -eq [IO.Path]::GetFullPath($defaultOutRoot))) {
     $normOutPrefix = ([IO.Path]::GetFullPath($outRoot)).TrimEnd('\') + '\'
     Get-Process -Name 'Luqri*' -ErrorAction SilentlyContinue | ForEach-Object {
         $proc = $_
