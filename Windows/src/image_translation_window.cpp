@@ -8,20 +8,23 @@ namespace {
 
 constexpr wchar_t kImgTransWndClass[] = L"Luqri.ImageTranslationWindow";
 
-constexpr UINT WM_APP_IMG_DESTROY_SELF = WM_APP + 71;
-constexpr UINT_PTR kTimerAnim = 1;
-constexpr UINT_PTR kTimerCopyReset = 2;
+constexpr UINT WM_APP_IMG_DESTROY_SELF     = WM_APP + 71;
+constexpr UINT WM_APP_IMG_CHECK_DEACTIVATE = WM_APP + 72;
+constexpr UINT_PTR kTimerAnim              = 1;
+constexpr UINT_PTR kTimerCopyReset         = 2;
 
-constexpr float kOuterPadDip    = 12.0f;
-constexpr float kHeaderHeightDip = 36.0f;
-constexpr float kPaneGapDip     = 10.0f;
-constexpr float kCardRadiusDip  = 9.0f;
-constexpr float kCardPadDip     = 8.0f;
-constexpr float kPaneLabelHDip  = 20.0f;
-constexpr float kMinWinWDip     = 340.0f;
-constexpr float kMinWinHDip     = 260.0f;
-constexpr float kBtnSizeDip     = 26.0f;
-constexpr float kBtnGapDip      = 4.0f;
+// Exact visual metrics shared with TranslationWindow for cohesive UI, feel, and proportions.
+constexpr float kOuterPadDip        = 11.0f;
+constexpr float kHeaderRowHeightDip = 26.0f;
+constexpr float kSectionGapDip      = 8.0f;
+constexpr float kCardRadiusDip      = 6.0f;
+constexpr float kBtnRadiusDip       = 4.5f;
+constexpr float kCardHeaderHDip     = 34.0f;
+constexpr float kCardPadDip         = 8.0f;
+constexpr float kBtnSizeDip         = 26.0f;
+constexpr float kBtnGapDip          = 4.0f;
+constexpr float kMinWinWDip         = 320.0f;
+constexpr float kMinWinHDip         = 240.0f;
 
 D2D1_RECT_F FitAspectRect(const D2D1_RECT_F& viewport, int imgW, int imgH) noexcept {
     float vw = std::max(1.0f, viewport.right - viewport.left);
@@ -57,14 +60,19 @@ ImageTranslationWindow::ImageTranslationWindow(std::function<Preferences()> getP
                                                std::function<void()> onHideAllWindows,
                                                std::function<void()> onQuitApp,
                                                std::function<void()> onCancelWork,
-                                               std::function<void()> onRetry)
+                                               std::function<void()> onRetry,
+                                               std::function<void(bool)> onShowOriginalChanged)
     : getPreferences_(std::move(getPreferences)),
       onOpenSettings_(std::move(onOpenSettings)),
       onHideAllWindows_(std::move(onHideAllWindows)),
       onQuitApp_(std::move(onQuitApp)),
       onCancelWork_(std::move(onCancelWork)),
-      onRetry_(std::move(onRetry)) {
+      onRetry_(std::move(onRetry)),
+      onShowOriginalChanged_(std::move(onShowOriginalChanged)) {
     palette_ = ThemePalette::Detect();
+    if (getPreferences_) {
+        showOriginal_ = getPreferences_().imageTranslateShowOriginal;
+    }
 }
 
 ImageTranslationWindow::~ImageTranslationWindow() {
@@ -102,7 +110,7 @@ bool ImageTranslationWindow::EnsureWindow() {
         kImgTransWndClass,
         L"Luqri 图片翻译",
         WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        0, 0, 560, 420,
+        0, 0, 480, 360,
         nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
 
@@ -130,20 +138,47 @@ void ImageTranslationWindow::SetPinned(bool pinned) {
     }
 }
 
-void ImageTranslationWindow::ComputeInitialSizeAndPosition(std::optional<POINT> anchorPt) {
+void ImageTranslationWindow::SetShowOriginal(bool show, bool notify) {
+    if (showOriginal_ == show) return;
+    showOriginal_ = show;
+    if (notify && onShowOriginalChanged_) {
+        onShowOriginalChanged_(showOriginal_);
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        CenterAndResize(std::nullopt);
+        Render();
+    }
+}
+
+void ImageTranslationWindow::CenterAndResize(std::optional<POINT> monitorPt) {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
+
     POINT pt{};
-    if (anchorPt.has_value()) {
-        pt = *anchorPt;
+    if (monitorPt.has_value()) {
+        pt = *monitorPt;
+        lastMonitorPt_ = pt;
+    } else if (IsVisible()) {
+        RECT rc{};
+        GetWindowRect(hwnd_, &rc);
+        pt.x = (rc.left + rc.right) / 2;
+        pt.y = (rc.top + rc.bottom) / 2;
+    } else if (lastMonitorPt_.has_value()) {
+        pt = *lastMonitorPt_;
     } else {
         GetCursorPos(&pt);
     }
+
     RECT work = GetMonitorWorkArea(pt);
-    // Temporarily move near target monitor to query its exact DPI scale.
-    SetWindowPos(hwnd_, nullptr,
-                 work.left + (work.right - work.left) / 2,
-                 work.top + (work.bottom - work.top) / 2,
-                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int cx = work.left + (work.right - work.left) / 2;
+    int cy = work.top + (work.bottom - work.top) / 2;
+
+    // Move to target monitor center first so GetWindowDpiScale returns that monitor's DPI.
+    UINT beforeDpi = GetDpiForWindow(hwnd_);
+    SetWindowPos(hwnd_, nullptr, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (GetDpiForWindow(hwnd_) != beforeDpi) {
+        ApplyTheme();
+    }
+
     float scale = GetWindowDpiScale(hwnd_);
     float workWDip = static_cast<float>(work.right - work.left) / scale;
     float workHDip = static_cast<float>(work.bottom - work.top) / scale;
@@ -151,45 +186,45 @@ void ImageTranslationWindow::ComputeInitialSizeAndPosition(std::optional<POINT> 
     float maxHDip = std::max(kMinWinHDip, workHDip * 0.84f);
 
     // Choose horizontal (side-by-side) for portrait/tall images, vertical (stacked) for landscape/square images.
-    sideBySide_ = (source_.height > source_.width);
+    sideBySide_ = showOriginal_ && (source_.height > source_.width);
+    bool stacked = showOriginal_ && !sideBySide_;
 
-    float natImgWDip = std::max(120.0f, static_cast<float>(source_.width) / scale);
-    float natImgHDip = std::max(80.0f, static_cast<float>(source_.height) / scale);
+    int refW = (!showOriginal_ && !translated_.Empty()) ? translated_.width : source_.width;
+    int refH = (!showOriginal_ && !translated_.Empty()) ? translated_.height : source_.height;
+    float natImgWDip = std::max(160.0f, static_cast<float>(refW) / scale);
+    float natImgHDip = std::max(100.0f, static_cast<float>(refH) / scale);
 
-    float chromeWDip = kOuterPadDip * 2.0f + (sideBySide_ ? (kPaneGapDip + kCardPadDip * 4.0f) : (kCardPadDip * 2.0f));
-    float chromeHDip = kOuterPadDip * 2.0f + kHeaderHeightDip +
-                       (sideBySide_ ? (kCardPadDip * 2.0f + kPaneLabelHDip)
-                                    : (kPaneGapDip + kCardPadDip * 4.0f + kPaneLabelHDip * 2.0f));
+    float chromeWDip = kOuterPadDip * 2.0f +
+                       (sideBySide_ ? (kSectionGapDip + kCardPadDip * 4.0f) : (kCardPadDip * 2.0f));
+    float chromeHDip = kOuterPadDip * 2.0f + kHeaderRowHeightDip + kSectionGapDip +
+                       (stacked ? (kSectionGapDip + (kCardHeaderHDip + kCardPadDip * 2.0f) * 2.0f)
+                                : (kCardHeaderHDip + kCardPadDip * 2.0f));
 
-    float availPaneWDip = sideBySide_ ? std::max(120.0f, (maxWDip - chromeWDip) * 0.5f)
-                                      : std::max(160.0f, maxWDip - chromeWDip);
-    float availPaneHDip = sideBySide_ ? std::max(120.0f, maxHDip - chromeHDip)
-                                      : std::max(90.0f, (maxHDip - chromeHDip) * 0.5f);
+    float availPaneWDip = sideBySide_ ? std::max(140.0f, (maxWDip - chromeWDip) * 0.5f)
+                                      : std::max(200.0f, maxWDip - chromeWDip);
+    float availPaneHDip = stacked ? std::max(100.0f, (maxHDip - chromeHDip) * 0.5f)
+                                  : std::max(140.0f, maxHDip - chromeHDip);
 
     float fitScale = std::min({1.0f, availPaneWDip / natImgWDip, availPaneHDip / natImgHDip});
-    float paneImgW = std::max(sideBySide_ ? 150.0f : 260.0f, natImgWDip * fitScale);
-    float paneImgH = std::max(sideBySide_ ? 160.0f : 100.0f, natImgHDip * fitScale);
+    float paneImgW = std::max(sideBySide_ ? 160.0f : 260.0f, natImgWDip * fitScale);
+    float paneImgH = std::max(stacked ? 110.0f : 140.0f, natImgHDip * fitScale);
 
     winWidthDip_ = std::clamp(
         chromeWDip + (sideBySide_ ? paneImgW * 2.0f : paneImgW),
         kMinWinWDip, maxWDip);
     winHeightDip_ = std::clamp(
-        chromeHDip + (sideBySide_ ? paneImgH : paneImgH * 2.0f),
+        chromeHDip + (stacked ? paneImgH * 2.0f : paneImgH),
         kMinWinHDip, maxHDip);
 
     int pxW = static_cast<int>(std::lround(winWidthDip_ * scale));
     int pxH = static_cast<int>(std::lround(winHeightDip_ * scale));
 
-    int x = pt.x - pxW / 2;
-    int y = pt.y + static_cast<int>(std::lround(14.0f * scale));
-    if (y + pxH > work.bottom - 12) {
-        y = pt.y - pxH - static_cast<int>(std::lround(14.0f * scale));
-    }
-    x = std::clamp(x, static_cast<int>(work.left) + 12, std::max(static_cast<int>(work.left) + 12, static_cast<int>(work.right) - pxW - 12));
-    y = std::clamp(y, static_cast<int>(work.top) + 12, std::max(static_cast<int>(work.top) + 12, static_cast<int>(work.bottom) - pxH - 12));
+    // Always center strictly within the monitor work area regardless of showOriginal_.
+    int x = work.left + ((work.right - work.left) - pxW) / 2;
+    int y = work.top + ((work.bottom - work.top) - pxH) / 2;
 
     SetWindowPos(hwnd_, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 x, y, pxW, pxH, SWP_NOACTIVATE);
+                 x, y, pxW, pxH, SWP_NOACTIVATE | SWP_NOCOPYBITS);
     renderer_.Resize(static_cast<UINT>(std::max(1, pxW)),
                      static_cast<UINT>(std::max(1, pxH)),
                      scale * 96.0f);
@@ -197,49 +232,62 @@ void ImageTranslationWindow::ComputeInitialSizeAndPosition(std::optional<POINT> 
 }
 
 void ImageTranslationWindow::RecalculateLayout() {
-    headerBounds_ = D2D1::RectF(0.0f, 0.0f, winWidthDip_, kHeaderHeightDip);
+    float left = kOuterPadDip;
+    float right = std::max(left + 120.0f, winWidthDip_ - kOuterPadDip);
+    float headerTop = kOuterPadDip;
 
-    float btnY = (kHeaderHeightDip - kBtnSizeDip) * 0.5f;
-    float rx = winWidthDip_ - kOuterPadDip;
-    closeBtnBounds_ = D2D1::RectF(rx - kBtnSizeDip, btnY, rx, btnY + kBtnSizeDip);
-    rx -= kBtnSizeDip + kBtnGapDip;
-    settingsBtnBounds_ = D2D1::RectF(rx - kBtnSizeDip, btnY, rx, btnY + kBtnSizeDip);
-    rx -= kBtnSizeDip + kBtnGapDip;
-    pinBtnBounds_ = D2D1::RectF(rx - kBtnSizeDip, btnY, rx, btnY + kBtnSizeDip);
-    rx -= kBtnSizeDip + kBtnGapDip;
-    copyBtnBounds_ = D2D1::RectF(rx - kBtnSizeDip, btnY, rx, btnY + kBtnSizeDip);
+    float bx = right;
+    closeBtnBounds_ = D2D1::RectF(bx - kBtnSizeDip, headerTop, bx, headerTop + kBtnSizeDip);
+    bx -= kBtnSizeDip + kBtnGapDip;
+    settingsBtnBounds_ = D2D1::RectF(bx - kBtnSizeDip, headerTop, bx, headerTop + kBtnSizeDip);
+    bx -= kBtnSizeDip + kBtnGapDip;
+    pinBtnBounds_ = D2D1::RectF(bx - kBtnSizeDip, headerTop, bx, headerTop + kBtnSizeDip);
+    bx -= kBtnSizeDip + kBtnGapDip;
+    copyBtnBounds_ = D2D1::RectF(bx - kBtnSizeDip, headerTop, bx, headerTop + kBtnSizeDip);
+    bx -= kBtnSizeDip + kBtnGapDip;
+    toggleOrigBtnBounds_ = D2D1::RectF(bx - kBtnSizeDip, headerTop, bx, headerTop + kBtnSizeDip);
 
-    float bodyTop = kHeaderHeightDip + 2.0f;
-    float bodyLeft = kOuterPadDip;
-    float bodyRight = std::max(bodyLeft + 100.0f, winWidthDip_ - kOuterPadDip);
+    headerBounds_ = D2D1::RectF(0.0f, 0.0f, toggleOrigBtnBounds_.left - 4.0f, headerTop + kHeaderRowHeightDip + 4.0f);
+
+    float bodyTop = headerTop + kHeaderRowHeightDip + kSectionGapDip;
     float bodyBottom = std::max(bodyTop + 100.0f, winHeightDip_ - kOuterPadDip);
-    float bodyW = bodyRight - bodyLeft;
+    float bodyW = right - left;
     float bodyH = bodyBottom - bodyTop;
 
-    if (sideBySide_) {
-        float halfW = std::max(60.0f, (bodyW - kPaneGapDip) * 0.5f);
-        sourceCardBounds_ = D2D1::RectF(bodyLeft, bodyTop, bodyLeft + halfW, bodyBottom);
-        resultCardBounds_ = D2D1::RectF(sourceCardBounds_.right + kPaneGapDip, bodyTop, bodyRight, bodyBottom);
+    if (!showOriginal_) {
+        sourceCardBounds_ = D2D1::RectF(0, 0, 0, 0);
+        sourceHeaderBounds_ = D2D1::RectF(0, 0, 0, 0);
+        sourceImgViewport_ = D2D1::RectF(0, 0, 0, 0);
+        resultCardBounds_ = D2D1::RectF(left, bodyTop, right, bodyBottom);
+    } else if (sideBySide_) {
+        float halfW = std::max(60.0f, (bodyW - kSectionGapDip) * 0.5f);
+        sourceCardBounds_ = D2D1::RectF(left, bodyTop, left + halfW, bodyBottom);
+        resultCardBounds_ = D2D1::RectF(sourceCardBounds_.right + kSectionGapDip, bodyTop, right, bodyBottom);
     } else {
-        float halfH = std::max(60.0f, (bodyH - kPaneGapDip) * 0.5f);
-        sourceCardBounds_ = D2D1::RectF(bodyLeft, bodyTop, bodyRight, bodyTop + halfH);
-        resultCardBounds_ = D2D1::RectF(bodyLeft, sourceCardBounds_.bottom + kPaneGapDip, bodyRight, bodyBottom);
+        float halfH = std::max(60.0f, (bodyH - kSectionGapDip) * 0.5f);
+        sourceCardBounds_ = D2D1::RectF(left, bodyTop, right, bodyTop + halfH);
+        resultCardBounds_ = D2D1::RectF(left, sourceCardBounds_.bottom + kSectionGapDip, right, bodyBottom);
     }
 
-    sourceImgViewport_ = D2D1::RectF(
-        sourceCardBounds_.left + kCardPadDip,
-        sourceCardBounds_.top + kCardPadDip + kPaneLabelHDip,
-        sourceCardBounds_.right - kCardPadDip,
-        sourceCardBounds_.bottom - kCardPadDip);
-    resultImgViewport_ = D2D1::RectF(
-        resultCardBounds_.left + kCardPadDip,
-        resultCardBounds_.top + kCardPadDip + kPaneLabelHDip,
-        resultCardBounds_.right - kCardPadDip,
-        resultCardBounds_.bottom - kCardPadDip);
+    if (showOriginal_) {
+        sourceHeaderBounds_ = D2D1::RectF(sourceCardBounds_.left, sourceCardBounds_.top,
+                                          sourceCardBounds_.right, sourceCardBounds_.top + kCardHeaderHDip);
+        sourceImgViewport_ = D2D1::RectF(sourceCardBounds_.left + kCardPadDip,
+                                         sourceHeaderBounds_.bottom + kCardPadDip,
+                                         sourceCardBounds_.right - kCardPadDip,
+                                         sourceCardBounds_.bottom - kCardPadDip);
+    }
+
+    resultHeaderBounds_ = D2D1::RectF(resultCardBounds_.left, resultCardBounds_.top,
+                                      resultCardBounds_.right, resultCardBounds_.top + kCardHeaderHDip);
+    resultImgViewport_ = D2D1::RectF(resultCardBounds_.left + kCardPadDip,
+                                     resultHeaderBounds_.bottom + kCardPadDip,
+                                     resultCardBounds_.right - kCardPadDip,
+                                     resultCardBounds_.bottom - kCardPadDip);
 
     float rcx = (resultImgViewport_.left + resultImgViewport_.right) * 0.5f;
     float rcy = (resultImgViewport_.top + resultImgViewport_.bottom) * 0.5f;
-    retryBtnBounds_ = D2D1::RectF(rcx - 36.0f, rcy + 18.0f, rcx + 36.0f, rcy + 44.0f);
+    retryBtnBounds_ = D2D1::RectF(rcx - 36.0f, rcy + 16.0f, rcx + 36.0f, rcy + 42.0f);
 }
 
 void ImageTranslationWindow::RebuildBitmaps() {
@@ -267,9 +315,13 @@ void ImageTranslationWindow::UpdateAnimationTimer() {
 
 int ImageTranslationWindow::BeginTranslation(const RawBitmap& sourceImage,
                                              std::string_view subtitle,
-                                             std::optional<POINT> anchorPt) {
+                                             std::optional<POINT> monitorPt) {
     bool wasVisible = IsVisible();
     if (!EnsureWindow()) return 0;
+
+    if (getPreferences_) {
+        showOriginal_ = getPreferences_().imageTranslateShowOriginal;
+    }
 
     ThemePalette latest = ThemePalette::Detect();
     if (latest.dark != palette_.dark) {
@@ -280,7 +332,7 @@ int ImageTranslationWindow::BeginTranslation(const RawBitmap& sourceImage,
     ++sequence_;
     state_ = State::Loading;
     subtitle_ = ToWide(subtitle);
-    statusText_ = L"正在翻译图片…";
+    statusText_ = L"正在翻译图片";
     errorText_.clear();
     copiedFlash_ = false;
     source_ = sourceImage;
@@ -288,11 +340,10 @@ int ImageTranslationWindow::BeginTranslation(const RawBitmap& sourceImage,
     sourceBmp_.Reset();
     translatedBmp_.Reset();
     bitmapsDirty_ = true;
-    lastAnchor_ = anchorPt;
     hoveredZone_ = HitZone::None;
     pressedZone_ = HitZone::None;
 
-    ComputeInitialSizeAndPosition(anchorPt);
+    CenterAndResize(monitorPt);
 
     if (!wasVisible || IsWindowCloaked(hwnd_)) {
         SetWindowCloaked(hwnd_, true);
@@ -373,19 +424,27 @@ void ImageTranslationWindow::Destroy() noexcept {
 
 void ImageTranslationWindow::RefreshPreferences() {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
+    bool changed = false;
     ThemePalette latest = ThemePalette::Detect();
     if (latest.dark != palette_.dark) {
         palette_ = latest;
         ApplyTheme();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        changed = true;
     }
+    if (getPreferences_) {
+        bool wantOrig = getPreferences_().imageTranslateShowOriginal;
+        if (wantOrig != showOriginal_) {
+            SetShowOriginal(wantOrig, false);
+            return;
+        }
+    }
+    if (changed) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ImageTranslationWindow::CopyResultImage() {
     if (state_ != State::Ready || translated_.Empty()) return;
     if (WriteClipboardImage(hwnd_, translated_.width, translated_.height, translated_.bgra.data())) {
         copiedFlash_ = true;
-        copiedUntilTick_ = TickMs() + 1400;
         if (hwnd_) {
             SetTimer(hwnd_, kTimerCopyReset, 1450, nullptr);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -417,14 +476,27 @@ void ImageTranslationWindow::ShowPaneContextMenu(float dipX, float dipY) {
     copySrc.enabled = !source_.Empty();
     items.push_back(std::move(copySrc));
 
+    PopupMenuItem sep;
+    sep.isSeparator = true;
+    sep.enabled = false;
+    items.push_back(std::move(sep));
+
+    PopupMenuItem toggleItem;
+    toggleItem.id = 3;
+    toggleItem.title = showOriginal_ ? L"隐藏原图" : L"显示原图";
+    toggleItem.iconResId = IDR_SVG_IMAGE;
+    toggleItem.accentIcon = false;
+    items.push_back(std::move(toggleItem));
+
     float scale = GetWindowDpiScale(hwnd_);
     POINT pt{static_cast<int>(std::lround(dipX * scale)), static_cast<int>(std::lround(dipY * scale))};
     ClientToScreen(hwnd_, &pt);
 
-    PopupMenu::Show(hwnd_, pt, 132.0f, std::move(items), palette_,
+    PopupMenu::Show(hwnd_, pt, 136.0f, std::move(items), palette_,
         [this](int id) {
             if (id == 1) CopyResultImage();
             else if (id == 2) CopySourceImage();
+            else if (id == 3) SetShowOriginal(!showOriginal_, true);
         });
 }
 
@@ -439,104 +511,128 @@ void ImageTranslationWindow::Render() {
         RebuildBitmaps();
     }
 
+    bool animEnabled = IsClientAnimationEnabled();
+    float sweepPhase = static_cast<float>((TickMs() % 1250ULL)) / 1250.0f;
+    D2D1_COLOR_F sweepPeak = palette_.dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : palette_.ink;
+
     renderer_.Clear(palette_.translationSurface);
-    renderer_.SetClearTypeText(true);
-
-    // Header
-    float midY = kHeaderHeightDip * 0.5f;
-    D2D1_RECT_F iconRc = D2D1::RectF(kOuterPadDip, midY - 7.5f, kOuterPadDip + 15.0f, midY + 7.5f);
-    renderer_.DrawSvg(IDR_SVG_IMAGE, iconRc, palette_.translationAccent, 1.40f);
-
-    std::wstring title = L"图片翻译";
-    D2D1_SIZE_F titleSz = renderer_.MeasureText(title, 120.0f, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
-    renderer_.DrawTextStr(title,
-                          D2D1::RectF(iconRc.right + 7.0f, 0.0f, iconRc.right + 7.0f + titleSz.width + 4.0f, kHeaderHeightDip),
-                          13.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-
-    if (!subtitle_.empty()) {
-        float subLeft = iconRc.right + 16.0f + std::ceil(titleSz.width);
-        float subRight = copyBtnBounds_.left - 8.0f;
-        if (subRight > subLeft + 30.0f) {
-            renderer_.DrawTextStr(subtitle_,
-                                  D2D1::RectF(subLeft, 0.0f, subRight, kHeaderHeightDip),
-                                  11.5f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
-                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-        }
+    if (!hasDwmBorder_) {
+        renderer_.StrokeRounded(D2D1::RectF(0.0f, 0.0f, winWidthDip_, winHeightDip_),
+                                0.0f, palette_.translationOutline, 1.0f);
     }
 
-    auto drawHeaderBtn = [&](const D2D1_RECT_F& rc, HitZone zone, int svgId, bool active, bool enabled, bool dangerHover = false) {
+    // Identical icon button style to TranslationWindow::Render()
+    auto drawPanelIconBtn = [&](const D2D1_RECT_F& rc, int svgId, float iconSz,
+                                HitZone zone, bool enabled, bool prominent) {
         bool hov = enabled && (hoveredZone_ == zone);
-        bool prs = enabled && (pressedZone_ == zone);
-        if (hov || active) {
-            D2D1_COLOR_F bg = dangerHover && hov
-                ? WithAlpha(palette_.danger, prs ? 0.28f : 0.16f)
-                : (active ? WithAlpha(palette_.translationAccent, palette_.dark ? 0.22f : 0.12f)
-                          : (prs ? palette_.controlPillHover : palette_.controlPill));
-            renderer_.FillRounded(rc, 6.0f, bg);
+        bool prs = hov && (pressedZone_ == zone);
+
+        if (prominent) {
+            renderer_.FillRounded(rc, kBtnRadiusDip, palette_.translationAccent);
+            if (prs) {
+                renderer_.FillRounded(rc, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f));
+            } else if (hov) {
+                renderer_.FillRounded(rc, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f));
+            }
+        } else if (prs) {
+            renderer_.FillRounded(rc, kBtnRadiusDip, WithAlpha(palette_.ink, 0.14f));
+        } else if (hov) {
+            renderer_.FillRounded(rc, kBtnRadiusDip, WithAlpha(palette_.ink, 0.075f));
         }
-        D2D1_COLOR_F col = !enabled ? WithAlpha(palette_.muted, 0.35f)
-            : (dangerHover && hov ? palette_.danger
-               : (active ? palette_.translationAccent : (hov ? palette_.ink : palette_.muted)));
+
+        D2D1_COLOR_F iconColor = prominent
+                                     ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                     : (enabled ? palette_.ink : WithAlpha(palette_.ink, 0.42f));
         float cx = (rc.left + rc.right) * 0.5f;
         float cy = (rc.top + rc.bottom) * 0.5f;
-        renderer_.DrawSvg(svgId, D2D1::RectF(cx - 6.8f, cy - 6.8f, cx + 6.8f, cy + 6.8f), col, 1.40f);
+        float half = iconSz * 0.5f;
+        renderer_.DrawSvg(svgId,
+                          D2D1::RectF(cx - half, cy - half, cx + half, cy + half),
+                          iconColor, 1.25f);
     };
+
+    // 1. Header bar: "图片翻译" + ToggleOriginal / Copy / Pin / Settings / Close
+    renderer_.DrawTextStr(L"图片翻译",
+                          D2D1::RectF(kOuterPadDip, kOuterPadDip,
+                                      toggleOrigBtnBounds_.left - 8.0f, kOuterPadDip + kHeaderRowHeightDip),
+                          14.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 
     bool canCopy = (state_ == State::Ready && !translated_.Empty());
-    drawHeaderBtn(copyBtnBounds_, HitZone::CopyBtn, copiedFlash_ ? IDR_SVG_CHECK : IDR_SVG_COPY, copiedFlash_, canCopy);
-    drawHeaderBtn(pinBtnBounds_, HitZone::PinBtn, IDR_SVG_PIN, pinned_, true);
-    drawHeaderBtn(settingsBtnBounds_, HitZone::SettingsBtn, IDR_SVG_SETTINGS_2, false, true);
-    drawHeaderBtn(closeBtnBounds_, HitZone::CloseBtn, IDR_SVG_X, false, true, true);
+    drawPanelIconBtn(toggleOrigBtnBounds_, IDR_SVG_IMAGE, 14.0f, HitZone::ToggleOrigBtn, true, showOriginal_);
+    drawPanelIconBtn(copyBtnBounds_, copiedFlash_ ? IDR_SVG_CHECK : IDR_SVG_COPY, 14.0f, HitZone::CopyBtn, canCopy, false);
+    drawPanelIconBtn(pinBtnBounds_, IDR_SVG_PIN, 14.0f, HitZone::PinBtn, true, pinned_);
+    drawPanelIconBtn(settingsBtnBounds_, IDR_SVG_SETTINGS, 14.0f, HitZone::SettingsBtn, true, false);
+    drawPanelIconBtn(closeBtnBounds_, IDR_SVG_X, 16.0f, HitZone::CloseBtn, true, false);
 
-    // Cards
-    auto drawPaneCard = [&](const D2D1_RECT_F& cardRc, const wchar_t* label) {
-        renderer_.FillRounded(cardRc, kCardRadiusDip, palette_.translationCard);
-        renderer_.StrokeRounded(cardRc, kCardRadiusDip, palette_.translationOutline, 1.0f);
-        renderer_.DrawTextStr(label,
-                              D2D1::RectF(cardRc.left + kCardPadDip + 2.0f, cardRc.top + 5.0f,
-                                          cardRc.right - kCardPadDip, cardRc.top + kCardPadDip + kPaneLabelHDip - 2.0f),
-                              11.5f, palette_.muted, DWRITE_FONT_WEIGHT_MEDIUM);
+    // 2. Borderless pane cards matching TranslationWindow result cards (accent icon + title + 1px divider)
+    auto drawCardShell = [&](const D2D1_RECT_F& cRc, const D2D1_RECT_F& hRc, int iconId,
+                             const wchar_t* title, const std::wstring& rightNote) {
+        renderer_.FillRounded(cRc, kCardRadiusDip, palette_.translationCard);
+        float hMidY = (hRc.top + hRc.bottom) * 0.5f;
+        D2D1_RECT_F icRc = D2D1::RectF(hRc.left + 10.0f, hMidY - 7.0f,
+                                       hRc.left + 24.0f, hMidY + 7.0f);
+        renderer_.DrawSvg(iconId, icRc, palette_.translationAccent, 1.25f);
+
+        D2D1_SIZE_F tSz = renderer_.MeasureText(title, 120.0f, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
+        float titleRight = std::min(hRc.right - 10.0f, icRc.right + 8.0f + std::ceil(tSz.width) + 4.0f);
+        renderer_.DrawTextStr(title,
+                              D2D1::RectF(icRc.right + 8.0f, hRc.top, titleRight, hRc.bottom),
+                              14.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
+
+        if (!rightNote.empty() && hRc.right - 10.0f > titleRight + 24.0f) {
+            renderer_.DrawTextStr(rightNote,
+                                  D2D1::RectF(titleRight + 8.0f, hRc.top, hRc.right - 10.0f, hRc.bottom),
+                                  12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
+                                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
+        }
+
+        float divY = std::round(hRc.bottom) + 0.5f;
+        renderer_.DrawLine(cRc.left + 10.0f, divY, cRc.right - 10.0f, divY, palette_.line, 1.0f);
     };
 
-    drawPaneCard(sourceCardBounds_, L"原图");
-    drawPaneCard(resultCardBounds_, L"译图");
-
     ID2D1RenderTarget* rt = renderer_.Target();
-    if (rt && sourceBmp_) {
-        D2D1_RECT_F dst = FitAspectRect(sourceImgViewport_, source_.width, source_.height);
-        rt->DrawBitmap(sourceBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if (showOriginal_) {
+        drawCardShell(sourceCardBounds_, sourceHeaderBounds_, IDR_SVG_IMAGE, L"原图", {});
+        if (rt && sourceBmp_) {
+            D2D1_RECT_F dst = FitAspectRect(sourceImgViewport_, source_.width, source_.height);
+            rt->DrawBitmap(sourceBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
     }
 
+    drawCardShell(resultCardBounds_, resultHeaderBounds_, IDR_SVG_LANGUAGES, L"译图", subtitle_);
     if (state_ == State::Ready && rt && translatedBmp_) {
         D2D1_RECT_F dst = FitAspectRect(resultImgViewport_, translated_.width, translated_.height);
         rt->DrawBitmap(translatedBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else if (state_ == State::Loading) {
-        float phase = static_cast<float>(std::fmod(HighResTimeSeconds() * 0.65, 1.0));
-        renderer_.DrawSweepText(statusText_.empty() ? L"正在翻译图片…" : statusText_,
-                                resultImgViewport_, 13.5f,
-                                palette_.muted, palette_.ink, phase);
+        std::wstring msg = statusText_.empty() ? L"正在翻译图片" : statusText_;
+        if (animEnabled) {
+            renderer_.DrawSweepText(msg, resultImgViewport_, 14.0f, palette_.muted, sweepPeak, sweepPhase);
+        } else {
+            renderer_.DrawTextStr(msg, resultImgViewport_, 14.0f, palette_.muted,
+                                  DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
     } else if (state_ == State::Failed) {
         D2D1_RECT_F errRc = D2D1::RectF(resultImgViewport_.left + 12.0f, resultImgViewport_.top + 8.0f,
                                         resultImgViewport_.right - 12.0f, retryBtnBounds_.top - 8.0f);
         renderer_.DrawTextStr(errorText_.empty() ? L"图片翻译失败。" : errorText_,
-                              errRc, 12.5f, palette_.danger, DWRITE_FONT_WEIGHT_NORMAL,
+                              errRc, 13.0f, palette_.danger, DWRITE_FONT_WEIGHT_NORMAL,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                               true, true);
         if (onRetry_) {
             bool hov = (hoveredZone_ == HitZone::RetryBtn);
-            bool prs = (pressedZone_ == HitZone::RetryBtn);
-            renderer_.FillRounded(retryBtnBounds_, 6.0f,
-                                  prs ? palette_.controlPillHover : (hov ? palette_.hover : palette_.buttonFill));
-            renderer_.StrokeRounded(retryBtnBounds_, 6.0f, palette_.line, 1.0f);
-            renderer_.DrawTextStr(L"重试", retryBtnBounds_, 12.5f, palette_.ink,
-                                  DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER,
+            bool prs = hov && (pressedZone_ == HitZone::RetryBtn);
+            renderer_.FillRounded(retryBtnBounds_, kBtnRadiusDip, palette_.translationAccent);
+            if (prs) {
+                renderer_.FillRounded(retryBtnBounds_, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f));
+            } else if (hov) {
+                renderer_.FillRounded(retryBtnBounds_, kBtnRadiusDip, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f));
+            }
+            renderer_.DrawTextStr(L"重试", retryBtnBounds_, 13.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+                                  DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
                                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-    }
-
-    if (!hasDwmBorder_) {
-        renderer_.StrokeRounded(D2D1::RectF(0.5f, 0.5f, winWidthDip_ - 0.5f, winHeightDip_ - 0.5f),
-                                0.0f, palette_.translationOutline, 1.0f);
     }
 
     if (!renderer_.EndDraw()) {
@@ -553,19 +649,22 @@ void ImageTranslationWindow::UpdateHover(float dipX, float dipY) {
     std::wstring tip;
     if (ContainsPoint(closeBtnBounds_, dipX, dipY)) {
         next = HitZone::CloseBtn;
-        tip = L"关闭 (Esc)";
+        tip = L"关闭";
     } else if (ContainsPoint(settingsBtnBounds_, dipX, dipY)) {
         next = HitZone::SettingsBtn;
         tip = L"设置";
     } else if (ContainsPoint(pinBtnBounds_, dipX, dipY)) {
         next = HitZone::PinBtn;
-        tip = pinned_ ? L"取消置顶" : L"置顶窗口";
+        tip = pinned_ ? L"取消置顶" : L"置顶";
     } else if (ContainsPoint(copyBtnBounds_, dipX, dipY)) {
         next = HitZone::CopyBtn;
-        tip = copiedFlash_ ? L"已复制译图" : L"复制译图 (Ctrl+C)";
+        tip = copiedFlash_ ? L"已复制译图" : L"复制译图";
+    } else if (ContainsPoint(toggleOrigBtnBounds_, dipX, dipY)) {
+        next = HitZone::ToggleOrigBtn;
+        tip = showOriginal_ ? L"隐藏原图" : L"显示原图";
     } else if (state_ == State::Failed && onRetry_ && ContainsPoint(retryBtnBounds_, dipX, dipY)) {
         next = HitZone::RetryBtn;
-    } else if (ContainsPoint(sourceCardBounds_, dipX, dipY)) {
+    } else if (showOriginal_ && ContainsPoint(sourceCardBounds_, dipX, dipY)) {
         next = HitZone::SourcePane;
     } else if (ContainsPoint(resultCardBounds_, dipX, dipY)) {
         next = HitZone::ResultPane;
@@ -603,6 +702,9 @@ void ImageTranslationWindow::OnLeftButtonUp(float dipX, float dipY) {
 
     if (wasPressed != hoveredZone_) return;
     switch (wasPressed) {
+        case HitZone::ToggleOrigBtn:
+            SetShowOriginal(!showOriginal_, true);
+            break;
         case HitZone::CopyBtn:
             CopyResultImage();
             break;
@@ -739,11 +841,7 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
 
         case WM_KEYDOWN: {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE) {
-                self->Dismiss();
-                return 0;
-            }
-            if (ctrl && (wParam == 'W' || wParam == 'w')) {
+            if (wParam == VK_ESCAPE || (ctrl && (wParam == 'W' || wParam == 'w'))) {
                 self->Dismiss();
                 return 0;
             }
@@ -759,10 +857,20 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
         }
 
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && !self->pinned_ && !PopupMenu::IsOpen()) {
-                self->Dismiss();
+            if (LOWORD(wParam) == WA_INACTIVE && !self->pinned_) {
+                PostMessageW(hwnd, WM_APP_IMG_CHECK_DEACTIVATE, 0, 0);
             }
             return 0;
+
+        case WM_APP_IMG_CHECK_DEACTIVATE: {
+            if (!self->pinned_ && self->IsVisible() && !PopupMenu::IsOpen()) {
+                HWND fg = GetForegroundWindow();
+                if (fg != hwnd && !IsChild(hwnd, fg)) {
+                    self->Dismiss();
+                }
+            }
+            return 0;
+        }
 
         case WM_TIMER:
             if (wParam == kTimerAnim) {

@@ -147,6 +147,11 @@ ImageTranslationWindow& FrontendApp::EnsureImageTranslationWindow() {
                     RawBitmap copy = imageTranslationWindow_->SourceImage();
                     StartImageTranslationJob(std::move(copy), lastImageAnchor_);
                 }
+            },
+            [this](bool showOriginal) {
+                preferences_.imageTranslateShowOriginal = showOriginal;
+                try { preferences_.Save(); } catch (...) {}
+                if (settingsWindow_) settingsWindow_->ReloadPreferences();
             });
     }
     return *imageTranslationWindow_;
@@ -508,7 +513,7 @@ void FrontendApp::ExecuteImageTranslateCommand(POINT anchor) {
     CancellationToken captureToken = cancelSrc->Token();
 
     int maxDim = (preferences_.imageTranslateMode == ImageTranslateMode::Stitched &&
-                  preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr) == CloudProvider::WindowsOcr)
+                  preferences_.ActiveImageStitchOcrProvider() == CloudProvider::WindowsOcr)
                      ? WindowsOcr::kMaximumDimension
                      : OcrImage::kMaximumDimension;
     auto captured = screenCapture_.SelectRegion(false, maxDim);
@@ -613,19 +618,19 @@ void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
         return;
     }
 
-    // Stitched mode: local OCR (with bounds) -> text translation -> render onto original image
-    CloudProvider ocrProv = prefs.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
-    auto enabledTrans = prefs.EnabledTranslationSuppliers();
-    std::string transName = enabledTrans.empty() ? "未启用翻译" : enabledTrans.front().DisplayName();
+    // Stitched mode: selected OCR (with bounds) -> selected translation -> render onto original image
+    CloudProvider ocrProv = prefs.ActiveImageStitchOcrProvider();
+    auto transSupOpt = prefs.ActiveImageStitchTranslationSupplier();
+    std::string transName = transSupOpt.has_value() ? transSupOpt->DisplayName() : "未配置翻译";
     std::string subtitle = "拼接 · " + CloudProviderName(ocrProv) + " + " + transName;
     int seq = EnsureImageTranslationWindow().BeginTranslation(bitmap, subtitle, anchor);
 
-    if (enabledTrans.empty()) {
-        imageTranslationWindow_->FailTranslation(seq, "请先在设置「翻译服务」中启用至少一个翻译供应商。");
+    if (!transSupOpt.has_value()) {
+        imageTranslationWindow_->FailTranslation(seq, "请先在设置「供应商」中配置可用的翻译服务。");
         return;
     }
 
-    SupplierConfig transSup = enabledTrans.front();
+    SupplierConfig transSup = std::move(*transSupOpt);
     ++activeImageJobs_;
     busyGraceUntilTick_ = TickMs() + 60000;
     HWND hostHwnd = msgHwnd_;
@@ -650,7 +655,7 @@ void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
         out->sequence = seq;
         try {
             // 1. OCR with bounding boxes
-            postStatus("正在识别文字…");
+            postStatus("正在识别文字");
             std::vector<OcrLine> lines;
             if (ocrProv == CloudProvider::WindowsOcr) {
                 lines = WindowsOcr::RecognizeLines(bmp, prefs.source, workToken);
@@ -685,7 +690,7 @@ void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
             }
 
             // 2. Translate blocks
-            postStatus("正在翻译文字…");
+            postStatus("正在翻译文字");
             if (!session) throw AppError("Luqri 后台进程已断开。");
             const TranslationLanguage* srcLang = prefs.source.empty()
                 ? nullptr
@@ -736,7 +741,7 @@ void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
             workToken.ThrowIfCancelled();
 
             // 3. Render translated image locally
-            postStatus("正在合成图片…");
+            postStatus("正在合成图片");
             out->translatedImage = ImageTranslator::RenderTranslatedImage(bmp, blocks, workToken);
         } catch (const OperationCancelledError&) {
             if (workToken.IsCancelled()) out->cancelled = true;
