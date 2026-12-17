@@ -27,7 +27,9 @@ enum class WindowAction : int {
     ApplyUpdate = 16,
     PreferencesUpdated = 17,
     Prewarm = 18,
-    CancelUpdate = 19
+    CancelUpdate = 19,
+    TranslateImage = 20,
+    CheckCapabilities = 21
 };
 
 struct WindowMessage {
@@ -41,6 +43,8 @@ struct WindowMessage {
     CloudProvider provider = CloudProvider::Volcengine;
     std::string supplierId;
     bool ocr = false;
+    UsageKind usageKind = UsageKind::Translation;
+    bool returnLines = false;
     bool cached = false;
     std::optional<std::string> text;
     std::string source;
@@ -53,6 +57,7 @@ struct WindowMessage {
     std::optional<Shortcut> binding;
     std::vector<luqri::Command> unavailable;
     std::optional<UpdateStatusSnapshot> updateStatus;
+    std::optional<ProviderCapabilities> capabilities;
 
     [[nodiscard]] JsonValue ToJson() const;
     static WindowMessage FromJson(const JsonValue& j);

@@ -693,6 +693,13 @@ const VolcengineService::Operation& VolcOpTranslate() {
     return kOp;
 }
 
+const VolcengineService::Operation& VolcOpTranslateImage() {
+    static constexpr VolcengineService::Operation kOp{
+        "translate.volcengineapi.com", "TranslateImage", "2020-07-01", "translate", "application/json"
+    };
+    return kOp;
+}
+
 const VolcengineService::Operation& VolcOpOcr() {
     static constexpr VolcengineService::Operation kOp{
         "visual.volcengineapi.com", "MultiLanguageOCR", "2022-08-31", "cv", "application/x-www-form-urlencoded"
@@ -756,6 +763,75 @@ double ParseVolcengineBillingRow(const JsonValue& row) {
     return (*parsed) * multiplier;
 }
 
+bool IsAuthFailureMessage(std::string_view msg) {
+    return ContainsCaseInsensitive(msg, "InvalidAccessKey") ||
+           ContainsCaseInsensitive(msg, "SignatureDoesNotMatch") ||
+           ContainsCaseInsensitive(msg, "AccessKeyNotFound") ||
+           ContainsCaseInsensitive(msg, "InvalidCredential") ||
+           ContainsCaseInsensitive(msg, "AuthFailure") ||
+           ContainsCaseInsensitive(msg, "IncompleteSignature") ||
+           ContainsCaseInsensitive(msg, "InvalidSecurityToken") ||
+           msg.find("密钥无效") != std::string_view::npos;
+}
+
+bool IsServiceDisabledMessage(std::string_view msg) {
+    return ContainsCaseInsensitive(msg, "ServiceNotOpen") ||
+           ContainsCaseInsensitive(msg, "ocrServiceNotOpen") ||
+           ContainsCaseInsensitive(msg, "NotOpened") ||
+           ContainsCaseInsensitive(msg, "not open") ||
+           ContainsCaseInsensitive(msg, "AccountNotActivated") ||
+           ContainsCaseInsensitive(msg, "Unsubscribed") ||
+           ContainsCaseInsensitive(msg, "AccessDenied") ||
+           ContainsCaseInsensitive(msg, "Unauthorized") ||
+           ContainsCaseInsensitive(msg, "Forbidden") ||
+           ContainsCaseInsensitive(msg, "NoPermission") ||
+           ContainsCaseInsensitive(msg, "NotAuthorized") ||
+           ContainsCaseInsensitive(msg, "Arrearage") ||
+           ContainsCaseInsensitive(msg, "Arrears") ||
+           ContainsCaseInsensitive(msg, "InvalidAccountStatus") ||
+           msg.find("10010") != std::string_view::npos ||
+           msg.find("10013") != std::string_view::npos ||
+           msg.find("50200") != std::string_view::npos ||
+           msg.find("50400") != std::string_view::npos ||
+           msg.find("未开通") != std::string_view::npos ||
+           msg.find("尚未开通") != std::string_view::npos ||
+           msg.find("无权限") != std::string_view::npos ||
+           msg.find("未授权") != std::string_view::npos ||
+           msg.find("欠费") != std::string_view::npos;
+}
+
+double ParseVolcengineImageBillingRow(const JsonValue& row) {
+    std::string productZh  = Trim(row.Str("ProductZh"));
+    std::string product    = Trim(row.Str("Product"));
+    std::string configName = Trim(row.Str("ConfigName"));
+    std::string element    = Trim(row.Str("Element"));
+    std::string unit       = Trim(row.Str("Unit"));
+
+    auto matchLabel = [](std::string_view s) {
+        return s.find("图片翻译") != std::string_view::npos ||
+               ContainsCaseInsensitive(s, "translateimage") ||
+               ContainsCaseInsensitive(s, "imagetranslation") ||
+               ContainsCaseInsensitive(s, "image_translation") ||
+               ContainsCaseInsensitive(s, "image-translation") ||
+               ContainsCaseInsensitive(s, "image translation");
+    };
+    if (!matchLabel(productZh) && !matchLabel(product) && !matchLabel(configName) && !matchLabel(element)) {
+        return 0.0;
+    }
+
+    double multiplier = 1.0;
+    if (unit == "千张" || unit == "千次") multiplier = 1000.0;
+    else if (unit == "万张" || unit == "万次") multiplier = 10000.0;
+
+    const JsonValue& countField = row.Field("Count");
+    if (countField.IsNull()) return 0.0;
+    std::string numStr = countField.IsString() ? Trim(countField.AsString()) : Trim(countField.RawNumber());
+    if (numStr.empty() || numStr == "-") return 0.0;
+    auto parsed = TryParseDouble(numStr);
+    if (!parsed || *parsed < 0.0) return 0.0;
+    return (*parsed) * multiplier;
+}
+
 OcrRect ParseVolcOcrRect(const JsonValue& rectArr) {
     OcrRect out;
     if (!rectArr.IsArray() || rectArr.Size() != 4) return out;
@@ -774,6 +850,8 @@ VolcengineService::VolcengineService(const HttpClient& client)
     : client_(client),
       translationQuota_("volcengine-translate", "火山引擎机器翻译", kFreeCharacters, "字符",
                         [](const std::exception& e) { return CloudServices::DescribeError("火山引擎", e); }),
+      imageQuota_("volcengine-image", "火山引擎图片翻译", kFreeImageCalls, "次",
+                  [](const std::exception& e) { return CloudServices::DescribeError("火山引擎", e); }),
       ocrUsage_([this](const Credentials& c, int64_t b, int64_t e, const CancellationToken& t) {
           return QueryOcrUsage(c, b, e, t);
       }, [](const std::exception& e) {
@@ -831,10 +909,10 @@ std::string VolcengineService::Translate(std::string_view text,
     return result;
 }
 
-std::string VolcengineService::Recognize(std::span<const uint8_t> formPayload,
-                                         const Credentials& credentials,
-                                         const CancellationToken& token) {
-    std::string text = ocrUsage_.Send(credentials, [&]() -> std::pair<std::string, std::string> {
+std::vector<OcrLine> VolcengineService::RecognizeLines(std::span<const uint8_t> formPayload,
+                                                       const Credentials& credentials,
+                                                       const CancellationToken& token) {
+    std::string serialized = ocrUsage_.Send(credentials, [&]() -> std::pair<std::string, std::string> {
         // Keep response after dispatch so accepted request ID is recorded accurately.
         JsonValue root = SendSigned(VolcOpOcr(), formPayload, credentials, CancellationToken{});
         bool hasCode = false;
@@ -859,29 +937,196 @@ std::string VolcengineService::Recognize(std::span<const uint8_t> formPayload,
             if (lineText.empty()) continue;
             lines.push_back(OcrLine{std::move(lineText), ParseVolcOcrRect(item.Field("rect"))});
         }
-        return {root.Str("request_id"), OcrLine::Paragraphs(lines)};
+        return {root.Str("request_id"), OcrLine::SerializeList(lines)};
     }, token);
 
+    auto lines = OcrLine::DeserializeList(serialized);
+    if (lines.empty()) throw AppError("选区中没有识别到文字。");
+    return lines;
+}
+
+std::string VolcengineService::Recognize(std::span<const uint8_t> formPayload,
+                                         const Credentials& credentials,
+                                         const CancellationToken& token) {
+    auto lines = RecognizeLines(formPayload, credentials, token);
+    std::string text = OcrLine::Paragraphs(lines);
     if (text.empty()) throw AppError("选区中没有识别到文字。");
     return text;
 }
 
-std::optional<UsageSnapshot> VolcengineService::ReadUsage(bool ocr, bool cached,
+std::vector<uint8_t> VolcengineService::TranslateImage(std::span<const uint8_t> jpegBytes,
+                                                       const TranslationLanguage* source,
+                                                       const TranslationLanguage& target,
+                                                       const Credentials& credentials,
+                                                       const CancellationToken& token) {
+    if (jpegBytes.empty()) throw AppError("无效的截图数据。");
+    token.ThrowIfCancelled();
+
+    JsonValue payload = JsonValue::Object();
+    payload.Set("Image", Base64Encode(jpegBytes));
+    if (source) payload.Set("SourceLanguage", source->CloudCode());
+    payload.Set("TargetLanguage", target.CloudCode());
+    std::vector<uint8_t> bodyBytes = payload.DumpBytes();
+
+    auto queryFn = [this](const Credentials& c, int64_t now, const CancellationToken& t) {
+        return QueryImageTranslationUsage(c, now, t);
+    };
+
+    JsonValue resp = imageQuota_.Send(credentials, 1, queryFn, [&]() {
+        return SendSigned(VolcOpTranslateImage(), bodyBytes, credentials, token, 45000);
+    }, token);
+
+    std::string b64 = resp.Str("Image");
+    if (b64.empty()) b64 = resp.Str("TranslateImage");
+    if (b64.empty()) b64 = resp.Field("Result").Str("Image");
+    if (b64.empty()) b64 = resp.Field("Result").Str("TranslateImage");
+    if (b64.empty()) throw AppError("火山引擎未返回翻译后的图片。");
+
+    std::vector<uint8_t> imgBytes = Base64Decode(b64);
+    if (imgBytes.empty()) throw AppError("无法解码火山引擎返回的图片数据。");
+    return imgBytes;
+}
+
+std::optional<UsageSnapshot> VolcengineService::ReadUsage(UsageKind kind, bool cached,
                                                           const Credentials& credentials,
                                                           const CancellationToken& token) {
     int64_t now = NowUnixSeconds();
-    if (ocr) return ocrUsage_.Read(credentials, now, cached, token);
+    if (kind == UsageKind::Ocr) return ocrUsage_.Read(credentials, now, cached, token);
+    if (kind == UsageKind::ImageTranslation) {
+        return imageQuota_.Read(credentials, now, cached,
+            [this](const Credentials& c, int64_t tNow, const CancellationToken& t) {
+                return QueryImageTranslationUsage(c, tNow, t);
+            }, token);
+    }
     return translationQuota_.Read(credentials, now, cached,
         [this](const Credentials& c, int64_t tNow, const CancellationToken& t) {
             return QueryTranslationUsage(c, tNow, t);
         }, token);
 }
 
-double VolcengineService::QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix,
-                                                const CancellationToken& token) const {
+ProviderCapabilities VolcengineService::CheckCapabilities(const Credentials& credentials,
+                                                          const CancellationToken& token) {
+    ProviderCapabilities caps;
+    caps.hasChecked = true;
+    caps.checkedAt = NowUnixSeconds();
+    bool authFailed = false;
+
+    auto probe = [&](const std::function<void()>& fn, CapabilityCheckItem& out) {
+        try {
+            fn();
+            out.service = CapabilityState::Enabled;
+        } catch (const OperationCancelledError&) {
+            if (token.IsCancelled()) throw;
+            out.service = CapabilityState::Unknown;
+            out.detail = "检测超时";
+        } catch (const NetworkError& ex) {
+            out.service = CapabilityState::Unknown;
+            out.detail = ex.what();
+        } catch (const std::exception& ex) {
+            std::string msg = ex.what();
+            if (IsAuthFailureMessage(msg)) {
+                authFailed = true;
+                out.service = CapabilityState::Disabled;
+                out.detail = "访问密钥无效或签名不匹配";
+            } else if (IsServiceDisabledMessage(msg)) {
+                out.service = CapabilityState::Disabled;
+                out.detail = msg;
+            } else {
+                // Parameter validation errors (e.g. empty TextList/Image) confirm the API is authorized & enabled.
+                out.service = CapabilityState::Enabled;
+            }
+        }
+    };
+
+    // 1. Probe Text Translation (0 chars)
+    probe([&]() {
+        static constexpr std::string_view kBody = R"({"TargetLanguage":"en","TextList":[]})";
+        SendSigned(VolcOpTranslate(),
+                   {reinterpret_cast<const uint8_t*>(kBody.data()), kBody.size()},
+                   credentials, token, 15000);
+    }, caps.textTranslate);
+
+    if (authFailed) {
+        caps.ocr.service = CapabilityState::Disabled;
+        caps.ocr.detail = "访问密钥无效或签名不匹配";
+        caps.imageTranslate.service = CapabilityState::Disabled;
+        caps.imageTranslate.detail = "访问密钥无效或签名不匹配";
+        return caps;
+    }
+
+    // 2. Probe OCR (empty payload)
+    probe([&]() {
+        static constexpr std::string_view kBody = "image_base64=";
+        JsonValue root = SendSigned(VolcOpOcr(),
+                                    {reinterpret_cast<const uint8_t*>(kBody.data()), kBody.size()},
+                                    credentials, token, 15000);
+        for (const char* f : {"code", "status"}) {
+            if (root.Field(f).IsNumber()) {
+                int c = root.Field(f).AsInt(0);
+                if (c != 10000) {
+                    throw AppError("火山引擎返回 " + std::to_string(c) + " · " + root.Str("message"));
+                }
+            }
+        }
+    }, caps.ocr);
+
+    // 3. Probe Image Translation (empty image)
+    probe([&]() {
+        static constexpr std::string_view kBody = R"({"TargetLanguage":"en","Image":""})";
+        SendSigned(VolcOpTranslateImage(),
+                   {reinterpret_cast<const uint8_t*>(kBody.data()), kBody.size()},
+                   credentials, token, 15000);
+    }, caps.imageTranslate);
+
+    // 4. Probe billing usage (shared for text & image translation)
+    try {
+        int64_t now = NowUnixSeconds();
+        auto [textUsed, imgUsed] = QueryBillingUsage(credentials, now, token);
+        caps.textTranslate.usage = CapabilityState::Enabled;
+        caps.textTranslate.used = textUsed;
+        caps.textTranslate.checkedAt = now;
+        caps.imageTranslate.usage = CapabilityState::Enabled;
+        caps.imageTranslate.used = imgUsed;
+        caps.imageTranslate.checkedAt = now;
+    } catch (const OperationCancelledError&) {
+        if (token.IsCancelled()) throw;
+    } catch (const std::exception& ex) {
+        std::string msg = ex.what();
+        CapabilityState st = IsServiceDisabledMessage(msg) ? CapabilityState::Disabled : CapabilityState::Unknown;
+        caps.textTranslate.usage = st;
+        caps.imageTranslate.usage = st;
+        if (caps.textTranslate.detail.empty()) caps.textTranslate.detail = "用量查询失败：" + msg;
+        if (caps.imageTranslate.detail.empty()) caps.imageTranslate.detail = "用量查询失败：" + msg;
+    }
+
+    // 5. Probe OCR usage (CloudTrail)
+    try {
+        auto snap = ocrUsage_.Read(credentials, NowUnixSeconds(), false, token);
+        if (snap.has_value()) {
+            caps.ocr.usage = CapabilityState::Enabled;
+            caps.ocr.used = snap->used;
+            caps.ocr.checkedAt = snap->checkedAt;
+            caps.ocr.note = snap->note;
+        } else {
+            caps.ocr.usage = CapabilityState::Enabled;
+        }
+    } catch (const OperationCancelledError&) {
+        if (token.IsCancelled()) throw;
+    } catch (const std::exception& ex) {
+        std::string msg = ex.what();
+        caps.ocr.usage = IsServiceDisabledMessage(msg) ? CapabilityState::Disabled : CapabilityState::Unknown;
+        if (caps.ocr.detail.empty()) caps.ocr.detail = "用量查询失败：" + msg;
+    }
+
+    return caps;
+}
+
+std::pair<double, double> VolcengineService::QueryBillingUsage(const Credentials& credentials, int64_t nowUnix,
+                                                               const CancellationToken& token) const {
     constexpr int kPageSize = 100;
     std::string month = BillingMonth(nowUnix);
-    double total = 0.0;
+    double textTotal = 0.0;
+    double imgTotal = 0.0;
 
     for (int offset = 0; ; offset += kPageSize) {
         JsonValue body = JsonValue::Object();
@@ -896,16 +1141,31 @@ double VolcengineService::QueryTranslationUsage(const Credentials& credentials, 
         const JsonValue& res = resp.Field("Result");
         if (!res.IsObject()) throw AppError("火山引擎返回的账单明细无法计算用量。");
         const JsonValue& entries = res.Field("List");
-        if (entries.IsNull()) return std::max(0.0, total);
+        if (entries.IsNull()) return {std::max(0.0, textTotal), std::max(0.0, imgTotal)};
         if (!entries.IsArray()) throw AppError("火山引擎返回的账单明细无法计算用量。");
 
         for (const auto& entry : entries.AsArray()) {
-            total += ParseVolcengineBillingRow(entry);
+            double img = ParseVolcengineImageBillingRow(entry);
+            if (img > 0.0) {
+                imgTotal += img;
+            } else {
+                textTotal += ParseVolcengineBillingRow(entry);
+            }
         }
         if (static_cast<int>(entries.Size()) < kPageSize) {
-            return std::max(0.0, total);
+            return {std::max(0.0, textTotal), std::max(0.0, imgTotal)};
         }
     }
+}
+
+double VolcengineService::QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix,
+                                                const CancellationToken& token) const {
+    return QueryBillingUsage(credentials, nowUnix, token).first;
+}
+
+double VolcengineService::QueryImageTranslationUsage(const Credentials& credentials, int64_t nowUnix,
+                                                     const CancellationToken& token) const {
+    return QueryBillingUsage(credentials, nowUnix, token).second;
 }
 
 VolcengineOcrUsage::AuditMap VolcengineService::QueryOcrUsage(const Credentials& credentials,
@@ -978,7 +1238,8 @@ VolcengineOcrUsage::AuditMap VolcengineService::QueryOcrUsage(const Credentials&
 JsonValue VolcengineService::SendSigned(const Operation& op,
                                         std::span<const uint8_t> payload,
                                         const Credentials& credentials,
-                                        const CancellationToken& token) const {
+                                        const CancellationToken& token,
+                                        int timeoutMs) const {
     int64_t now = NowUnixSeconds();
     std::string timestamp = FormatCompactUtc(now);
     std::string dateShort = timestamp.substr(0, 8);
@@ -1016,6 +1277,7 @@ JsonValue VolcengineService::SendSigned(const Operation& op,
         "HMAC-SHA256 Credential=" + credentials.accessKey + "/" + scope +
         ", SignedHeaders=" + kSignedHeaders + ", Signature=" + signature);
     req.body.assign(payload.begin(), payload.end());
+    req.timeoutMs = timeoutMs;
 
     HttpResponse resp = client_.Send(req, token);
     JsonValue doc;
@@ -1050,6 +1312,11 @@ const AliyunService::Operation& AliOpTranslate() {
     return kOp;
 }
 
+const AliyunService::Operation& AliOpTranslateImage() {
+    static constexpr AliyunService::Operation kOp{"mt.aliyuncs.com", "TranslateImage", "2018-10-12"};
+    return kOp;
+}
+
 const AliyunService::Operation& AliOpReport() {
     static constexpr AliyunService::Operation kOp{"mt.aliyuncs.com", "GetTranslateReport", "2018-10-12"};
     return kOp;
@@ -1068,6 +1335,9 @@ const AliyunService::Operation& AliOpOcrAudit() {
 CloudRejectedError BuildAliyunServiceError(const JsonValue& resp, const std::string& code) {
     if (EqualsIgnoreCase(code, "ocrServiceNotOpen")) {
         return CloudRejectedError("阿里云 OCR 统一识别尚未开通。请在文字识别控制台的「服务管理与开通」中开通此服务。");
+    }
+    if (code == "10010" || code == "10013" || EqualsIgnoreCase(code, "ServiceNotOpen")) {
+        return CloudRejectedError("阿里云对应服务尚未开通或已欠费停用，请在阿里云控制台确认开通状态。");
     }
     return CloudRejectedError("阿里云返回 " + code + " · " + resp.Str("Message", "请求失败。"));
 }
@@ -1104,7 +1374,9 @@ AliyunService::AliyunService(const HttpClient& client)
       translationQuota_("aliyun-translate", "阿里云机器翻译", kFreeCharacters, "字符",
                         [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }),
       ocrQuota_("aliyun-ocr", "阿里云 OCR", kFreeOcrCalls, "次",
-                [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }) {}
+                [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }),
+      imageQuota_("aliyun-image", "阿里云图片翻译", kFreeImageCalls, "次",
+                  [](const std::exception& e) { return CloudServices::DescribeError("阿里云", e); }) {}
 
 std::string AliyunService::Translate(std::string_view text,
                                      const TranslationLanguage* source,
@@ -1172,9 +1444,9 @@ std::string AliyunService::TranslateChunks(std::string_view text,
     return result;
 }
 
-std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
-                                     const Credentials& credentials,
-                                     const CancellationToken& token) {
+std::vector<OcrLine> AliyunService::RecognizeLines(std::span<const uint8_t> jpegBody,
+                                                   const Credentials& credentials,
+                                                   const CancellationToken& token) {
     JsonValue multiCfg = JsonValue::Object();
     multiCfg.Set("Languages", "chn,eng,ja,kor,lading,rus,tai,mys,idn,viet,ukr");
 
@@ -1213,21 +1485,82 @@ std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
             }
         }
     }
+    return lines;
+}
 
+std::string AliyunService::Recognize(std::span<const uint8_t> jpegBody,
+                                     const Credentials& credentials,
+                                     const CancellationToken& token) {
+    auto lines = RecognizeLines(jpegBody, credentials, token);
     std::string text = OcrLine::Paragraphs(lines);
-    if (text.empty()) text = TrimUtf8(data.Str("Content"));
     if (text.empty()) throw AppError("选区中没有识别到文字。");
     return text;
 }
 
-std::optional<UsageSnapshot> AliyunService::ReadUsage(bool ocr, bool cached,
+std::vector<uint8_t> AliyunService::TranslateImage(std::span<const uint8_t> jpegBytes,
+                                                   const TranslationLanguage* source,
+                                                   const TranslationLanguage& target,
+                                                   const Credentials& credentials,
+                                                   const CancellationToken& token) {
+    if (jpegBytes.empty()) throw AppError("无效的截图数据。");
+    token.ThrowIfCancelled();
+
+    auto mapCode = [](const TranslationLanguage& l) -> std::string {
+        return std::strcmp(l.code, "zh-Hant") == 0 ? "zh-tw" : l.CloudCode();
+    };
+    std::string sourceCode = source ? mapCode(*source) : "auto";
+    std::string targetCode = mapCode(target);
+
+    std::string b64 = Base64Encode(jpegBytes);
+    std::string form = FormUrlEncode({
+        {"Field", "general"},
+        {"SourceLanguage", sourceCode},
+        {"TargetLanguage", targetCode},
+        {"ImageBase64", b64}
+    });
+    if (!b64.empty()) SecureZeroMemory(b64.data(), b64.size());
+    std::span<const uint8_t> bodyBytes(reinterpret_cast<const uint8_t*>(form.data()), form.size());
+
+    auto queryFn = [this](const Credentials& c, int64_t now, const CancellationToken& t) {
+        return QueryImageTranslationUsage(c, now, t);
+    };
+
+    std::string finalUrl = imageQuota_.Send(credentials, 1, queryFn, [&]() {
+        JsonValue resp = SendSigned(AliOpTranslateImage(), "POST", {}, bodyBytes,
+                                    "application/x-www-form-urlencoded", credentials, token, 45000);
+        JsonValue data = RequireAliyunTranslationData(resp);
+        std::string url = Trim(data.Str("FinalImageUrl"));
+        if (url.empty()) throw AppError("阿里云未返回翻译后的图片链接。");
+        return url;
+    }, token);
+
+    if (!form.empty()) SecureZeroMemory(form.data(), form.size());
+
+    HttpRequest dlReq;
+    dlReq.method = "GET";
+    dlReq.url = finalUrl;
+    dlReq.timeoutMs = 45000;
+    HttpResponse dlResp = client_.Download(dlReq, 16 * 1024 * 1024, nullptr, token);
+    if (!dlResp.IsSuccess() || dlResp.body.empty()) {
+        throw AppError("无法下载阿里云翻译后的图片（HTTP " + std::to_string(dlResp.statusCode) + "）。");
+    }
+    return dlResp.body;
+}
+
+std::optional<UsageSnapshot> AliyunService::ReadUsage(UsageKind kind, bool cached,
                                                       const Credentials& credentials,
                                                       const CancellationToken& token) {
     int64_t now = NowUnixSeconds();
-    if (ocr) {
+    if (kind == UsageKind::Ocr) {
         return ocrQuota_.Read(credentials, now, cached,
             [this](const Credentials& c, int64_t tNow, const CancellationToken& t) {
                 return QueryOcrUsage(c, tNow, t);
+            }, token);
+    }
+    if (kind == UsageKind::ImageTranslation) {
+        return imageQuota_.Read(credentials, now, cached,
+            [this](const Credentials& c, int64_t tNow, const CancellationToken& t) {
+                return QueryImageTranslationUsage(c, tNow, t);
             }, token);
     }
     return translationQuota_.Read(credentials, now, cached,
@@ -1236,10 +1569,116 @@ std::optional<UsageSnapshot> AliyunService::ReadUsage(bool ocr, bool cached,
         }, token);
 }
 
-double AliyunService::QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix,
-                                            const CancellationToken& token) const {
+ProviderCapabilities AliyunService::CheckCapabilities(const Credentials& credentials,
+                                                      const CancellationToken& token) {
+    ProviderCapabilities caps;
+    caps.hasChecked = true;
+    caps.checkedAt = NowUnixSeconds();
+    bool authFailed = false;
+
+    auto probe = [&](const std::function<void()>& fn, CapabilityCheckItem& out) {
+        try {
+            fn();
+            out.service = CapabilityState::Enabled;
+        } catch (const OperationCancelledError&) {
+            if (token.IsCancelled()) throw;
+            out.service = CapabilityState::Unknown;
+            out.detail = "检测超时";
+        } catch (const NetworkError& ex) {
+            out.service = CapabilityState::Unknown;
+            out.detail = ex.what();
+        } catch (const std::exception& ex) {
+            std::string msg = ex.what();
+            if (IsAuthFailureMessage(msg)) {
+                authFailed = true;
+                out.service = CapabilityState::Disabled;
+                out.detail = "访问密钥无效或签名不匹配";
+            } else if (IsServiceDisabledMessage(msg)) {
+                out.service = CapabilityState::Disabled;
+                out.detail = msg;
+            } else {
+                // Parameter validation errors (e.g. 10004 missing SourceText / ImageBase64 / Body) confirm access.
+                out.service = CapabilityState::Enabled;
+            }
+        }
+    };
+
+    // 1. Probe Text Translation (empty SourceText, 0 chars)
+    probe([&]() {
+        std::string form = FormUrlEncode({
+            {"FormatType", "text"},
+            {"Scene", "general"},
+            {"SourceLanguage", "zh"},
+            {"TargetLanguage", "en"},
+            {"SourceText", ""}
+        });
+        JsonValue resp = SendSigned(AliOpTranslate(), "POST", {},
+                                    {reinterpret_cast<const uint8_t*>(form.data()), form.size()},
+                                    "application/x-www-form-urlencoded", credentials, token, 15000);
+        RequireAliyunTranslationData(resp);
+    }, caps.textTranslate);
+
+    if (authFailed) {
+        caps.ocr.service = CapabilityState::Disabled;
+        caps.ocr.detail = "访问密钥无效或签名不匹配";
+        caps.imageTranslate.service = CapabilityState::Disabled;
+        caps.imageTranslate.detail = "访问密钥无效或签名不匹配";
+        return caps;
+    }
+
+    // 2. Probe OCR (empty body, 0 calls)
+    probe([&]() {
+        std::vector<std::pair<std::string, std::string>> params = {{"Type", "MultiLang"}};
+        JsonValue resp = SendSigned(AliOpOcr(), "POST", params, {},
+                                    "application/octet-stream", credentials, token, 15000);
+        if (auto code = resp.Scalar("Code"); code && !code->empty() && *code != "200" && *code != "Success") {
+            throw BuildAliyunServiceError(resp, *code);
+        }
+    }, caps.ocr);
+
+    // 3. Probe Image Translation (empty ImageBase64, 0 calls)
+    probe([&]() {
+        std::string form = FormUrlEncode({
+            {"Field", "general"},
+            {"SourceLanguage", "zh"},
+            {"TargetLanguage", "en"},
+            {"ImageBase64", ""}
+        });
+        JsonValue resp = SendSigned(AliOpTranslateImage(), "POST", {},
+                                    {reinterpret_cast<const uint8_t*>(form.data()), form.size()},
+                                    "application/x-www-form-urlencoded", credentials, token, 15000);
+        RequireAliyunTranslationData(resp);
+    }, caps.imageTranslate);
+
+    // 4. Probe usage queries (simultaneously checks usage permissions & populates initial usage)
+    auto probeUsage = [&](const std::function<double()>& fn, CapabilityCheckItem& out) {
+        try {
+            int64_t now = NowUnixSeconds();
+            double used = fn();
+            out.usage = CapabilityState::Enabled;
+            out.used = used;
+            out.checkedAt = now;
+        } catch (const OperationCancelledError&) {
+            if (token.IsCancelled()) throw;
+        } catch (const std::exception& ex) {
+            std::string msg = ex.what();
+            out.usage = IsServiceDisabledMessage(msg) ? CapabilityState::Disabled : CapabilityState::Unknown;
+            if (out.detail.empty()) out.detail = "用量查询失败：" + msg;
+        }
+    };
+
+    int64_t now = NowUnixSeconds();
+    probeUsage([&]() { return QueryTranslationUsage(credentials, now, token); }, caps.textTranslate);
+    probeUsage([&]() { return QueryOcrUsage(credentials, now, token); }, caps.ocr);
+    probeUsage([&]() { return QueryImageTranslationUsage(credentials, now, token); }, caps.imageTranslate);
+
+    return caps;
+}
+
+double AliyunService::QueryTranslateReport(const char* apiName, const Credentials& credentials, int64_t nowUnix,
+                                           const CancellationToken& token) const {
     std::vector<std::pair<std::string, std::string>> params = {
-        {"ApiName", "translate_standard"},
+        {"ApiName", apiName},
         {"Group", "day"},
         {"BeginTime", FormatBillingDateTime(BillingMonthStartUnix(nowUnix))},
         {"EndTime", FormatBillingDateTime(nowUnix)}
@@ -1257,6 +1696,16 @@ double AliyunService::QueryTranslationUsage(const Credentials& credentials, int6
         total += *count;
     }
     return total;
+}
+
+double AliyunService::QueryTranslationUsage(const Credentials& credentials, int64_t nowUnix,
+                                            const CancellationToken& token) const {
+    return QueryTranslateReport("translate_standard", credentials, nowUnix, token);
+}
+
+double AliyunService::QueryImageTranslationUsage(const Credentials& credentials, int64_t nowUnix,
+                                                 const CancellationToken& token) const {
+    return QueryTranslateReport("it_general", credentials, nowUnix, token);
 }
 
 double AliyunService::QueryOcrUsage(const Credentials& credentials, int64_t nowUnix,
@@ -1316,7 +1765,8 @@ JsonValue AliyunService::SendSigned(const Operation& op,
                                     std::span<const uint8_t> body,
                                     const char* contentType,
                                     const Credentials& credentials,
-                                    const CancellationToken& token) const {
+                                    const CancellationToken& token,
+                                    int timeoutMs) const {
     token.ThrowIfCancelled();
 
     std::vector<std::pair<std::string, std::string>> encodedParams;
@@ -1375,6 +1825,7 @@ JsonValue AliyunService::SendSigned(const Operation& op,
     if (contentType) {
         req.body.assign(body.begin(), body.end());
     }
+    req.timeoutMs = timeoutMs;
 
     HttpResponse resp = client_.Send(req, token);
     if (resp.IsSuccess()) {
@@ -1470,16 +1921,65 @@ std::string CloudServices::Recognize(CloudProvider provider,
     return volcengine_.Recognize(payload, creds, token);
 }
 
+std::vector<OcrLine> CloudServices::RecognizeLines(CloudProvider provider,
+                                                   std::span<const uint8_t> payload,
+                                                   const CancellationToken& token) {
+    Preferences prefs = Preferences::Load();
+    if (provider == CloudProvider::WindowsOcr) {
+        RawBitmap decoded = OcrImage::DecodeImageBytes(payload);
+        return WindowsOcr::RecognizeLines(decoded, prefs.source, token);
+    }
+    auto avail = prefs.AvailableOcrProviders();
+    if (std::find(avail.begin(), avail.end(), provider) == avail.end()) {
+        throw AppError("请先在设置「供应商」中添加并配置" + CloudProviderName(provider) + "密钥。");
+    }
+    Credentials creds = Preferences::RequireCredentials(provider);
+    if (provider == CloudProvider::Aliyun) {
+        return aliyun_.RecognizeLines(payload, creds, token);
+    }
+    return volcengine_.RecognizeLines(payload, creds, token);
+}
+
+std::vector<uint8_t> CloudServices::TranslateImage(CloudProvider provider,
+                                                   std::span<const uint8_t> jpegBytes,
+                                                   const TranslationLanguage* source,
+                                                   const TranslationLanguage& target,
+                                                   const CancellationToken& token) {
+    Preferences prefs = Preferences::Load();
+    auto avail = prefs.AvailableImageTranslateProviders();
+    if (std::find(avail.begin(), avail.end(), provider) == avail.end()) {
+        throw AppError("请先在设置「供应商」中配置并开通" + CloudProviderName(provider) + "图片翻译。");
+    }
+    Credentials creds = Preferences::RequireCredentials(provider);
+    if (provider == CloudProvider::Aliyun) {
+        return aliyun_.TranslateImage(jpegBytes, source, target, creds, token);
+    }
+    if (provider == CloudProvider::Volcengine) {
+        return volcengine_.TranslateImage(jpegBytes, source, target, creds, token);
+    }
+    throw AppError("不支持的原生图片翻译供应商。");
+}
+
 std::optional<UsageSnapshot> CloudServices::ReadUsage(CloudProvider provider,
-                                                      bool ocr,
+                                                      UsageKind kind,
                                                       bool cached,
                                                       const CancellationToken& token) {
     if (!HasQuota(provider)) return std::nullopt;
     Credentials creds = Preferences::RequireCredentials(provider);
     if (provider == CloudProvider::Aliyun) {
-        return aliyun_.ReadUsage(ocr, cached, creds, token);
+        return aliyun_.ReadUsage(kind, cached, creds, token);
     }
-    return volcengine_.ReadUsage(ocr, cached, creds, token);
+    return volcengine_.ReadUsage(kind, cached, creds, token);
+}
+
+ProviderCapabilities CloudServices::CheckCapabilities(CloudProvider provider,
+                                                      const CancellationToken& token) {
+    if (!HasQuota(provider)) return {};
+    Credentials creds = Preferences::RequireCredentials(provider);
+    if (provider == CloudProvider::Aliyun) {
+        return aliyun_.CheckCapabilities(creds, token);
+    }
+    return volcengine_.CheckCapabilities(creds, token);
 }
 
 } // namespace luqri

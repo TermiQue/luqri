@@ -1,5 +1,6 @@
 #include "ocr_image.hpp"
 #include "crypto_http.hpp"
+#include "json.hpp"
 
 #include <wincodec.h>
 
@@ -322,6 +323,44 @@ std::string OcrLine::Paragraphs(const std::vector<OcrLine>& lines) {
     return out;
 }
 
+std::string OcrLine::SerializeList(const std::vector<OcrLine>& lines) {
+    JsonValue arr = JsonValue::Array();
+    for (const auto& line : lines) {
+        if (line.text.empty() || line.bounds.empty) continue;
+        JsonValue item = JsonValue::Object();
+        item.Set("t", line.text);
+        item.Set("l", line.bounds.left);
+        item.Set("y", line.bounds.top);
+        item.Set("r", line.bounds.right);
+        item.Set("b", line.bounds.bottom);
+        arr.Push(std::move(item));
+    }
+    return arr.Dump();
+}
+
+std::vector<OcrLine> OcrLine::DeserializeList(std::string_view jsonText) {
+    std::vector<OcrLine> out;
+    if (TrimView(jsonText).empty()) return out;
+    JsonValue arr = JsonValue::Parse(jsonText);
+    if (!arr.IsArray()) return out;
+    out.reserve(arr.Size());
+    for (const auto& item : arr.AsArray()) {
+        if (!item.IsObject()) continue;
+        std::string t = item.Str("t");
+        if (t.empty()) continue;
+        OcrRect rc;
+        rc.empty = false;
+        rc.left = item.Field("l").AsDouble(0.0);
+        rc.top = item.Field("y").AsDouble(0.0);
+        rc.right = item.Field("r").AsDouble(0.0);
+        rc.bottom = item.Field("b").AsDouble(0.0);
+        if (rc.right > rc.left && rc.bottom > rc.top) {
+            out.push_back(OcrLine{std::move(t), rc});
+        }
+    }
+    return out;
+}
+
 namespace OcrImage {
 
 std::pair<int, int> Fit(int width, int height, int maximum) noexcept {
@@ -333,12 +372,116 @@ std::pair<int, int> Fit(int width, int height, int maximum) noexcept {
     return {w, h};
 }
 
+CanvasTransform ComputeTransform(int width, int height, int maximum) noexcept {
+    CanvasTransform tr;
+    tr.origWidth = std::max(1, width);
+    tr.origHeight = std::max(1, height);
+    auto [scaledW, scaledH] = Fit(tr.origWidth, tr.origHeight, maximum);
+    int targetW = std::max(kMinimumDimension, scaledW);
+    int targetH = std::max(kMinimumDimension, scaledH);
+    tr.scaleX = static_cast<double>(scaledW) / static_cast<double>(tr.origWidth);
+    tr.scaleY = static_cast<double>(scaledH) / static_cast<double>(tr.origHeight);
+    tr.padX = (targetW - scaledW) / 2;
+    tr.padY = (targetH - scaledH) / 2;
+    return tr;
+}
+
 std::vector<uint8_t> EncodeVolcengineForm(const RawBitmap& image, const CancellationToken& token) {
     return EncodeInternal(image, true, token);
 }
 
 std::vector<uint8_t> EncodeAliyunJpeg(const RawBitmap& image, const CancellationToken& token) {
     return EncodeInternal(image, false, token);
+}
+
+std::vector<uint8_t> EncodeJpegNoPad(const RawBitmap& image, int maximum,
+                                     size_t maxBytes, const CancellationToken& token) {
+    if (image.Empty()) throw AppError("无效的截图图像。");
+    token.ThrowIfCancelled();
+    ComInitializer com(COINIT_MULTITHREADED);
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) {
+        throw AppError("无法初始化系统 WIC 图像组件。");
+    }
+
+    RawBitmap src = FlattenOntoWhite(image);
+    auto [scaledW, scaledH] = Fit(src.width, src.height, maximum);
+    RawBitmap prepared;
+    if (scaledW == src.width && scaledH == src.height) {
+        prepared = std::move(src);
+    } else {
+        ComPtr<IWICBitmap> wicSrc;
+        if (FAILED(factory->CreateBitmapFromMemory(
+                static_cast<UINT>(src.width), static_cast<UINT>(src.height),
+                GUID_WICPixelFormat32bppBGR,
+                static_cast<UINT>(src.width * 4),
+                static_cast<UINT>(src.bgra.size()),
+                const_cast<BYTE*>(src.bgra.data()),
+                &wicSrc))) {
+            throw AppError("无法处理截图位图。");
+        }
+        prepared.width = scaledW;
+        prepared.height = scaledH;
+        prepared.bgra.resize(static_cast<size_t>(scaledW) * scaledH * 4);
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(wicSrc.Get(), static_cast<UINT>(scaledW), static_cast<UINT>(scaledH),
+                                      WICBitmapInterpolationModeFant)) ||
+            FAILED(scaler->CopyPixels(nullptr, static_cast<UINT>(scaledW * 4),
+                                      static_cast<UINT>(prepared.bgra.size()), prepared.bgra.data()))) {
+            throw AppError("无法缩放截图图像。");
+        }
+    }
+
+    static constexpr float kQualities[] = {0.92f, 0.78f, 0.62f, 0.45f};
+    for (float q : kQualities) {
+        token.ThrowIfCancelled();
+        std::vector<uint8_t> jpeg = EncodeJpegWithQuality(factory.Get(), prepared, q);
+        if (jpeg.size() <= maxBytes) return jpeg;
+    }
+    throw AppError("截图超过图片翻译的大小限制，请缩小选区。");
+}
+
+RawBitmap DecodeImageBytes(std::span<const uint8_t> bytes) {
+    if (bytes.empty()) throw AppError("无效的图像数据。");
+    ComInitializer com(COINIT_MULTITHREADED);
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        throw AppError("无法初始化系统 WIC 图像组件。");
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()),
+                                            static_cast<DWORD>(bytes.size())))) {
+        throw AppError("无法读取图像流。");
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame))) {
+        throw AppError("无法解码返回的图片。");
+    }
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) {
+        throw AppError("图片尺寸无效。");
+    }
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        throw AppError("无法转换图片位图格式。");
+    }
+    RawBitmap out;
+    out.width = static_cast<int>(w);
+    out.height = static_cast<int>(h);
+    out.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(out.bgra.size()), out.bgra.data()))) {
+        throw AppError("无法提取图片像素数据。");
+    }
+    return out;
 }
 
 } // namespace OcrImage

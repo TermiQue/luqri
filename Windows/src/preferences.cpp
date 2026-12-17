@@ -285,6 +285,7 @@ std::span<const CommandInfo> CommandInfo::All() noexcept {
         {Command::Translate,           "划词翻译", {kModAlt, '1', false, MouseShortcutButton::None}},
         {Command::Recognize,           "OCR 识别", {kModAlt, '2', false, MouseShortcutButton::None}},
         {Command::ScreenshotTranslate, "OCR 翻译", {kModAlt, '3', false, MouseShortcutButton::None}},
+        {Command::ImageTranslate,      "图片翻译", {kModAlt, '4', false, MouseShortcutButton::None}},
     };
     return kCommands;
 }
@@ -475,6 +476,52 @@ SupplierConfig SupplierConfig::Create(SupplierKind kind, std::string_view custom
     return s;
 }
 
+JsonValue CapabilityCheckItem::ToJson() const {
+    JsonValue obj = JsonValue::Object();
+    obj.Set("Service", static_cast<int64_t>(service));
+    obj.Set("Usage", static_cast<int64_t>(usage));
+    if (!detail.empty()) obj.Set("Detail", detail);
+    if (used.has_value()) obj.Set("Used", *used);
+    if (checkedAt.has_value()) obj.Set("CheckedAt", *checkedAt);
+    if (note.has_value() && !note->empty()) obj.Set("Note", *note);
+    return obj;
+}
+
+CapabilityCheckItem CapabilityCheckItem::FromJson(const JsonValue& j) {
+    CapabilityCheckItem item;
+    if (!j.IsObject()) return item;
+    int svc = j.Field("Service").AsInt(0);
+    int usg = j.Field("Usage").AsInt(0);
+    if (svc >= 0 && svc <= 2) item.service = static_cast<CapabilityState>(svc);
+    if (usg >= 0 && usg <= 2) item.usage = static_cast<CapabilityState>(usg);
+    item.detail = j.Str("Detail");
+    if (j.Field("Used").IsNumber()) item.used = j.Field("Used").AsDouble();
+    if (j.Field("CheckedAt").IsNumber()) item.checkedAt = j.Field("CheckedAt").AsInt64();
+    item.note = j.OptStr("Note");
+    return item;
+}
+
+JsonValue ProviderCapabilities::ToJson() const {
+    JsonValue obj = JsonValue::Object();
+    obj.Set("HasChecked", hasChecked);
+    if (checkedAt != 0) obj.Set("CheckedAt", checkedAt);
+    obj.Set("TextTranslate", textTranslate.ToJson());
+    obj.Set("Ocr", ocr.ToJson());
+    obj.Set("ImageTranslate", imageTranslate.ToJson());
+    return obj;
+}
+
+ProviderCapabilities ProviderCapabilities::FromJson(const JsonValue& j) {
+    ProviderCapabilities caps;
+    if (!j.IsObject()) return caps;
+    caps.hasChecked = j.Field("HasChecked").AsBool(false);
+    caps.checkedAt = j.Field("CheckedAt").AsInt64(0);
+    if (j.HasField("TextTranslate")) caps.textTranslate = CapabilityCheckItem::FromJson(j.Field("TextTranslate"));
+    if (j.HasField("Ocr")) caps.ocr = CapabilityCheckItem::FromJson(j.Field("Ocr"));
+    if (j.HasField("ImageTranslate")) caps.imageTranslate = CapabilityCheckItem::FromJson(j.Field("ImageTranslate"));
+    return caps;
+}
+
 JsonValue SupplierConfig::ToJson() const {
     JsonValue obj = JsonValue::Object();
     obj.Set("Id", id);
@@ -484,6 +531,9 @@ JsonValue SupplierConfig::ToJson() const {
     obj.Set("Model", model);
     obj.Set("AllowKeyless", allowKeyless);
     obj.Set("UserAgent", userAgent);
+    if (HasQuota() && capabilities.hasChecked) {
+        obj.Set("Capabilities", capabilities.ToJson());
+    }
     return obj;
 }
 
@@ -496,6 +546,9 @@ SupplierConfig SupplierConfig::FromJson(const JsonValue& j) {
     s.model = j.Str("Model");
     s.allowKeyless = j.Field("AllowKeyless").AsBool(false);
     s.userAgent = j.Str("UserAgent");
+    if (s.HasQuota() && j.HasField("Capabilities") && j.Field("Capabilities").IsObject()) {
+        s.capabilities = ProviderCapabilities::FromJson(j.Field("Capabilities"));
+    }
     if (s.kind == SupplierKind::Bilibili) {
         s.id = kBilibiliId;
         s.allowKeyless = true;
@@ -652,6 +705,26 @@ Preferences Preferences::Load() {
             else if (ocrSvc == "aliyun") p.ocrProvider = CloudProvider::Aliyun;
             else p.ocrProvider = CloudProvider::WindowsOcr;
         }
+        p.imageTranslateMode = ImageTranslateMode::Stitched;
+        if (root.HasField("ImageTranslateMode") && root.Field("ImageTranslateMode").IsString()) {
+            std::string modeStr = ToLowerAscii(TrimView(root.Str("ImageTranslateMode")));
+            if (modeStr == "native") p.imageTranslateMode = ImageTranslateMode::Native;
+        }
+        p.imageTranslateProvider = CloudProvider::Aliyun;
+        if (root.HasField("ImageTranslateService") && root.Field("ImageTranslateService").IsString()) {
+            std::string imgSvc = ToLowerAscii(TrimView(root.Str("ImageTranslateService")));
+            if (imgSvc == "volcengine") p.imageTranslateProvider = CloudProvider::Volcengine;
+            else if (imgSvc == "aliyun") p.imageTranslateProvider = CloudProvider::Aliyun;
+        }
+        p.imageTranslateShowOriginal = root.Field("ImageTranslateShowOriginal").AsBool(false);
+        p.imageStitchOcrProvider = CloudProvider::WindowsOcr;
+        if (root.HasField("ImageStitchOcrService") && root.Field("ImageStitchOcrService").IsString()) {
+            std::string sOcr = ToLowerAscii(TrimView(root.Str("ImageStitchOcrService")));
+            if (sOcr == "volcengine") p.imageStitchOcrProvider = CloudProvider::Volcengine;
+            else if (sOcr == "aliyun") p.imageStitchOcrProvider = CloudProvider::Aliyun;
+            else p.imageStitchOcrProvider = CloudProvider::WindowsOcr;
+        }
+        p.imageStitchTranslationId = root.Str("ImageStitchTranslationId");
 
         const JsonValue& bindingsObj = root.Field("Bindings");
         if (bindingsObj.IsObject()) {
@@ -660,6 +733,7 @@ Preferences Preferences::Load() {
                 if (keyStr == "Translate") cmdId = Command::Translate;
                 else if (keyStr == "Recognize") cmdId = Command::Recognize;
                 else if (keyStr == "ScreenshotTranslate") cmdId = Command::ScreenshotTranslate;
+                else if (keyStr == "ImageTranslate") cmdId = Command::ImageTranslate;
                 else continue;
                 Shortcut sc = Shortcut::FromJson(val);
                 if (sc.IsValid()) p.bindings[cmdId] = sc;
@@ -721,12 +795,24 @@ void Preferences::Save() const {
         : (ocrProvider == CloudProvider::Aliyun) ? "aliyun" : "windows";
     root.Set("OcrService", ocrServiceStr);
 
+    root.Set("ImageTranslateMode", imageTranslateMode == ImageTranslateMode::Native ? "native" : "stitched");
+    root.Set("ImageTranslateService", imageTranslateProvider == CloudProvider::Volcengine ? "volcengine" : "aliyun");
+    root.Set("ImageTranslateShowOriginal", imageTranslateShowOriginal);
+    const char* stitchOcrStr = (imageStitchOcrProvider == CloudProvider::Volcengine) ? "volcengine"
+        : (imageStitchOcrProvider == CloudProvider::Aliyun) ? "aliyun" : "windows";
+    root.Set("ImageStitchOcrService", stitchOcrStr);
+    if (!imageStitchTranslationId.empty()) {
+        root.Set("ImageStitchTranslationId", imageStitchTranslationId);
+    }
+
     JsonValue bindObj = JsonValue::Object();
     for (const auto& cmd : CommandInfo::All()) {
         auto it = bindings.find(cmd.id);
         if (it != bindings.end() && it->second.IsValid()) {
             const char* name = (cmd.id == Command::Translate) ? "Translate"
-                : (cmd.id == Command::Recognize) ? "Recognize" : "ScreenshotTranslate";
+                : (cmd.id == Command::Recognize) ? "Recognize"
+                : (cmd.id == Command::ScreenshotTranslate) ? "ScreenshotTranslate"
+                : "ImageTranslate";
             bindObj.Set(name, it->second.ToJson());
         }
     }
@@ -790,7 +876,7 @@ const SupplierConfig* Preferences::FindSupplier(CloudProvider provider) const no
 
 bool Preferences::UsesTranslation(std::string_view supplierId) const noexcept {
     const auto* sup = FindSupplier(supplierId);
-    if (!sup || !sup->SupportsTextTranslation()) return false;
+    if (!sup || !sup->IsTextTranslationEnabled()) return false;
     return std::find(enabledTranslationIds.begin(), enabledTranslationIds.end(), supplierId) !=
            enabledTranslationIds.end();
 }
@@ -817,7 +903,7 @@ bool Preferences::IsSupplierConfigured(const SupplierConfig& supplier) noexcept 
 std::vector<SupplierConfig> Preferences::ConfiguredTranslationSuppliers() const {
     std::vector<SupplierConfig> out;
     for (const auto& s : suppliers) {
-        if (s.SupportsTextTranslation() && IsSupplierConfigured(s)) out.push_back(s);
+        if (s.IsTextTranslationEnabled() && IsSupplierConfigured(s)) out.push_back(s);
     }
     return out;
 }
@@ -825,7 +911,7 @@ std::vector<SupplierConfig> Preferences::ConfiguredTranslationSuppliers() const 
 std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
     std::vector<SupplierConfig> out;
     for (const auto& s : suppliers) {
-        if (s.SupportsTextTranslation() && IsSupplierConfigured(s) && UsesTranslation(s.id)) {
+        if (s.IsTextTranslationEnabled() && IsSupplierConfigured(s) && UsesTranslation(s.id)) {
             out.push_back(s);
         }
     }
@@ -835,7 +921,7 @@ std::vector<SupplierConfig> Preferences::EnabledTranslationSuppliers() const {
 std::vector<CloudProvider> Preferences::AvailableOcrProviders() const {
     std::vector<CloudProvider> out;
     for (const auto& s : suppliers) {
-        if (!IsSupplierConfigured(s)) continue;
+        if (!IsSupplierConfigured(s) || !s.IsOcrEnabled()) continue;
         if (auto op = s.OcrCloudProvider()) {
             if (std::find(out.begin(), out.end(), *op) == out.end()) {
                 out.push_back(*op);
@@ -855,6 +941,49 @@ std::optional<CloudProvider> Preferences::ActiveOcrProvider() const {
         return ocrProvider;
     }
     return CloudProvider::WindowsOcr;
+}
+
+std::vector<CloudProvider> Preferences::AvailableImageTranslateProviders() const {
+    std::vector<CloudProvider> out;
+    for (const auto& s : suppliers) {
+        if (!IsSupplierConfigured(s) || !s.IsImageTranslationEnabled()) continue;
+        if (auto mp = s.MeteredProvider()) {
+            if (std::find(out.begin(), out.end(), *mp) == out.end()) {
+                out.push_back(*mp);
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<CloudProvider> Preferences::ActiveImageTranslateProvider() const {
+    auto avail = AvailableImageTranslateProviders();
+    if (avail.empty()) return std::nullopt;
+    if (std::find(avail.begin(), avail.end(), imageTranslateProvider) != avail.end()) {
+        return imageTranslateProvider;
+    }
+    return avail.front();
+}
+
+CloudProvider Preferences::ActiveImageStitchOcrProvider() const {
+    auto avail = AvailableOcrProviders();
+    if (std::find(avail.begin(), avail.end(), imageStitchOcrProvider) != avail.end()) {
+        return imageStitchOcrProvider;
+    }
+    return ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+}
+
+std::optional<SupplierConfig> Preferences::ActiveImageStitchTranslationSupplier() const {
+    auto configured = ConfiguredTranslationSuppliers();
+    if (configured.empty()) return std::nullopt;
+    if (!imageStitchTranslationId.empty()) {
+        for (const auto& s : configured) {
+            if (s.id == imageStitchTranslationId) return s;
+        }
+    }
+    auto enabled = EnabledTranslationSuppliers();
+    if (!enabled.empty()) return enabled.front();
+    return configured.front();
 }
 
 bool Preferences::HasStoredCredentials(CloudProvider provider) noexcept {

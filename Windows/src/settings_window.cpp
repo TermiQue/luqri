@@ -16,14 +16,19 @@ constexpr wchar_t kSettingsWndClass[] = L"Luqri.SettingsWindow";
 constexpr UINT WM_APP_USAGE_RESULT    = WM_APP + 40;
 constexpr UINT WM_APP_SHORTCUT_RESULT = WM_APP + 41;
 constexpr UINT WM_APP_DESTROY_SELF    = WM_APP + 42;
+constexpr UINT WM_APP_CAP_RESULT      = WM_APP + 43;
 
 constexpr UINT_PTR kTimerUiAnim         = 1;
 constexpr UINT_PTR kTimerShortcutCommit = 2;
 
-constexpr int kMenuTagSourceLang  = 1;
-constexpr int kMenuTagTargetLang  = 2;
-constexpr int kMenuTagOcrProvider = 3;
-constexpr int kMenuTagAddSupplier = 4;
+constexpr int kMenuTagSourceLang    = 1;
+constexpr int kMenuTagTargetLang    = 2;
+constexpr int kMenuTagOcrProvider   = 3;
+constexpr int kMenuTagAddSupplier   = 4;
+constexpr int kMenuTagImageMode        = 5;
+constexpr int kMenuTagImageProvider    = 6;
+constexpr int kMenuTagImageStitchOcr   = 7;
+constexpr int kMenuTagImageStitchTrans = 8;
 
 constexpr int64_t kUsageCacheFreshSeconds = 12 * 3600;
 
@@ -45,14 +50,15 @@ struct NavEntry {
     const wchar_t* title;
 };
 
-constexpr std::array<NavEntry, 7> kNavEntries{{
-    {SettingsWindow::Section::Translation, IDR_SVG_LANGUAGES,    L"翻译服务"},
-    {SettingsWindow::Section::Ocr,         IDR_SVG_SCAN_TEXT,    L"OCR 服务"},
-    {SettingsWindow::Section::Suppliers,   IDR_SVG_SERVER,       L"供应商"},
-    {SettingsWindow::Section::Shortcuts,   IDR_SVG_KEYBOARD,     L"快捷键"},
-    {SettingsWindow::Section::Permissions, IDR_SVG_SHIELD_CHECK, L"系统权限"},
-    {SettingsWindow::Section::RunningMode, IDR_SVG_SETTINGS_2,   L"运行模式"},
-    {SettingsWindow::Section::About,       IDR_SVG_INFO,         L"关于"},
+constexpr std::array<NavEntry, 8> kNavEntries{{
+    {SettingsWindow::Section::Translation,      IDR_SVG_LANGUAGES,    L"翻译服务"},
+    {SettingsWindow::Section::Ocr,              IDR_SVG_SCAN_TEXT,    L"OCR 服务"},
+    {SettingsWindow::Section::ImageTranslation, IDR_SVG_IMAGE,        L"图片翻译"},
+    {SettingsWindow::Section::Suppliers,        IDR_SVG_SERVER,       L"供应商"},
+    {SettingsWindow::Section::Shortcuts,        IDR_SVG_KEYBOARD,     L"快捷键"},
+    {SettingsWindow::Section::Permissions,      IDR_SVG_SHIELD_CHECK, L"系统权限"},
+    {SettingsWindow::Section::RunningMode,      IDR_SVG_SETTINGS_2,   L"运行模式"},
+    {SettingsWindow::Section::About,            IDR_SVG_INFO,         L"关于"},
 }};
 
 bool OpenExternalUrl(HWND owner, const std::wstring& url) {
@@ -92,6 +98,8 @@ SettingsWindow::SettingsWindow(std::shared_ptr<WindowSession> session,
     usageSlots_[1].limit = AliyunService::kFreeCharacters;
     usageSlots_[2].limit = static_cast<double>(VolcengineOcrUsage::kLimit);
     usageSlots_[3].limit = AliyunService::kFreeOcrCalls;
+    usageSlots_[4].limit = VolcengineService::kFreeImageCalls;
+    usageSlots_[5].limit = AliyunService::kFreeImageCalls;
     billingMonth_ = BillingMonth(NowUnixSeconds());
 
     for (auto& f : editorFields_) {
@@ -114,18 +122,27 @@ bool SettingsWindow::IsVisible() const noexcept {
     return hwnd_ != nullptr && IsWindow(hwnd_) && IsWindowVisible(hwnd_);
 }
 
-int SettingsWindow::UsageSlotIndex(CloudProvider provider, bool ocr) noexcept {
-    if (provider == CloudProvider::Volcengine) return ocr ? 2 : 0;
-    if (provider == CloudProvider::Aliyun) return ocr ? 3 : 1;
+int SettingsWindow::UsageSlotIndex(CloudProvider provider, UsageKind kind) noexcept {
+    if (provider == CloudProvider::Volcengine) {
+        if (kind == UsageKind::Translation) return 0;
+        if (kind == UsageKind::Ocr) return 2;
+        if (kind == UsageKind::ImageTranslation) return 4;
+    } else if (provider == CloudProvider::Aliyun) {
+        if (kind == UsageKind::Translation) return 1;
+        if (kind == UsageKind::Ocr) return 3;
+        if (kind == UsageKind::ImageTranslation) return 5;
+    }
     return -1;
 }
 
-std::pair<CloudProvider, bool> SettingsWindow::SlotToProviderAndMode(int slot) noexcept {
+std::pair<CloudProvider, UsageKind> SettingsWindow::SlotToProviderAndKind(int slot) noexcept {
     switch (slot) {
-        case 0:  return {CloudProvider::Volcengine, false};
-        case 1:  return {CloudProvider::Aliyun, false};
-        case 2:  return {CloudProvider::Volcengine, true};
-        default: return {CloudProvider::Aliyun, true};
+        case 0:  return {CloudProvider::Volcengine, UsageKind::Translation};
+        case 1:  return {CloudProvider::Aliyun,     UsageKind::Translation};
+        case 2:  return {CloudProvider::Volcengine, UsageKind::Ocr};
+        case 3:  return {CloudProvider::Aliyun,     UsageKind::Ocr};
+        case 4:  return {CloudProvider::Volcengine, UsageKind::ImageTranslation};
+        default: return {CloudProvider::Aliyun,     UsageKind::ImageTranslation};
     }
 }
 
@@ -259,6 +276,13 @@ void SettingsWindow::Present(std::optional<Section> jumpTo) {
     SetForegroundWindow(hwnd_);
 
     RefreshVisibleUsageRings();
+    for (const auto& sup : preferences_.suppliers) {
+        if (auto mp = sup.MeteredProvider()) {
+            if (Preferences::HasStoredCredentials(*mp) && !sup.capabilities.hasChecked) {
+                RequestCapabilityCheck(*mp, false, false);
+            }
+        }
+    }
 }
 
 void SettingsWindow::Dismiss() {
@@ -287,6 +311,10 @@ void SettingsWindow::Destroy() noexcept {
         ++st.version;
         st.querying = false;
     }
+    for (size_t i = 0; i < capCheckVersion_.size(); ++i) {
+        ++capCheckVersion_[i];
+        capChecking_[i] = false;
+    }
 
     if (hwnd_ && IsWindow(hwnd_)) {
         if (timerRunning_) {
@@ -314,6 +342,15 @@ void SettingsWindow::UpdateAutoUpdateStatus(UpdateStatusSnapshot status) {
     if (hwnd_ && IsWindow(hwnd_)) {
         BuildLayout();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::ReloadPreferences() {
+    preferences_ = Preferences::Load();
+    if (hwnd_ && IsWindow(hwnd_)) {
+        BuildLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        RefreshVisibleUsageRings();
     }
 }
 
@@ -548,13 +585,35 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         y += 24.0f;
     };
 
+    // Pre-compute unified dropdown width across all picker controls so every combo aligns identically.
+    float unifiedComboW = 96.0f;
+    auto considerComboLabel = [&](std::wstring_view label) {
+        D2D1_SIZE_F sz = renderer_.MeasureText(label, 240.0f, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, false);
+        unifiedComboW = std::max(unifiedComboW, std::ceil(sz.width) + 32.0f);
+    };
+    {
+        const TranslationLanguage* srcL = preferences_.source.empty() ? nullptr : TranslationLanguage::Find(preferences_.source);
+        const TranslationLanguage* dstL = preferences_.target.empty() ? nullptr : TranslationLanguage::Find(preferences_.target);
+        considerComboLabel(srcL ? ToWide(srcL->title) : L"自动检测");
+        considerComboLabel(dstL ? ToWide(dstL->title) : L"自动选择");
+        considerComboLabel(ToWide(CloudProviderName(preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr))));
+        considerComboLabel(preferences_.imageTranslateMode == ImageTranslateMode::Native ? L"原生" : L"拼接");
+        if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+            considerComboLabel(ToWide(CloudProviderName(*activeImg)));
+        }
+        considerComboLabel(ToWide(CloudProviderName(preferences_.ActiveImageStitchOcrProvider())));
+        if (auto stSup = preferences_.ActiveImageStitchTranslationSupplier()) {
+            considerComboLabel(ToWide(stSup->DisplayName()));
+        }
+        unifiedComboW = std::min(unifiedComboW, 180.0f);
+    }
+
     // Rounded pill picker control with up-down selector chevrons
     auto measureComboRect = [&](float rowY, std::wstring_view label) -> D2D1_RECT_F {
-        D2D1_SIZE_F sz = renderer_.MeasureText(label, 240.0f, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, false);
-        float w = std::max(88.0f, std::ceil(sz.width) + 32.0f);
+        (void)label;
         float top = rowY + (kRowHeightDip - 24.0f) * 0.5f;
         float rightEdge = colRight - kCardPadXDip;
-        return D2D1::RectF(rightEdge - w, top, rightEdge, top + 24.0f);
+        return D2D1::RectF(rightEdge - unifiedComboW, top, rightEdge, top + 24.0f);
     };
 
     auto drawOriginalCombo = [&](const D2D1_RECT_F& contentRc, std::wstring_view label, HitFeedback fb) {
@@ -630,8 +689,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     };
 
     // Cloud Usage Ring (radius=6.0, stroke=2.6)
-    auto drawUsageRingWidget = [&](float centerX, float centerY, CloudProvider provider, bool ocr) {
-        int slot = UsageSlotIndex(provider, ocr);
+    auto drawUsageRingWidget = [&](float centerX, float centerY, CloudProvider provider, UsageKind kind) {
+        int slot = UsageSlotIndex(provider, kind);
         if (slot < 0) return;
 
         D2D1_RECT_F hitRc = D2D1::RectF(centerX - 11.0f, centerY - 11.0f, centerX + 11.0f, centerY + 11.0f);
@@ -655,7 +714,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         std::vector<const SupplierConfig*> transSuppliers;
         transSuppliers.reserve(preferences_.suppliers.size());
         for (const auto& s : preferences_.suppliers) {
-            if (s.SupportsTextTranslation() && Preferences::IsSupplierConfigured(s)) {
+            if (s.IsTextTranslationEnabled() && Preferences::IsSupplierConfigured(s)) {
                 transSuppliers.push_back(&s);
             }
         }
@@ -737,7 +796,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
 
                 if (auto mp = sup.MeteredProvider()) {
                     if (enabled) {
-                        drawUsageRingWidget(colRight - kCardPadXDip - 34.0f, midY, *mp, false);
+                        drawUsageRingWidget(colRight - kCardPadXDip - 34.0f, midY, *mp, UsageKind::Translation);
                     }
                 } else if (paint && sup.kind == SupplierKind::OpenAiCompatible && !sup.model.empty()) {
                     renderer_.DrawTextStr(ToWide(sup.model),
@@ -782,12 +841,144 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         std::wstring ocrLabel = ToWide(CloudProviderName(activeOcr));
         D2D1_RECT_F ocrCombo = measureComboRect(y, ocrLabel);
         if (CloudServices::HasQuota(activeOcr)) {
-            drawUsageRingWidget(ocrCombo.left - 14.0f, midY, activeOcr, true);
+            drawUsageRingWidget(ocrCombo.left - 14.0f, midY, activeOcr, UsageKind::Ocr);
         }
 
         auto cFb = registerHit(ControlKind::OcrProviderCombo, ocrCombo, true);
         drawOriginalCombo(ocrCombo, ocrLabel, cFb);
         y = ocrCard.bottom;
+    }
+
+    y += kSectionSpacingDip;
+
+    // -------------------- SECTION 3: 图片翻译 --------------------
+    drawSectionTitle(Section::ImageTranslation, y, L"图片翻译");
+    {
+        bool isNative = (preferences_.imageTranslateMode == ImageTranslateMode::Native);
+        auto imgProviders = preferences_.AvailableImageTranslateProviders();
+        int rowCount = isNative ? 3 : 4;
+        D2D1_RECT_F imgCard = D2D1::RectF(colLeft, y, colRight, y + kRowHeightDip * static_cast<float>(rowCount));
+        drawCardPlate(imgCard);
+
+        // Row 1: 翻译模式
+        float ry = y;
+        if (paint) {
+            renderer_.DrawTextStr(L"翻译模式",
+                                  toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                        colLeft + 140.0f, ry + kRowHeightDip)),
+                                  13.0f, palette_.ink);
+        }
+        std::wstring modeLabel = isNative ? L"原生" : L"拼接";
+        D2D1_RECT_F modeCombo = measureComboRect(ry, modeLabel);
+        auto mFb = registerHit(ControlKind::ImageModeCombo, modeCombo, true);
+        drawOriginalCombo(modeCombo, modeLabel, mFb);
+
+        ry += kRowHeightDip;
+        drawRowDivider(ry);
+
+        // Row 2..3: 原生服务选择 or 拼接流水线（识别服务 + 翻译服务）
+        if (isNative) {
+            if (imgProviders.empty()) {
+                if (paint) {
+                    renderer_.DrawTextStr(L"尚未开通可用的原生图片翻译服务",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colRight - 120.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.muted);
+                }
+                D2D1_RECT_F jumpBtn = D2D1::RectF(colRight - kCardPadXDip - 92.0f, ry + 7.5f,
+                                                  colRight - kCardPadXDip, ry + 32.5f);
+                auto jFb = registerHit(ControlKind::JumpToSuppliers, jumpBtn, true);
+                drawFlatButton(jumpBtn, L"配置供应商…", jFb);
+            } else {
+                CloudProvider activeImg = preferences_.ActiveImageTranslateProvider().value_or(imgProviders.front());
+                if (paint) {
+                    renderer_.DrawTextStr(L"图片翻译服务",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colLeft + 140.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.ink);
+                }
+                float midY = ry + kRowHeightDip * 0.5f;
+                std::wstring imgLabel = ToWide(CloudProviderName(activeImg));
+                D2D1_RECT_F imgCombo = measureComboRect(ry, imgLabel);
+                if (CloudServices::HasQuota(activeImg)) {
+                    drawUsageRingWidget(imgCombo.left - 14.0f, midY, activeImg, UsageKind::ImageTranslation);
+                }
+                auto pFb = registerHit(ControlKind::ImageProviderCombo, imgCombo, true);
+                drawOriginalCombo(imgCombo, imgLabel, pFb);
+            }
+            ry += kRowHeightDip;
+        } else {
+            // Row 2: 识别服务
+            CloudProvider stitchOcr = preferences_.ActiveImageStitchOcrProvider();
+            if (paint) {
+                renderer_.DrawTextStr(L"识别服务",
+                                      toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                            colLeft + 140.0f, ry + kRowHeightDip)),
+                                      13.0f, palette_.ink);
+            }
+            float ocrMidY = ry + kRowHeightDip * 0.5f;
+            std::wstring sOcrLabel = ToWide(CloudProviderName(stitchOcr));
+            D2D1_RECT_F sOcrCombo = measureComboRect(ry, sOcrLabel);
+            if (CloudServices::HasQuota(stitchOcr)) {
+                drawUsageRingWidget(sOcrCombo.left - 14.0f, ocrMidY, stitchOcr, UsageKind::Ocr);
+            }
+            auto soFb = registerHit(ControlKind::ImageStitchOcrCombo, sOcrCombo, true);
+            drawOriginalCombo(sOcrCombo, sOcrLabel, soFb);
+
+            ry += kRowHeightDip;
+            drawRowDivider(ry);
+
+            // Row 3: 翻译服务
+            auto stitchTrans = preferences_.ActiveImageStitchTranslationSupplier();
+            if (!stitchTrans.has_value()) {
+                if (paint) {
+                    renderer_.DrawTextStr(L"尚未配置可用的翻译供应商",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colRight - 120.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.muted);
+                }
+                D2D1_RECT_F jumpBtn = D2D1::RectF(colRight - kCardPadXDip - 92.0f, ry + 7.5f,
+                                                  colRight - kCardPadXDip, ry + 32.5f);
+                auto jFb = registerHit(ControlKind::JumpToSuppliers, jumpBtn, true);
+                drawFlatButton(jumpBtn, L"配置供应商…", jFb);
+            } else {
+                if (paint) {
+                    renderer_.DrawTextStr(L"翻译服务",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colLeft + 140.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.ink);
+                }
+                float trMidY = ry + kRowHeightDip * 0.5f;
+                std::wstring sTrLabel = ToWide(stitchTrans->DisplayName());
+                D2D1_RECT_F sTrCombo = measureComboRect(ry, sTrLabel);
+                if (auto mp = stitchTrans->MeteredProvider()) {
+                    drawUsageRingWidget(sTrCombo.left - 14.0f, trMidY, *mp, UsageKind::Translation);
+                }
+                auto stFb = registerHit(ControlKind::ImageStitchTransCombo, sTrCombo, true);
+                drawOriginalCombo(sTrCombo, sTrLabel, stFb);
+            }
+            ry += kRowHeightDip;
+        }
+
+        // Last Row: 显示原图
+        drawRowDivider(ry);
+        if (paint) {
+            renderer_.DrawTextStr(L"显示原图",
+                                  toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                        colRight - 50.0f, ry + kRowHeightDip)),
+                                  13.0f, palette_.ink);
+        }
+        float showMidY = ry + kRowHeightDip * 0.5f;
+        D2D1_RECT_F showHit = D2D1::RectF(colRight - kCardPadXDip - 20.0f, showMidY - 11.0f,
+                                          colRight - kCardPadXDip + 2.0f, showMidY + 11.0f);
+        auto showFb = registerHit(ControlKind::ImageShowOriginalToggle, showHit, true);
+        if (paint) {
+            D2D1_RECT_F boxRc = toScreenY(D2D1::RectF(colRight - kCardPadXDip - 17.5f, showMidY - 8.5f,
+                                                      colRight - kCardPadXDip - 0.5f, showMidY + 8.5f));
+            renderer_.DrawCheckbox(boxRc, preferences_.imageTranslateShowOriginal, showFb.hovered, false, palette_);
+        }
+
+        y = imgCard.bottom;
     }
 
     y += kSectionSpacingDip;
@@ -810,7 +1001,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 if (sup.kind == SupplierKind::OpenAiCompatible) {
                     totalRowsH += 256.0f;
                 } else if (sup.HasQuota()) {
-                    totalRowsH += 122.0f;
+                    totalRowsH += 156.0f;
                 } else {
                     totalRowsH += 48.0f;
                 }
@@ -953,7 +1144,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             if (expanded) {
                 float editorH = (sup.kind == SupplierKind::OpenAiCompatible)
                                     ? 256.0f
-                                    : (sup.HasQuota() ? 122.0f : 48.0f);
+                                    : (sup.HasQuota() ? 156.0f : 48.0f);
                 drawRowDivider(rowCursor);
                 if (paint) {
                     D2D1_RECT_F edBg = toScreenY(D2D1::RectF(colLeft + 1.0f, rowCursor + 1.0f,
@@ -1045,7 +1236,80 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                                      ? L"AccessKey Secret"
                                                      : L"Secret Access Key";
                     layoutFieldRow(0, ey, L"Access Key ID", true); ey += 34.0f;
-                    layoutFieldRow(1, ey, secretTitle, true);      ey += 38.0f;
+                    layoutFieldRow(1, ey, secretTitle, true);      ey += 34.0f;
+
+                    // Row: 功能状态 (icons in accent = 已开通, muted gray = 未开通, with hover tooltip)
+                    auto mpOpt = sup.MeteredProvider();
+                    bool hasCreds = mpOpt.has_value() && Preferences::HasStoredCredentials(*mpOpt);
+                    bool checking = mpOpt.has_value() && IsCheckingCapabilities(*mpOpt);
+                    if (paint) {
+                        renderer_.DrawTextStr(L"功能状态",
+                                              toScreenY(D2D1::RectF(edLeft, ey, fieldLeft - 6.0f, ey + 26.0f)),
+                                              12.5f, palette_.muted);
+                    }
+
+                    auto formatCapTip = [&](const wchar_t* featName, const CapabilityCheckItem& item) -> std::wstring {
+                        if (checking) {
+                            return std::wstring(L"正在检测") + featName + L"…";
+                        }
+                        if (!hasCreds) {
+                            return std::wstring(featName) + L"未开通（请先保存密钥）";
+                        }
+                        if (!sup.capabilities.hasChecked || item.service == CapabilityState::Unknown) {
+                            return std::wstring(featName) + L"未检测";
+                        }
+                        if (item.service == CapabilityState::Enabled) {
+                            return std::wstring(featName) + L"已开通";
+                        }
+                        std::wstring tip = std::wstring(featName) + L"未开通";
+                        if (!item.detail.empty()) {
+                            tip += L"\n" + ToWide(item.detail);
+                        }
+                        return tip;
+                    };
+
+                    struct StatusIconSpec {
+                        int iconId;
+                        const wchar_t* name;
+                        const CapabilityCheckItem& item;
+                    };
+                    const std::array<StatusIconSpec, 3> stSpecs{{
+                        {IDR_SVG_TYPE,      L"文本翻译", sup.capabilities.textTranslate},
+                        {IDR_SVG_SCAN_TEXT, L"OCR 识别", sup.capabilities.ocr},
+                        {IDR_SVG_IMAGE,     L"图片翻译", sup.capabilities.imageTranslate},
+                    }};
+
+                    float bx = fieldLeft;
+                    for (int si = 0; si < 3; ++si) {
+                        const auto& sp = stSpecs[static_cast<size_t>(si)];
+                        bool isOpen = hasCreds && sup.capabilities.hasChecked &&
+                                      sp.item.service == CapabilityState::Enabled;
+                        D2D1_RECT_F badgeRc = D2D1::RectF(bx, ey + 2.0f, bx + 28.0f, ey + 24.0f);
+                        std::wstring tip = formatCapTip(sp.name, sp.item);
+                        auto bFb = registerHit(ControlKind::EditorCapStatusIcon, badgeRc, true, true,
+                                               si, sup.id, {}, std::move(tip));
+                        if (paint) {
+                            D2D1_RECT_F sRc = toScreenY(badgeRc);
+                            D2D1_COLOR_F pillBg = isOpen
+                                ? WithAlpha(palette_.accent, bFb.hovered ? (palette_.dark ? 0.24f : 0.16f)
+                                                                         : (palette_.dark ? 0.16f : 0.10f))
+                                : (bFb.hovered ? palette_.controlPillHover : palette_.controlPill);
+                            D2D1_COLOR_F iconCol = isOpen ? palette_.accent : WithAlpha(palette_.muted, 0.78f);
+                            renderer_.FillRounded(sRc, 5.0f, pillBg);
+                            float cx = (sRc.left + sRc.right) * 0.5f;
+                            float cy = (sRc.top + sRc.bottom) * 0.5f;
+                            renderer_.DrawSvg(sp.iconId, D2D1::RectF(cx - 6.2f, cy - 6.2f, cx + 6.2f, cy + 6.2f),
+                                              iconCol, 1.45f);
+                        }
+                        bx += 36.0f;
+                    }
+
+                    if (hasCreds) {
+                        D2D1_RECT_F chkBtn = D2D1::RectF(edRight - 72.0f, ey + 1.0f, edRight, ey + 25.0f);
+                        auto chkFb = registerHit(ControlKind::EditorCheckCapsBtn, chkBtn, true, !checking, 0, sup.id);
+                        drawFlatButton(chkBtn, checking ? L"检测中…" : L"重新检测", chkFb, !checking);
+                    }
+                    ey += 38.0f;
 
                     D2D1_RECT_F delBtn = D2D1::RectF(edLeft, ey, edLeft + 86.0f, ey + 25.0f);
                     auto delFb = registerHit(ControlKind::EditorDeleteBtn, delBtn, true, true, 0, sup.id);
@@ -2081,6 +2345,7 @@ void SettingsWindow::SaveExpandedSupplier() {
 
             const bool wasConfigured = Preferences::IsSupplierConfigured(*sup);
             Preferences::SaveCredentials(*mp, Credentials{ak, sk});
+            sup->capabilities = ProviderCapabilities{};
             if (!wasConfigured &&
                 std::find(preferences_.enabledTranslationIds.begin(),
                           preferences_.enabledTranslationIds.end(), sup->id) ==
@@ -2098,8 +2363,9 @@ void SettingsWindow::SaveExpandedSupplier() {
             drafts_.erase(sup->id);
             editorDirty_ = false;
             SaveAndNotify();
-            setFeedback(L"密钥已保存", false);
+            setFeedback(L"密钥已保存，正在检测功能与用量…", false);
             InvalidateProviderUsage(*mp);
+            RequestCapabilityCheck(*mp, true, !wasConfigured);
         }
     } catch (const std::exception& ex) {
         setFeedback(ToWide(ex.what()), true);
@@ -2119,8 +2385,19 @@ void SettingsWindow::ClearExpandedSupplierSecrets() {
             SaveAndNotify();
         } else if (auto mp = sup->MeteredProvider()) {
             Preferences::RemoveCredentials(*mp);
+            if (SupplierConfig* mutSup = preferences_.FindSupplierMut(sup->id)) {
+                mutSup->capabilities = ProviderCapabilities{};
+            }
+            size_t capIdx = (*mp == CloudProvider::Aliyun) ? 1 : 0;
+            ++capCheckVersion_[capIdx];
+            capChecking_[capIdx] = false;
             if (preferences_.ocrProvider == *mp) {
                 preferences_.ocrProvider = preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+            }
+            if (preferences_.imageTranslateProvider == *mp) {
+                if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+                    preferences_.imageTranslateProvider = *activeImg;
+                }
             }
             editorFields_[0].SetText(L"");
             editorFields_[1].SetText(L"");
@@ -2148,8 +2425,8 @@ void SettingsWindow::DeleteSupplier(const std::string& supplierId) {
         try { Preferences::RemoveSupplierApiKey(supplierId); } catch (...) {}
     } else if (auto mp = target->MeteredProvider()) {
         try { Preferences::RemoveCredentials(*mp); } catch (...) {}
-        for (bool isOcr : {false, true}) {
-            int s = UsageSlotIndex(*mp, isOcr);
+        for (UsageKind uk : {UsageKind::Translation, UsageKind::Ocr, UsageKind::ImageTranslation}) {
+            int s = UsageSlotIndex(*mp, uk);
             if (s >= 0) {
                 auto& st = usageSlots_[static_cast<size_t>(s)];
                 st.version++;
@@ -2159,6 +2436,9 @@ void SettingsWindow::DeleteSupplier(const std::string& supplierId) {
                 st.querying = false;
             }
         }
+        size_t capIdx = (*mp == CloudProvider::Aliyun) ? 1 : 0;
+        ++capCheckVersion_[capIdx];
+        capChecking_[capIdx] = false;
     }
 
     drafts_.erase(supplierId);
@@ -2379,9 +2659,162 @@ void SettingsWindow::OpenOcrProviderMenu(D2D1_RECT_F anchorContentRect) {
             SaveAndNotify();
             BuildLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
-            RequestUsage(preferences_.ocrProvider, true, false);
+            RequestUsage(preferences_.ocrProvider, UsageKind::Ocr, false);
         },
         nullptr, true, kMenuTagOcrProvider);
+}
+
+void SettingsWindow::OpenImageModeMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageMode)) return;
+
+    std::vector<PopupMenuItem> items;
+    PopupMenuItem stitched;
+    stitched.id = 1;
+    stitched.title = L"拼接";
+    stitched.subtitle = L"本地 OCR 识别并重绘原图";
+    stitched.selected = (preferences_.imageTranslateMode == ImageTranslateMode::Stitched);
+    items.push_back(std::move(stitched));
+
+    PopupMenuItem nativeItem;
+    nativeItem.id = 2;
+    nativeItem.title = L"原生";
+    nativeItem.subtitle = L"云端直接返回译后图片";
+    nativeItem.selected = (preferences_.imageTranslateMode == ImageTranslateMode::Native);
+    items.push_back(std::move(nativeItem));
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 196.0f, std::move(items), palette_,
+        [this](int chosenId) {
+            preferences_.imageTranslateMode = (chosenId == 2)
+                ? ImageTranslateMode::Native
+                : ImageTranslateMode::Stitched;
+            if (preferences_.imageTranslateMode == ImageTranslateMode::Native) {
+                if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+                    preferences_.imageTranslateProvider = *activeImg;
+                    RequestUsage(*activeImg, UsageKind::ImageTranslation, false);
+                }
+            }
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        },
+        nullptr, true, kMenuTagImageMode);
+}
+
+void SettingsWindow::OpenImageProviderMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageProvider)) return;
+
+    auto avail = preferences_.AvailableImageTranslateProviders();
+    if (avail.empty()) return;
+
+    CloudProvider current = preferences_.ActiveImageTranslateProvider().value_or(avail.front());
+    std::vector<PopupMenuItem> items;
+    for (CloudProvider cp : avail) {
+        PopupMenuItem it;
+        it.id = static_cast<int>(cp) + 1;
+        it.title = ToWide(CloudProviderName(cp));
+        it.selected = (cp == current);
+        items.push_back(std::move(it));
+    }
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 148.0f, std::move(items), palette_,
+        [this](int chosenId) {
+            preferences_.imageTranslateProvider = static_cast<CloudProvider>(chosenId - 1);
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            RequestUsage(preferences_.imageTranslateProvider, UsageKind::ImageTranslation, false);
+        },
+        nullptr, true, kMenuTagImageProvider);
+}
+
+void SettingsWindow::OpenImageStitchOcrMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageStitchOcr)) return;
+
+    auto avail = preferences_.AvailableOcrProviders();
+    if (avail.empty()) return;
+
+    CloudProvider current = preferences_.ActiveImageStitchOcrProvider();
+    std::vector<PopupMenuItem> items;
+    for (CloudProvider cp : avail) {
+        PopupMenuItem it;
+        it.id = static_cast<int>(cp) + 1;
+        it.title = ToWide(CloudProviderName(cp));
+        it.selected = (cp == current);
+        items.push_back(std::move(it));
+    }
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 148.0f, std::move(items), palette_,
+        [this](int chosenId) {
+            preferences_.imageStitchOcrProvider = static_cast<CloudProvider>(chosenId - 1);
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            RequestUsage(preferences_.imageStitchOcrProvider, UsageKind::Ocr, false);
+        },
+        nullptr, true, kMenuTagImageStitchOcr);
+}
+
+void SettingsWindow::OpenImageStitchTransMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageStitchTrans)) return;
+
+    auto configured = preferences_.ConfiguredTranslationSuppliers();
+    if (configured.empty()) return;
+
+    auto current = preferences_.ActiveImageStitchTranslationSupplier();
+    std::string currentId = current.has_value() ? current->id : "";
+
+    std::vector<PopupMenuItem> items;
+    for (size_t i = 0; i < configured.size(); ++i) {
+        const auto& sup = configured[i];
+        PopupMenuItem it;
+        it.id = static_cast<int>(i) + 1;
+        it.title = ToWide(sup.DisplayName());
+        it.selected = (sup.id == currentId);
+        items.push_back(std::move(it));
+    }
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 168.0f, std::move(items), palette_,
+        [this, configured = std::move(configured)](int chosenId) {
+            size_t idx = static_cast<size_t>(chosenId - 1);
+            if (idx < configured.size()) {
+                preferences_.imageStitchTranslationId = configured[idx].id;
+                SaveAndNotify();
+                BuildLayout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (auto mp = configured[idx].MeteredProvider()) {
+                    RequestUsage(*mp, UsageKind::Translation, false);
+                }
+            }
+        },
+        nullptr, true, kMenuTagImageStitchTrans);
 }
 
 // ==================== ASYNC CLOUD QUOTA RINGS ====================
@@ -2389,7 +2822,7 @@ void SettingsWindow::OpenOcrProviderMenu(D2D1_RECT_F anchorContentRect) {
 void SettingsWindow::RefreshVisibleUsageRings() {
     std::string curMonth = BillingMonth(NowUnixSeconds());
     if (curMonth != billingMonth_) {
-        for (int s : {0, 1, 3}) { // Monthly quotas reset on month boundary; slot 2 (Volcengine OCR) is cumulative
+        for (int s : {0, 1, 3, 4, 5}) { // Monthly quotas reset on month boundary; slot 2 (Volcengine OCR) is cumulative
             usageSlots_[static_cast<size_t>(s)].version++;
             usageSlots_[static_cast<size_t>(s)].used.reset();
             usageSlots_[static_cast<size_t>(s)].status.clear();
@@ -2402,18 +2835,30 @@ void SettingsWindow::RefreshVisibleUsageRings() {
     for (const auto& sup : preferences_.suppliers) {
         if (auto mp = sup.MeteredProvider()) {
             if (Preferences::IsSupplierConfigured(sup) && preferences_.UsesTranslation(sup.id)) {
-                RequestUsage(*mp, false, false);
+                RequestUsage(*mp, UsageKind::Translation, false);
             }
         }
     }
     if (auto activeOcr = preferences_.ActiveOcrProvider()) {
-        RequestUsage(*activeOcr, true, false);
+        RequestUsage(*activeOcr, UsageKind::Ocr, false);
+    }
+    if (preferences_.imageTranslateMode == ImageTranslateMode::Native) {
+        if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+            RequestUsage(*activeImg, UsageKind::ImageTranslation, false);
+        }
+    } else {
+        RequestUsage(preferences_.ActiveImageStitchOcrProvider(), UsageKind::Ocr, false);
+        if (auto st = preferences_.ActiveImageStitchTranslationSupplier()) {
+            if (auto mp = st->MeteredProvider()) {
+                RequestUsage(*mp, UsageKind::Translation, false);
+            }
+        }
     }
 }
 
 void SettingsWindow::InvalidateProviderUsage(CloudProvider provider) {
-    for (bool isOcr : {false, true}) {
-        int slot = UsageSlotIndex(provider, isOcr);
+    for (UsageKind uk : {UsageKind::Translation, UsageKind::Ocr, UsageKind::ImageTranslation}) {
+        int slot = UsageSlotIndex(provider, uk);
         if (slot < 0) continue;
         auto& st = usageSlots_[static_cast<size_t>(slot)];
         st.version++;
@@ -2427,8 +2872,8 @@ void SettingsWindow::InvalidateProviderUsage(CloudProvider provider) {
     RefreshVisibleUsageRings();
 }
 
-void SettingsWindow::RequestUsage(CloudProvider provider, bool ocr, bool requested) {
-    int slot = UsageSlotIndex(provider, ocr);
+void SettingsWindow::RequestUsage(CloudProvider provider, UsageKind kind, bool requested) {
+    int slot = UsageSlotIndex(provider, kind);
     if (slot < 0) return;
 
     auto& st = usageSlots_[static_cast<size_t>(slot)];
@@ -2462,7 +2907,7 @@ void SettingsWindow::RequestUsage(CloudProvider provider, bool ocr, bool request
     static std::atomic<uint64_t> s_usageSeq{1};
     std::string baseReqId = "usage-" + std::to_string(s_usageSeq.fetch_add(1));
 
-    std::thread([session, targetHwnd, slot, ver, provider, ocr, requested, alreadyLoaded, prevCached, baseReqId]() {
+    std::thread([session, targetHwnd, slot, ver, provider, kind, requested, alreadyLoaded, prevCached, baseReqId]() {
         auto* payload = new AsyncUsagePayload();
         payload->slotIndex = slot;
         payload->version = ver;
@@ -2475,7 +2920,8 @@ void SettingsWindow::RequestUsage(CloudProvider provider, bool ocr, bool request
                 snapReq.action = WindowAction::ReadUsage;
                 snapReq.id = baseReqId + "-c";
                 snapReq.provider = provider;
-                snapReq.ocr = ocr;
+                snapReq.usageKind = kind;
+                snapReq.ocr = (kind == UsageKind::Ocr);
                 snapReq.cached = true;
                 WindowMessage snap = session->Request(std::move(snapReq));
                 if (snap.used.has_value()) {
@@ -2504,7 +2950,8 @@ void SettingsWindow::RequestUsage(CloudProvider provider, bool ocr, bool request
             liveReq.action = WindowAction::ReadUsage;
             liveReq.id = baseReqId + "-l";
             liveReq.provider = provider;
-            liveReq.ocr = ocr;
+            liveReq.usageKind = kind;
+            liveReq.ocr = (kind == UsageKind::Ocr);
             liveReq.cached = false;
 
             WindowMessage reply = session->Request(std::move(liveReq));
@@ -2524,10 +2971,152 @@ void SettingsWindow::RequestUsage(CloudProvider provider, bool ocr, bool request
     }).detach();
 }
 
+bool SettingsWindow::IsCheckingCapabilities(CloudProvider provider) const noexcept {
+    if (provider == CloudProvider::Volcengine) return capChecking_[0];
+    if (provider == CloudProvider::Aliyun) return capChecking_[1];
+    return false;
+}
+
+void SettingsWindow::RequestCapabilityCheck(CloudProvider provider, bool userInitiated, bool autoEnableOnFirstConfig) {
+    if (provider != CloudProvider::Volcengine && provider != CloudProvider::Aliyun) return;
+    if (!Preferences::HasStoredCredentials(provider)) return;
+    if (!session_ || !hwnd_ || !IsWindow(hwnd_)) return;
+
+    size_t idx = (provider == CloudProvider::Aliyun) ? 1 : 0;
+    if (capChecking_[idx]) return;
+    capChecking_[idx] = true;
+    uint64_t ver = ++capCheckVersion_[idx];
+
+    BuildLayout();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    HWND targetHwnd = hwnd_;
+    auto session = session_;
+    static std::atomic<uint64_t> s_capSeq{1};
+    std::string reqId = "cap-" + std::to_string(s_capSeq.fetch_add(1));
+
+    std::thread([session, targetHwnd, provider, ver, userInitiated, autoEnableOnFirstConfig, reqId]() {
+        auto* payload = new AsyncCapabilitiesPayload();
+        payload->provider = provider;
+        payload->version = ver;
+        payload->userInitiated = userInitiated;
+        payload->autoEnableOnFirstConfig = autoEnableOnFirstConfig;
+
+        try {
+            WindowMessage req;
+            req.action = WindowAction::CheckCapabilities;
+            req.id = reqId;
+            req.provider = provider;
+            WindowMessage reply = session->Request(std::move(req));
+            if (reply.capabilities.has_value()) {
+                payload->caps = std::move(*reply.capabilities);
+            } else {
+                payload->error = "未返回功能检测结果。";
+            }
+        } catch (const std::exception& ex) {
+            payload->error = ex.what();
+        }
+
+        if (!IsWindow(targetHwnd) ||
+            !PostMessageW(targetHwnd, WM_APP_CAP_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    }).detach();
+}
+
+void SettingsWindow::OnCapabilitiesChecked(const AsyncCapabilitiesPayload& payload) {
+    if (payload.provider != CloudProvider::Volcengine && payload.provider != CloudProvider::Aliyun) return;
+    size_t idx = (payload.provider == CloudProvider::Aliyun) ? 1 : 0;
+    if (payload.version != capCheckVersion_[idx]) return;
+    capChecking_[idx] = false;
+
+    std::string supId = (payload.provider == CloudProvider::Aliyun)
+        ? SupplierConfig::kAliyunId
+        : SupplierConfig::kVolcengineId;
+    SupplierConfig* sup = preferences_.FindSupplierMut(supId);
+
+    if (sup && payload.caps.has_value()) {
+        sup->capabilities = *payload.caps;
+
+        // Sync returned usage directly into usage slots so rings populate immediately
+        auto syncSlot = [&](UsageKind uk, const CapabilityCheckItem& item) {
+            int slot = UsageSlotIndex(payload.provider, uk);
+            if (slot < 0) return;
+            if (item.usage == CapabilityState::Enabled && item.used.has_value()) {
+                auto& st = usageSlots_[static_cast<size_t>(slot)];
+                st.version++;
+                st.querying = false;
+                st.liveAttempted = true;
+                st.used = item.used;
+                st.status = (item.note && !item.note->empty()) ? ToWide(*item.note) : L"";
+            } else if (item.usage == CapabilityState::Disabled && !item.detail.empty()) {
+                auto& st = usageSlots_[static_cast<size_t>(slot)];
+                st.version++;
+                st.querying = false;
+                st.liveAttempted = true;
+                st.status = ToWide(item.detail);
+            }
+        };
+        syncSlot(UsageKind::Translation, sup->capabilities.textTranslate);
+        syncSlot(UsageKind::Ocr, sup->capabilities.ocr);
+        syncSlot(UsageKind::ImageTranslation, sup->capabilities.imageTranslate);
+
+        // Disable unsubscribed capabilities from active selections
+        if (sup->capabilities.textTranslate.service == CapabilityState::Disabled) {
+            std::erase(preferences_.enabledTranslationIds, sup->id);
+        } else if (payload.autoEnableOnFirstConfig &&
+                   sup->capabilities.textTranslate.service == CapabilityState::Enabled &&
+                   std::find(preferences_.enabledTranslationIds.begin(),
+                             preferences_.enabledTranslationIds.end(), sup->id) ==
+                   preferences_.enabledTranslationIds.end()) {
+            preferences_.enabledTranslationIds.push_back(sup->id);
+        }
+
+        if (sup->capabilities.ocr.service == CapabilityState::Disabled &&
+            preferences_.ocrProvider == payload.provider) {
+            preferences_.ocrProvider = preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+        }
+
+        if (sup->capabilities.imageTranslate.service == CapabilityState::Disabled &&
+            preferences_.imageTranslateProvider == payload.provider) {
+            if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
+                preferences_.imageTranslateProvider = *activeImg;
+            }
+        }
+
+        SaveAndNotify();
+
+        if (payload.userInitiated && expandedSupplierId_ == supId) {
+            std::vector<std::wstring> opened;
+            if (sup->capabilities.textTranslate.service == CapabilityState::Enabled) opened.push_back(L"文本翻译");
+            if (sup->capabilities.ocr.service == CapabilityState::Enabled) opened.push_back(L"OCR");
+            if (sup->capabilities.imageTranslate.service == CapabilityState::Enabled) opened.push_back(L"图片翻译");
+            if (opened.empty()) {
+                editorFeedback_ = L"未检测到已开通功能";
+                editorFeedbackIsError_ = true;
+            } else {
+                std::wstring joined = L"已开通：";
+                for (size_t i = 0; i < opened.size(); ++i) {
+                    if (i > 0) joined += L"、";
+                    joined += opened[i];
+                }
+                editorFeedback_ = std::move(joined);
+                editorFeedbackIsError_ = false;
+            }
+        }
+    } else if (payload.userInitiated && expandedSupplierId_ == supId && !payload.error.empty()) {
+        editorFeedback_ = L"功能检测失败：" + ToWide(payload.error);
+        editorFeedbackIsError_ = true;
+    }
+
+    BuildLayout();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 std::wstring SettingsWindow::FormatUsagePopoverText(int slot) const {
-    if (slot < 0 || slot >= 4) return {};
+    if (slot < 0 || slot >= kUsageSlotCount) return {};
     const auto& st = usageSlots_[static_cast<size_t>(slot)];
-    auto [provider, ocr] = SlotToProviderAndMode(slot);
+    auto [provider, kind] = SlotToProviderAndKind(slot);
     (void)provider;
 
     std::wstring countStr;
@@ -2535,10 +3124,10 @@ std::wstring SettingsWindow::FormatUsagePopoverText(int slot) const {
     std::optional<double> shownUsed = st.querying ? std::nullopt : st.used;
     if (shownUsed.has_value()) {
         wchar_t buf[64]{};
-        if (ocr) {
-            std::swprintf(buf, std::size(buf), L"%.0f/%.0f次", *shownUsed, st.limit);
-        } else {
+        if (kind == UsageKind::Translation) {
             std::swprintf(buf, std::size(buf), L"%.2f/%.2f万字符", *shownUsed / 10000.0, st.limit / 10000.0);
+        } else {
+            std::swprintf(buf, std::size(buf), L"%.0f/%.0f次", *shownUsed, st.limit);
         }
         countStr = buf;
     }
@@ -2916,8 +3505,8 @@ void SettingsWindow::UpdateHover(float dipX, float dipY) {
             hand = true;
             // Instant Direct2D left-side popover handles UsageRingHover; trigger live refresh on MouseEnter!
             if (hit != hoveredHit_) {
-                auto [prov, isOcr] = SlotToProviderAndMode(hr.index);
-                RequestUsage(prov, isOcr, true);
+                auto [prov, kind] = SlotToProviderAndKind(hr.index);
+                RequestUsage(prov, kind, true);
             }
         }
 
@@ -3099,7 +3688,7 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
             if (!currentlyEnabled) {
                 if (const auto* sup = preferences_.FindSupplier(hr.strId)) {
                     if (auto mp = sup->MeteredProvider()) {
-                        RequestUsage(*mp, false, false);
+                        RequestUsage(*mp, UsageKind::Translation, false);
                     }
                 }
             }
@@ -3107,13 +3696,13 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
         }
 
         case ControlKind::UsageRingHover: {
-            if (hr.index >= 0 && hr.index < 4) {
-                auto [prov, isOcr] = SlotToProviderAndMode(hr.index);
+            if (hr.index >= 0 && hr.index < kUsageSlotCount) {
+                auto [prov, kind] = SlotToProviderAndKind(hr.index);
                 if (Preferences::HasStoredCredentials(prov)) {
                     auto& st = usageSlots_[static_cast<size_t>(hr.index)];
                     if (!st.querying) {
                         st.liveAttempted = false;
-                        RequestUsage(prov, isOcr, true);
+                        RequestUsage(prov, kind, true);
                     }
                 } else {
                     ScrollToSection(Section::Suppliers, true);
@@ -3129,6 +3718,44 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
         case ControlKind::OcrProviderCombo:
             OpenOcrProviderMenu(hr.rect);
             break;
+
+        case ControlKind::ImageModeCombo:
+            OpenImageModeMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageProviderCombo:
+            OpenImageProviderMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageStitchOcrCombo:
+            OpenImageStitchOcrMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageStitchTransCombo:
+            OpenImageStitchTransMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageShowOriginalToggle:
+            preferences_.imageTranslateShowOriginal = !preferences_.imageTranslateShowOriginal;
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            break;
+
+        case ControlKind::EditorCapStatusIcon:
+            // Hover tooltip shows detailed capability & usage state
+            break;
+
+        case ControlKind::EditorCheckCapsBtn: {
+            if (const auto* sup = preferences_.FindSupplier(hr.strId)) {
+                if (auto mp = sup->MeteredProvider()) {
+                    editorFeedback_ = L"正在检测功能与用量…";
+                    editorFeedbackIsError_ = false;
+                    RequestCapabilityCheck(*mp, true, false);
+                }
+            }
+            break;
+        }
 
         case ControlKind::SupplierRowHeader:
         case ControlKind::SupplierCapIcon:
@@ -3670,7 +4297,7 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_APP_USAGE_RESULT: {
             std::unique_ptr<AsyncUsagePayload> p(reinterpret_cast<AsyncUsagePayload*>(lParam));
-            if (p && p->slotIndex >= 0 && p->slotIndex < 4) {
+            if (p && p->slotIndex >= 0 && p->slotIndex < kUsageSlotCount) {
                 auto& st = self->usageSlots_[static_cast<size_t>(p->slotIndex)];
                 if (p->version == st.version) {
                     st.querying = false;
@@ -3680,6 +4307,14 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     self->BuildLayout();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+            }
+            return 0;
+        }
+
+        case WM_APP_CAP_RESULT: {
+            std::unique_ptr<AsyncCapabilitiesPayload> p(reinterpret_cast<AsyncCapabilitiesPayload*>(lParam));
+            if (p) {
+                self->OnCapabilitiesChecked(*p);
             }
             return 0;
         }
@@ -3721,11 +4356,13 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_NCDESTROY: {
             MSG queued{};
-            while (PeekMessageW(&queued, hwnd, WM_APP_USAGE_RESULT, WM_APP_SHORTCUT_RESULT, PM_REMOVE)) {
+            while (PeekMessageW(&queued, hwnd, WM_APP_USAGE_RESULT, WM_APP_CAP_RESULT, PM_REMOVE)) {
                 if (queued.message == WM_APP_USAGE_RESULT) {
                     delete reinterpret_cast<AsyncUsagePayload*>(queued.lParam);
                 } else if (queued.message == WM_APP_SHORTCUT_RESULT) {
                     delete reinterpret_cast<AsyncShortcutPayload*>(queued.lParam);
+                } else if (queued.message == WM_APP_CAP_RESULT) {
+                    delete reinterpret_cast<AsyncCapabilitiesPayload*>(queued.lParam);
                 }
             }
             self->hwnd_ = nullptr;

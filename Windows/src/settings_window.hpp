@@ -10,14 +10,15 @@ namespace luqri {
 class SettingsWindow {
 public:
     enum class Section : int {
-        Translation = 0,
-        Ocr         = 1,
-        Suppliers   = 2,
-        Shortcuts   = 3,
-        Permissions = 4,
-        RunningMode = 5,
-        About       = 6,
-        Count       = 7
+        Translation      = 0,
+        Ocr              = 1,
+        ImageTranslation = 2,
+        Suppliers        = 3,
+        Shortcuts        = 4,
+        Permissions      = 5,
+        RunningMode      = 6,
+        About            = 7,
+        Count            = 8
     };
 
     SettingsWindow(std::shared_ptr<WindowSession> session,
@@ -37,6 +38,7 @@ public:
 
     void UpdateUnavailableShortcuts(std::vector<Command> unavailable);
     void UpdateAutoUpdateStatus(UpdateStatusSnapshot status);
+    void ReloadPreferences();
 
     [[nodiscard]] bool IsVisible() const noexcept;
     [[nodiscard]] HWND Handle() const noexcept { return hwnd_; }
@@ -56,8 +58,15 @@ private:
         UsageRingHover,
         JumpToSuppliers,
         OcrProviderCombo,
+        ImageModeCombo,
+        ImageProviderCombo,
+        ImageStitchOcrCombo,
+        ImageStitchTransCombo,
+        ImageShowOriginalToggle,
         SupplierRowHeader,
         SupplierCapIcon,
+        EditorCapStatusIcon,
+        EditorCheckCapsBtn,
         AddSupplierBtn,
         EditorTextField,
         EditorAllowKeyless,
@@ -110,6 +119,15 @@ private:
         std::wstring status;
     };
 
+    struct AsyncCapabilitiesPayload {
+        CloudProvider provider = CloudProvider::Volcengine;
+        uint64_t version = 0;
+        bool userInitiated = false;
+        bool autoEnableOnFirstConfig = false;
+        std::optional<ProviderCapabilities> caps;
+        std::string error;
+    };
+
     struct AsyncShortcutPayload {
         uint64_t seq = 0;
         bool isRestore = false;
@@ -146,17 +164,25 @@ private:
     void DeleteSupplier(const std::string& supplierId);
     void OpenAddSupplierMenu(D2D1_RECT_F anchorContentRect);
 
-    // Language & OCR dropdowns
+    // Language, OCR & Image Translation dropdowns
     void OpenSourceLanguageMenu(D2D1_RECT_F anchorContentRect);
     void OpenTargetLanguageMenu(D2D1_RECT_F anchorContentRect);
     void OpenOcrProviderMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageModeMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageProviderMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageStitchOcrMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageStitchTransMenu(D2D1_RECT_F anchorContentRect);
 
-    // Async cloud quota querying
-    static int UsageSlotIndex(CloudProvider provider, bool ocr) noexcept;
-    static std::pair<CloudProvider, bool> SlotToProviderAndMode(int slot) noexcept;
+    // Async cloud quota & capability querying
+    static constexpr int kUsageSlotCount = 6;
+    static int UsageSlotIndex(CloudProvider provider, UsageKind kind) noexcept;
+    static std::pair<CloudProvider, UsageKind> SlotToProviderAndKind(int slot) noexcept;
     void RefreshVisibleUsageRings();
-    void RequestUsage(CloudProvider provider, bool ocr, bool requested);
+    void RequestUsage(CloudProvider provider, UsageKind kind, bool requested);
     void InvalidateProviderUsage(CloudProvider provider);
+    void RequestCapabilityCheck(CloudProvider provider, bool userInitiated, bool autoEnableOnFirstConfig = false);
+    void OnCapabilitiesChecked(const AsyncCapabilitiesPayload& payload);
+    bool IsCheckingCapabilities(CloudProvider provider) const noexcept;
     std::wstring FormatUsagePopoverText(int slot) const;
 
     // Shortcut recorder
@@ -221,9 +247,13 @@ private:
     bool editorFeedbackIsError_ = false;
     uint64_t caretBlinkResetTick_ = 0;
 
-    // Quota usage slots: 0=VolcTrans, 1=AliTrans, 2=VolcOcr, 3=AliOcr
+    // Quota usage slots: 0=VolcTrans, 1=AliTrans, 2=VolcOcr, 3=AliOcr, 4=VolcImg, 5=AliImg
     std::string billingMonth_;
-    std::array<UsageSlotState, 4> usageSlots_{};
+    std::array<UsageSlotState, kUsageSlotCount> usageSlots_{};
+
+    // Capability check state: 0=Volcengine, 1=Aliyun
+    std::array<bool, 2> capChecking_{false, false};
+    std::array<uint64_t, 2> capCheckVersion_{0, 0};
 
     // Shortcut recorder state
     std::optional<Command> recordingCommand_;

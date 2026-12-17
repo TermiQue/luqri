@@ -62,6 +62,7 @@ RECT GetMonitorBounds(POINT screenPt) noexcept;
 
 void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners = true) noexcept;
 bool SetDwmWindowBorderColor(HWND hwnd, const D2D1_COLOR_F& borderColor) noexcept;
+bool ClearDwmWindowBorder(HWND hwnd) noexcept;
 bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx = -1) noexcept;
 void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
 bool IsWindowCloaked(HWND hwnd) noexcept;
@@ -100,6 +101,7 @@ struct SmoothScroller {
 
 bool ReadClipboardText(HWND owner, std::wstring& outText) noexcept;
 bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept;
+bool WriteClipboardImage(HWND owner, int width, int height, const uint8_t* bgra) noexcept;
 
 // Shared Direct2D 1.3 (ID2D1DeviceContext5) + DirectWrite + WIC rendering engine.
 class D2DRenderer {
@@ -107,7 +109,7 @@ public:
     D2DRenderer();
     ~D2DRenderer() = default;
 
-    bool Attach(HWND hwnd, bool premultipliedAlpha = false);
+    bool Attach(HWND hwnd, bool premultipliedAlpha = false, bool presentImmediately = false);
     void Detach() noexcept;
     void Resize(UINT pixelWidth, UINT pixelHeight, float dpi);
 
@@ -191,6 +193,7 @@ private:
     HWND hwnd_ = nullptr;
     bool premultiplied_ = false;
     bool activePremultiplied_ = false;
+    bool presentImmediately_ = false;
     float dpi_ = 96.0f;
 
     ComPtr<ID2D1Factory1> d2dFactory_;

@@ -35,10 +35,11 @@ IDR_SVG_IMAGE           RT_SVG_DATA "Icons/image.svg"
 IDR_SVG_LOG_OUT         RT_SVG_DATA "Icons/log-out.svg"
 IDR_SVG_CIRCLE_ARROW_UP RT_SVG_DATA "Icons/circle-arrow-up.svg"
 IDR_SVG_WINDOWS_GRID    RT_SVG_DATA "Icons/windows-grid.svg"
+IDR_SVG_SCAN_SEARCH     RT_SVG_DATA "Icons/scan-search.svg"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,4,0
-PRODUCTVERSION  1,0,4,0
+FILEVERSION     1,0,5,0
+PRODUCTVERSION  1,0,5,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -51,12 +52,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Luqri"
             VALUE "FileDescription",  "Luqri 轻量级原生识别翻译工具"
-            VALUE "FileVersion",      "1.0.4.0"
+            VALUE "FileVersion",      "1.0.5.0"
             VALUE "InternalName",     "Luqri"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "Luqri.exe"
             VALUE "ProductName",      "Luqri"
-            VALUE "ProductVersion",   "1.0.4"
+            VALUE "ProductVersion",   "1.0.5"
         END
     END
     BLOCK "VarFileInfo"

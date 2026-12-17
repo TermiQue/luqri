@@ -34,6 +34,7 @@ std::vector<uint8_t> DpapiProtect(std::span<const uint8_t> plain);
 std::vector<uint8_t> DpapiUnprotect(std::span<const uint8_t> encrypted);
 
 std::string Base64Encode(std::span<const uint8_t> data);
+std::vector<uint8_t> Base64Decode(std::string_view encoded);
 std::string UrlEncode(std::string_view text);
 std::string FormUrlEncode(const std::vector<std::pair<std::string, std::string>>& fields);
 

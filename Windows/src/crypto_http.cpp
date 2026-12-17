@@ -298,6 +298,38 @@ std::string Base64Encode(std::span<const uint8_t> data) {
     return out;
 }
 
+std::vector<uint8_t> Base64Decode(std::string_view encoded) {
+    static constexpr std::array<int8_t, 256> kDec = []() {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - '0' + 52);
+        t[static_cast<size_t>('+')] = 62;
+        t[static_cast<size_t>('/')] = 63;
+        t[static_cast<size_t>('-')] = 62; // URL-safe tolerance
+        t[static_cast<size_t>('_')] = 63;
+        return t;
+    }();
+
+    std::vector<uint8_t> out;
+    out.reserve((encoded.size() * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    for (unsigned char ch : encoded) {
+        if (ch == '=') break;
+        int8_t v = kDec[ch];
+        if (v < 0) continue; // skip whitespace/newlines
+        buf = (buf << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
 std::string UrlEncode(std::string_view text) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;

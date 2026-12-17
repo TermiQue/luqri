@@ -8,7 +8,48 @@ namespace luqri {
 enum class Command : uint32_t {
     Translate = 1,
     Recognize = 2,
-    ScreenshotTranslate = 3
+    ScreenshotTranslate = 3,
+    ImageTranslate = 4
+};
+
+enum class ImageTranslateMode : int {
+    Stitched = 0, // 本地拼接（OCR + 翻译 + 原图重绘）
+    Native   = 1  // 云端原生图片翻译
+};
+
+enum class UsageKind : int {
+    Translation      = 0,
+    Ocr              = 1,
+    ImageTranslation = 2
+};
+
+enum class CapabilityState : int {
+    Unknown  = 0,
+    Enabled  = 1,
+    Disabled = 2
+};
+
+struct CapabilityCheckItem {
+    CapabilityState service = CapabilityState::Unknown;
+    CapabilityState usage   = CapabilityState::Unknown;
+    std::string detail;
+    std::optional<double> used;
+    std::optional<int64_t> checkedAt;
+    std::optional<std::string> note;
+
+    [[nodiscard]] JsonValue ToJson() const;
+    static CapabilityCheckItem FromJson(const JsonValue& j);
+};
+
+struct ProviderCapabilities {
+    CapabilityCheckItem textTranslate;
+    CapabilityCheckItem ocr;
+    CapabilityCheckItem imageTranslate;
+    bool hasChecked = false;
+    int64_t checkedAt = 0;
+
+    [[nodiscard]] JsonValue ToJson() const;
+    static ProviderCapabilities FromJson(const JsonValue& j);
 };
 
 enum class MouseShortcutButton : int {
@@ -124,6 +165,7 @@ struct SupplierConfig {
     std::string model;
     bool allowKeyless = false;
     std::string userAgent;
+    ProviderCapabilities capabilities;
 
     [[nodiscard]] bool IsBuiltInDefault() const noexcept {
         return kind == SupplierKind::Bilibili || kind == SupplierKind::WindowsOcr;
@@ -146,7 +188,31 @@ struct SupplierConfig {
                kind == SupplierKind::Aliyun;
     }
     [[nodiscard]] bool SupportsImageTranslation() const noexcept {
-        return false; // Reserved for upcoming image translation capability
+        return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;
+    }
+    [[nodiscard]] bool IsTextTranslationEnabled() const noexcept {
+        if (!SupportsTextTranslation()) return false;
+        if (HasQuota() && capabilities.hasChecked &&
+            capabilities.textTranslate.service == CapabilityState::Disabled) {
+            return false;
+        }
+        return true;
+    }
+    [[nodiscard]] bool IsOcrEnabled() const noexcept {
+        if (!SupportsOcr()) return false;
+        if (HasQuota() && capabilities.hasChecked &&
+            capabilities.ocr.service == CapabilityState::Disabled) {
+            return false;
+        }
+        return true;
+    }
+    [[nodiscard]] bool IsImageTranslationEnabled() const noexcept {
+        if (!SupportsImageTranslation()) return false;
+        if (HasQuota() && capabilities.hasChecked &&
+            capabilities.imageTranslate.service == CapabilityState::Disabled) {
+            return false;
+        }
+        return true;
     }
     [[nodiscard]] bool HasQuota() const noexcept {
         return kind == SupplierKind::Volcengine || kind == SupplierKind::Aliyun;
@@ -185,6 +251,11 @@ public:
     std::vector<SupplierConfig> suppliers;
     std::vector<std::string> enabledTranslationIds;
     CloudProvider ocrProvider = CloudProvider::WindowsOcr;
+    ImageTranslateMode imageTranslateMode = ImageTranslateMode::Stitched;
+    CloudProvider imageTranslateProvider = CloudProvider::Aliyun;
+    bool imageTranslateShowOriginal = false;
+    CloudProvider imageStitchOcrProvider = CloudProvider::WindowsOcr;
+    std::string imageStitchTranslationId; // empty = auto pick first enabled/configured supplier
     std::unordered_map<Command, Shortcut> bindings;
 
     static Preferences CreateDefault();
@@ -203,6 +274,10 @@ public:
     [[nodiscard]] std::vector<SupplierConfig> EnabledTranslationSuppliers() const;
     [[nodiscard]] std::vector<CloudProvider> AvailableOcrProviders() const;
     [[nodiscard]] std::optional<CloudProvider> ActiveOcrProvider() const;
+    [[nodiscard]] std::vector<CloudProvider> AvailableImageTranslateProviders() const;
+    [[nodiscard]] std::optional<CloudProvider> ActiveImageTranslateProvider() const;
+    [[nodiscard]] CloudProvider ActiveImageStitchOcrProvider() const;
+    [[nodiscard]] std::optional<SupplierConfig> ActiveImageStitchTranslationSupplier() const;
 
     static Credentials RequireCredentials(CloudProvider provider);
     static std::optional<Credentials> ReadCredentials(CloudProvider provider);

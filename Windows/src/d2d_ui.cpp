@@ -210,6 +210,12 @@ bool SetDwmWindowBorderColor(HWND hwnd, const D2D1_COLOR_F& borderColor) noexcep
     return SUCCEEDED(DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &ref, sizeof(ref)));
 }
 
+bool ClearDwmWindowBorder(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    COLORREF none = 0xFFFFFFFEu; // DWMWA_COLOR_NONE
+    return SUCCEEDED(DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &none, sizeof(none)));
+}
+
 bool IsClientAnimationEnabled() noexcept {
     HIGHCONTRASTW hc{};
     hc.cbSize = sizeof(hc);
@@ -493,6 +499,56 @@ bool WriteClipboardText(HWND owner, std::wstring_view text) noexcept {
     return ok;
 }
 
+bool WriteClipboardImage(HWND owner, int width, int height, const uint8_t* bgra) noexcept {
+    if (width <= 0 || height <= 0 || !bgra) return false;
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    const size_t imageBytes = rowBytes * static_cast<size_t>(height);
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
+    if (!mem) {
+        CloseClipboard();
+        return false;
+    }
+
+    auto* dst = static_cast<uint8_t*>(GlobalLock(mem));
+    if (!dst) {
+        GlobalFree(mem);
+        CloseClipboard();
+        return false;
+    }
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = width;
+    bih.biHeight = height; // bottom-up DIB for maximum clipboard compatibility across apps
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(imageBytes);
+    std::memcpy(dst, &bih, sizeof(bih));
+
+    uint8_t* pixels = dst + sizeof(bih);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* srcRow = bgra + static_cast<size_t>(height - 1 - y) * rowBytes;
+        uint8_t* dstRow = pixels + static_cast<size_t>(y) * rowBytes;
+        for (int x = 0; x < width; ++x) {
+            dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+            dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+            dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
+            dstRow[x * 4 + 3] = 0xFF;
+        }
+    }
+    GlobalUnlock(mem);
+
+    bool ok = (SetClipboardData(CF_DIB, mem) != nullptr);
+    if (!ok) GlobalFree(mem);
+    CloseClipboard();
+    return ok;
+}
+
 // ======================== D2DRenderer ========================
 
 namespace {
@@ -563,7 +619,7 @@ void D2DRenderer::Detach() noexcept {
     dcCache_ = {};
 }
 
-bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
+bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha, bool presentImmediately) {
     if (!d2dFactory_ || !hwnd) return false;
     if (hwndTarget_ && hwnd_ == hwnd && premultiplied_ == premultipliedAlpha) return true;
 
@@ -571,6 +627,7 @@ bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
     hwnd_ = hwnd;
     premultiplied_ = premultipliedAlpha;
     activePremultiplied_ = premultipliedAlpha;
+    presentImmediately_ = presentImmediately;
     dpi_ = static_cast<float>(std::max(96u, GetDpiForWindow(hwnd)));
 
     RECT rc{};
@@ -584,7 +641,8 @@ bool D2DRenderer::Attach(HWND hwnd, bool premultipliedAlpha) {
                           premultipliedAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
         dpi_, dpi_);
     D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
-        hwnd, D2D1::SizeU(w, h), D2D1_PRESENT_OPTIONS_NONE);
+        hwnd, D2D1::SizeU(w, h),
+        presentImmediately ? D2D1_PRESENT_OPTIONS_IMMEDIATELY : D2D1_PRESENT_OPTIONS_NONE);
 
     HRESULT hr = d2dFactory_->CreateHwndRenderTarget(rtProps, hwndProps, &hwndTarget_);
     if (FAILED(hr) || !hwndTarget_) {
@@ -613,7 +671,7 @@ void D2DRenderer::Resize(UINT pixelWidth, UINT pixelHeight, float dpi) {
 
 bool D2DRenderer::BeginDraw() {
     if (dcDrawActive_) return target_ != nullptr;
-    if (!hwndTarget_ && hwnd_) Attach(hwnd_, premultiplied_);
+    if (!hwndTarget_ && hwnd_) Attach(hwnd_, premultiplied_, presentImmediately_);
     if (!target_) return false;
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -965,16 +1023,19 @@ void D2DRenderer::DrawTextStr(std::wstring_view text, const D2D1_RECT_F& rc, flo
 void D2DRenderer::DrawSweepText(std::wstring_view text, const D2D1_RECT_F& rc, float fontSize,
                                 const D2D1_COLOR_F& baseColor, const D2D1_COLOR_F& peakColor, float phase01) {
     if (text.empty() || !target_) return;
-    auto layout = CreateLayout(text, std::max(1.0f, rc.right - rc.left),
-                               std::max(1.0f, rc.bottom - rc.top), fontSize,
-                               DWRITE_FONT_WEIGHT_NORMAL, true, false);
+    float rcW = std::max(1.0f, rc.right - rc.left);
+    float rcH = std::max(1.0f, rc.bottom - rc.top);
+    auto layout = CreateLayout(text, rcW, rcH, fontSize, DWRITE_FONT_WEIGHT_NORMAL, true, false);
     if (!layout) return;
+    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     DWRITE_TEXT_METRICS m{};
     layout->GetMetrics(&m);
+    float textLeft = rc.left + m.left;
     float span = std::max(40.0f, m.width);
     float band = span * 0.5f;
-    float startX = rc.left - band + phase01 * (span + band);
+    float startX = textLeft - band + phase01 * (span + band);
 
     D2D1_GRADIENT_STOP stops[3] = {
         {0.0f, baseColor},
@@ -1541,17 +1602,17 @@ void PaintPopup(PopupState* st) {
         float leftX = rowRc.left + 9.0f;
 
         if (item.useAppIcon) {
-            float iconY = top + (h - 15.0f) * 0.5f;
-            r.DrawAppIcon(D2D1::RectF(leftX, iconY, leftX + 15.0f, iconY + 15.0f));
-            leftX += 24.0f;
+            float iconY = top + (h - 16.0f) * 0.5f;
+            r.DrawAppIcon(D2D1::RectF(leftX, iconY, leftX + 16.0f, iconY + 16.0f));
+            leftX += 25.0f;
         } else if (item.iconResId != 0) {
-            float iconY = top + (h - 14.5f) * 0.5f;
+            float iconY = top + (h - 16.0f) * 0.5f;
             D2D1_COLOR_F iconCol = item.accentIcon
                 ? WithAlpha(p.accent, alpha)
-                : WithAlpha(p.ink, 0.78f * alpha);
-            r.DrawSvg(item.iconResId, D2D1::RectF(leftX, iconY, leftX + 14.5f, iconY + 14.5f),
-                      iconCol, 1.3f);
-            leftX += 24.0f;
+                : WithAlpha(p.ink, 0.80f * alpha);
+            r.DrawSvg(item.iconResId, D2D1::RectF(leftX, iconY, leftX + 16.0f, iconY + 16.0f),
+                      iconCol, 1.35f);
+            leftX += 25.0f;
         } else {
             if (item.selected) {
                 float cy = top + (h - 12.0f) * 0.5f;
@@ -1847,7 +1908,7 @@ void PopupMenu::Show(HWND owner, POINT screenAnchor, float minWidthDip,
         st->itemHeights.push_back(rowH);
         y += rowH;
 
-        float leadW = (it.useAppIcon || it.iconResId != 0) ? 24.0f : 20.0f;
+        float leadW = (it.useAppIcon || it.iconResId != 0) ? 25.0f : 20.0f;
         float badgeW = it.rightBadge.empty() ? 0.0f : (st->maxBadgeWidthDip + 20.0f);
         D2D1_SIZE_F tsz = st->renderer.MeasureText(
             it.title, 400.0f, 13.0f,
