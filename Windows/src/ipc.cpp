@@ -5,7 +5,7 @@ namespace luqri {
 
 namespace {
 constexpr int32_t kMaxFrameLength   = 24 * 1024 * 1024;
-constexpr int32_t kMaxPayloadLength = 10'000'000;
+constexpr int32_t kMaxPayloadLength = 16'000'000;
 }
 
 JsonValue WindowMessage::ToJson() const {
@@ -22,6 +22,8 @@ JsonValue WindowMessage::ToJson() const {
     if (provider != CloudProvider::Volcengine) j.Set("Provider", static_cast<int64_t>(provider));
     if (!supplierId.empty()) j.Set("SupplierId", supplierId);
     if (ocr) j.Set("Ocr", true);
+    if (usageKind != UsageKind::Translation) j.Set("UsageKind", static_cast<int64_t>(usageKind));
+    if (returnLines) j.Set("ReturnLines", true);
     if (cached) j.Set("Cached", true);
     if (text) j.Set("Text", *text);
     if (!source.empty()) j.Set("Source", source);
@@ -37,6 +39,7 @@ JsonValue WindowMessage::ToJson() const {
         j.Set("Unavailable", std::move(arr));
     }
     if (updateStatus) j.Set("UpdateStatus", updateStatus->ToJson());
+    if (capabilities) j.Set("Capabilities", capabilities->ToJson());
     return j;
 }
 
@@ -56,6 +59,13 @@ WindowMessage WindowMessage::FromJson(const JsonValue& j) {
     m.provider = static_cast<CloudProvider>(j.Field("Provider").AsInt(0));
     m.supplierId = j.Str("SupplierId");
     m.ocr = j.Field("Ocr").AsBool(false);
+    if (j.HasField("UsageKind")) {
+        int uk = j.Field("UsageKind").AsInt(0);
+        if (uk >= 0 && uk <= 2) m.usageKind = static_cast<UsageKind>(uk);
+    } else if (m.ocr) {
+        m.usageKind = UsageKind::Ocr;
+    }
+    m.returnLines = j.Field("ReturnLines").AsBool(false);
     m.cached = j.Field("Cached").AsBool(false);
     m.text = j.OptStr("Text");
     m.source = j.Str("Source");
@@ -74,6 +84,9 @@ WindowMessage WindowMessage::FromJson(const JsonValue& j) {
     }
     if (j.HasField("UpdateStatus") && j.Field("UpdateStatus").IsObject()) {
         m.updateStatus = UpdateStatusSnapshot::FromJson(j.Field("UpdateStatus"));
+    }
+    if (j.HasField("Capabilities") && j.Field("Capabilities").IsObject()) {
+        m.capabilities = ProviderCapabilities::FromJson(j.Field("Capabilities"));
     }
     return m;
 }

@@ -35,10 +35,11 @@ constexpr UINT_PTR kTimerPrewarmFrontend     = 5;
 constexpr UINT kMenuIdTranslate           = 101;
 constexpr UINT kMenuIdRecognize           = 102;
 constexpr UINT kMenuIdScreenshotTranslate = 103;
+constexpr UINT kMenuIdImageTranslate      = 104;
 constexpr UINT kMenuIdSettings            = 201;
 constexpr UINT kMenuIdQuit                = 202;
 constexpr UINT kMenuIdUpdate              = 203;
-constexpr int  kAboutSectionIndex         = 6;
+constexpr int  kAboutSectionIndex         = 7;
 
 void EnableNativeDarkMenus() noexcept {
     HMODULE uxtheme = LoadLibraryW(L"uxtheme.dll");
@@ -254,6 +255,9 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
         if (cmdId == Command::Recognize) {
             it.iconResId = IDR_SVG_SCAN_TEXT;
             it.accentIcon = false;
+        } else if (cmdId == Command::ImageTranslate) {
+            it.iconResId = IDR_SVG_IMAGE;
+            it.accentIcon = false;
         } else {
             it.useAppIcon = true;
         }
@@ -267,6 +271,7 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
     appendCmdItem(static_cast<int>(kMenuIdTranslate), Command::Translate);
     appendCmdItem(static_cast<int>(kMenuIdRecognize), Command::Recognize);
     appendCmdItem(static_cast<int>(kMenuIdScreenshotTranslate), Command::ScreenshotTranslate);
+    appendCmdItem(static_cast<int>(kMenuIdImageTranslate), Command::ImageTranslate);
 
     PopupMenuItem sep;
     sep.isSeparator = true;
@@ -338,6 +343,9 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
                     break;
                 case kMenuIdScreenshotTranslate:
                     runTrayCommand(Command::ScreenshotTranslate);
+                    break;
+                case kMenuIdImageTranslate:
+                    runTrayCommand(Command::ImageTranslate);
                     break;
                 case kMenuIdSettings:
                     OpenSettings();
@@ -743,6 +751,8 @@ void ResidentApp::OnFrontendMessageFromWorker(const std::shared_ptr<WindowSessio
         case WindowAction::Translate:
         case WindowAction::Recognize:
         case WindowAction::ReadUsage:
+        case WindowAction::TranslateImage:
+        case WindowAction::CheckCapabilities:
             SpawnCloudRequest(session, std::move(msg));
             return;
 
@@ -920,15 +930,33 @@ void ResidentApp::SpawnCloudRequest(const std::shared_ptr<WindowSession>& sessio
                     req.supplierId, req.provider, inputText, srcLang, *dstLang, token);
             } else if (req.action == WindowAction::Recognize) {
                 serviceTitle = CloudProviderName(req.provider) + " OCR";
-                reply.text = cloudServices_.Recognize(req.provider, req.payload, token);
+                if (req.returnLines) {
+                    auto lines = cloudServices_.RecognizeLines(req.provider, req.payload, token);
+                    reply.text = OcrLine::SerializeList(lines);
+                } else {
+                    reply.text = cloudServices_.Recognize(req.provider, req.payload, token);
+                }
+            } else if (req.action == WindowAction::TranslateImage) {
+                serviceTitle = CloudProviderName(req.provider) + "图片翻译";
+                const TranslationLanguage* srcLang = req.source.empty()
+                    ? nullptr
+                    : TranslationLanguage::Find(req.source);
+                const TranslationLanguage* dstLang = req.target.empty()
+                    ? &TranslationLanguage::All()[0]
+                    : TranslationLanguage::Find(req.target);
+                if (!dstLang) dstLang = &TranslationLanguage::All()[0];
+                reply.payload = cloudServices_.TranslateImage(req.provider, req.payload, srcLang, *dstLang, token);
             } else if (req.action == WindowAction::ReadUsage) {
                 serviceTitle = CloudProviderName(req.provider);
-                auto snap = cloudServices_.ReadUsage(req.provider, req.ocr, req.cached, token);
+                auto snap = cloudServices_.ReadUsage(req.provider, req.usageKind, req.cached, token);
                 if (snap.has_value()) {
                     reply.used = snap->used;
                     reply.checkedAt = snap->checkedAt;
                     reply.note = snap->note;
                 }
+            } else if (req.action == WindowAction::CheckCapabilities) {
+                serviceTitle = CloudProviderName(req.provider);
+                reply.capabilities = cloudServices_.CheckCapabilities(req.provider, token);
             }
         } catch (const OperationCancelledError& ex) {
             if (token.IsCancelled()) {
@@ -1022,7 +1050,7 @@ void ResidentApp::TriggerBackgroundVolcOcrSync() {
         } guard{this};
 
         try {
-            cloudServices_.ReadUsage(CloudProvider::Volcengine, true, false, token);
+            cloudServices_.ReadUsage(CloudProvider::Volcengine, UsageKind::Ocr, false, token);
         } catch (...) {}
         volcAuditRunning_.store(false, std::memory_order_release);
     }).detach();
