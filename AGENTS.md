@@ -30,7 +30,7 @@ README.assets/
 ## 打包要求
 
 - 打包范围：macOS-arm64.dmg、Windows-arm64.exe、Windows-x64.exe、Setup-Windows-arm64.exe、Setup-Windows-x64.exe
-- 命名规范：Luqri[-Setup]-[操作系统]-[架构].[文件类型]
+- 命名规范：`Luqri-[版本][-Setup]-[操作系统]-[架构].[文件类型]`
 
 ## 分支与合并
 
