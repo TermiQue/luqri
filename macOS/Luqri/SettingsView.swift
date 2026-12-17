@@ -783,15 +783,18 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                aboutActionButton(for: status)
+                HStack(spacing: 8) {
+                    updateInlineHint(for: status)
+                    aboutActionButton(for: status)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
 
-            SmoothCollapse(isExpanded: status.phase != .idle) {
+            SmoothCollapse(isExpanded: shouldShowUpdateDetail(for: status)) {
                 VStack(spacing: 0) {
                     cardDivider
-                    updateBanner(for: status, scrollProxy: scrollProxy)
+                    updateDetailBanner(for: status, scrollProxy: scrollProxy)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(Color.primary.opacity(0.02))
@@ -825,11 +828,99 @@ struct SettingsView: View {
         }
     }
 
+    private func shouldShowUpdateDetail(for status: UpdateStatus) -> Bool {
+        switch status.phase {
+        case .downloading, .verifying, .readyToInstall, .failed:
+            return true
+        case .updated:
+            return AppPermission.privacyPermissions.contains { !permissions.granted.contains($0) }
+        case .idle, .checking, .upToDate, .available:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private func updateInlineHint(for status: UpdateStatus) -> some View {
+        switch status.phase {
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在检查更新…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        case .upToDate:
+            HStack(spacing: 5) {
+                LucideIcon(name: "check", size: 12)
+                    .foregroundStyle(.secondary)
+                Text("已是最新版本")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        case .available:
+            let sizeText = status.target.map { "（\(UpdateChecker.formatByteCount($0.size))）" } ?? ""
+            HStack(spacing: 5) {
+                LucideIcon(name: "circle-arrow-up", size: 13)
+                    .foregroundStyle(Color.accentColor)
+                Text("发现 v\(status.latestVersion ?? "")\(sizeText)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .help("点击右侧按钮下载并校验安装包")
+        case .downloading:
+            let percentText = status.progress.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
+            Text("正在下载\(percentText)")
+                .font(.system(size: 12.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .verifying:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在校验…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        case .readyToInstall:
+            HStack(spacing: 5) {
+                LucideIcon(name: "check", size: 12)
+                    .foregroundStyle(Color.accentColor)
+                Text("已打开 v\(status.latestVersion ?? "")")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+        case .updated:
+            let fromNote = status.updatedFromVersion.map { "（原 v\($0)）" } ?? ""
+            HStack(spacing: 5) {
+                LucideIcon(name: "check", size: 12)
+                    .foregroundStyle(Color.accentColor)
+                Text("已更新至 v\(status.currentVersion)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .help("已成功更新至 v\(status.currentVersion)\(fromNote)")
+        case .failed:
+            Text(status.target != nil ? "更新失败" : "检查失败")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .idle:
+            EmptyView()
+        }
+    }
+
     @ViewBuilder
     private func aboutActionButton(for status: UpdateStatus) -> some View {
         switch status.phase {
         case .checking:
-            Button("检查中…") {}
+            Button("检查更新") {}
                 .controlSize(.small)
                 .disabled(true)
         case .available:
@@ -840,7 +931,7 @@ struct SettingsView: View {
             Button("取消") { cancelUpdateDownload() }
                 .controlSize(.small)
         case .verifying:
-            Button("校验中…") {}
+            Button("取消") {}
                 .controlSize(.small)
                 .disabled(true)
         case .readyToInstall:
@@ -860,76 +951,55 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func updateBanner(for status: UpdateStatus, scrollProxy: ScrollViewProxy) -> some View {
+    private func updateDetailBanner(for status: UpdateStatus, scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                switch status.phase {
-                case .checking:
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在检查更新…")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                case .upToDate:
-                    LucideIcon(name: "check", size: 13)
-                        .foregroundStyle(.secondary)
-                    Text("当前已是最新版本（v\(status.currentVersion)）。")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                case .available:
-                    LucideIcon(name: "circle-arrow-up", size: 14)
-                        .foregroundStyle(Color.accentColor)
-                    let sizeText = status.target.map { "（\(UpdateChecker.formatByteCount($0.size))）" } ?? ""
-                    Text("发现新版本 v\(status.latestVersion ?? "")\(sizeText)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Button("版本说明") {
-                        NSWorkspace.shared.open(status.resolvedReleaseURL)
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    Button("重新检查") { checkForUpdates() }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                case .downloading:
-                    let downloaded = UpdateChecker.formatByteCount(status.downloadedBytes)
-                    let total = UpdateChecker.formatByteCount(status.totalBytes)
-                    Text("正在下载 v\(status.latestVersion ?? "")… \(downloaded) / \(total)")
-                        .font(.system(size: 12.5))
+            switch status.phase {
+            case .downloading:
+                let downloaded = UpdateChecker.formatByteCount(status.downloadedBytes)
+                let total = UpdateChecker.formatByteCount(status.totalBytes)
+                HStack(spacing: 8) {
+                    Text("正在下载 Luqri v\(status.latestVersion ?? "")")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let progress = status.progress {
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                case .verifying:
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在校验安装包大小与 SHA-256…")
-                        .font(.system(size: 12.5))
+                    Text("\(downloaded) / \(total)")
+                        .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(.secondary)
-                case .readyToInstall:
-                    LucideIcon(name: "check", size: 13)
-                        .foregroundStyle(Color.accentColor)
-                    Text("已校验并打开安装包（v\(status.latestVersion ?? "")）")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
+                }
+                ProgressView(value: status.progress ?? 0)
+                    .progressViewStyle(.linear)
+            case .verifying:
+                Text("正在校验安装包大小与 SHA-256…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                ProgressView(value: 1)
+                    .progressViewStyle(.linear)
+            case .readyToInstall:
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("请将打开镜像中的 Luqri.app 拖入「应用程序」替换旧版本，随后退出并重新打开 Luqri。因当前版本未使用固定开发者签名，替换后若系统权限失效，请在系统设置中移除旧条目并手动重新授权。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Button("重新打开 DMG") { reopenUpdateInstaller() }
                         .buttonStyle(.link)
                         .font(.caption)
-                case .updated:
-                    LucideIcon(name: "check", size: 13)
-                        .foregroundStyle(Color.accentColor)
-                    let fromNote = status.updatedFromVersion.map { "（原 v\($0)）" } ?? ""
-                    Text("已成功更新至 v\(status.currentVersion)\(fromNote)。")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                case .failed:
+                }
+            case .updated:
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("因未使用固定开发者签名，更新后需要手动重新授权辅助功能或屏幕录制权限。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("前往系统权限") {
+                        scrollTo(.permissions, using: scrollProxy)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+            case .failed:
+                HStack(spacing: 8) {
                     Text(status.error ?? "更新失败，请重试或前往发布页手动下载。")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     if status.target != nil {
@@ -942,38 +1012,9 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.link)
                     .font(.caption)
-                case .idle:
-                    EmptyView()
                 }
-            }
-
-            if status.phase == .downloading {
-                ProgressView(value: status.progress ?? 0)
-                    .progressViewStyle(.linear)
-            }
-
-            if status.phase == .readyToInstall {
-                Text("请将打开镜像中的 Luqri.app 拖入「应用程序」替换旧版本，随后退出并重新打开 Luqri。因当前版本未使用固定开发者签名，替换后若系统权限失效，请在系统设置中移除旧条目并手动重新授权。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if status.phase == .updated {
-                let missingPrivacy = AppPermission.privacyPermissions.contains { !permissions.granted.contains($0) }
-                if missingPrivacy {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("因未使用固定开发者签名，更新后需要手动重新授权辅助功能或屏幕录制权限。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Button("前往系统权限") {
-                            scrollTo(.permissions, using: scrollProxy)
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                    }
-                }
+            case .idle, .checking, .upToDate, .available:
+                EmptyView()
             }
         }
     }
