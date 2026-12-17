@@ -253,6 +253,9 @@ public:
     CloudProvider ocrProvider = CloudProvider::WindowsOcr;
     ImageTranslateMode imageTranslateMode = ImageTranslateMode::Stitched;
     CloudProvider imageTranslateProvider = CloudProvider::Aliyun;
+    bool imageTranslateShowOriginal = true;
+    CloudProvider imageStitchOcrProvider = CloudProvider::WindowsOcr;
+    std::string imageStitchTranslationId; // empty = auto pick first enabled/configured supplier
     std::unordered_map<Command, Shortcut> bindings;
 
     static Preferences CreateDefault();
@@ -273,6 +276,8 @@ public:
     [[nodiscard]] std::optional<CloudProvider> ActiveOcrProvider() const;
     [[nodiscard]] std::vector<CloudProvider> AvailableImageTranslateProviders() const;
     [[nodiscard]] std::optional<CloudProvider> ActiveImageTranslateProvider() const;
+    [[nodiscard]] CloudProvider ActiveImageStitchOcrProvider() const;
+    [[nodiscard]] std::optional<SupplierConfig> ActiveImageStitchTranslationSupplier() const;
 
     static Credentials RequireCredentials(CloudProvider provider);
     static std::optional<Credentials> ReadCredentials(CloudProvider provider);

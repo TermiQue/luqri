@@ -716,6 +716,15 @@ Preferences Preferences::Load() {
             if (imgSvc == "volcengine") p.imageTranslateProvider = CloudProvider::Volcengine;
             else if (imgSvc == "aliyun") p.imageTranslateProvider = CloudProvider::Aliyun;
         }
+        p.imageTranslateShowOriginal = root.Field("ImageTranslateShowOriginal").AsBool(true);
+        p.imageStitchOcrProvider = CloudProvider::WindowsOcr;
+        if (root.HasField("ImageStitchOcrService") && root.Field("ImageStitchOcrService").IsString()) {
+            std::string sOcr = ToLowerAscii(TrimView(root.Str("ImageStitchOcrService")));
+            if (sOcr == "volcengine") p.imageStitchOcrProvider = CloudProvider::Volcengine;
+            else if (sOcr == "aliyun") p.imageStitchOcrProvider = CloudProvider::Aliyun;
+            else p.imageStitchOcrProvider = CloudProvider::WindowsOcr;
+        }
+        p.imageStitchTranslationId = root.Str("ImageStitchTranslationId");
 
         const JsonValue& bindingsObj = root.Field("Bindings");
         if (bindingsObj.IsObject()) {
@@ -788,6 +797,13 @@ void Preferences::Save() const {
 
     root.Set("ImageTranslateMode", imageTranslateMode == ImageTranslateMode::Native ? "native" : "stitched");
     root.Set("ImageTranslateService", imageTranslateProvider == CloudProvider::Volcengine ? "volcengine" : "aliyun");
+    root.Set("ImageTranslateShowOriginal", imageTranslateShowOriginal);
+    const char* stitchOcrStr = (imageStitchOcrProvider == CloudProvider::Volcengine) ? "volcengine"
+        : (imageStitchOcrProvider == CloudProvider::Aliyun) ? "aliyun" : "windows";
+    root.Set("ImageStitchOcrService", stitchOcrStr);
+    if (!imageStitchTranslationId.empty()) {
+        root.Set("ImageStitchTranslationId", imageStitchTranslationId);
+    }
 
     JsonValue bindObj = JsonValue::Object();
     for (const auto& cmd : CommandInfo::All()) {
@@ -947,6 +963,27 @@ std::optional<CloudProvider> Preferences::ActiveImageTranslateProvider() const {
         return imageTranslateProvider;
     }
     return avail.front();
+}
+
+CloudProvider Preferences::ActiveImageStitchOcrProvider() const {
+    auto avail = AvailableOcrProviders();
+    if (std::find(avail.begin(), avail.end(), imageStitchOcrProvider) != avail.end()) {
+        return imageStitchOcrProvider;
+    }
+    return ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+}
+
+std::optional<SupplierConfig> Preferences::ActiveImageStitchTranslationSupplier() const {
+    auto configured = ConfiguredTranslationSuppliers();
+    if (configured.empty()) return std::nullopt;
+    if (!imageStitchTranslationId.empty()) {
+        for (const auto& s : configured) {
+            if (s.id == imageStitchTranslationId) return s;
+        }
+    }
+    auto enabled = EnabledTranslationSuppliers();
+    if (!enabled.empty()) return enabled.front();
+    return configured.front();
 }
 
 bool Preferences::HasStoredCredentials(CloudProvider provider) noexcept {

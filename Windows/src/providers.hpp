@@ -103,7 +103,7 @@ public:
     };
 
     static constexpr double kFreeCharacters = 2'000'000.0;
-    static constexpr double kFreeImageCalls = 0.0; // 按量计费，仅记录用量不设硬拦截
+    static constexpr double kFreeImageCalls = 100.0;
 
     explicit VolcengineService(const HttpClient& client);
 
