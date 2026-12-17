@@ -64,6 +64,9 @@ private:
     void SetPinned(bool pinned);
     void SetShowOriginal(bool show, bool notify);
     void CenterAndResize(std::optional<POINT> monitorPt);
+    void OnMouseWheelZoom(int delta);
+    void ApplyZoomSize(float widthDip, float heightDip);
+    void StepZoom();
     void RecalculateLayout();
     void RebuildBitmaps();
     void UpdateAnimationTimer();
@@ -99,6 +102,19 @@ private:
     float winWidthDip_ = 480.0f;
     float winHeightDip_ = 360.0f;
     bool sideBySide_ = false; // true when source image is portrait (height > width)
+
+    // Smooth center-locked wheel zoom state (avoids integer rounding drift & resize jitter)
+    bool zoomActive_ = false;
+    bool zoomAnimating_ = false;
+    bool applyingZoomPos_ = false;
+    float zoomCenterX_ = 0.0f; // screen pixels
+    float zoomCenterY_ = 0.0f; // screen pixels
+    float zoomAspect_ = 1.0f;  // width / height
+    float zoomCurrentW_ = 480.0f;
+    float zoomCurrentH_ = 360.0f;
+    float zoomTargetW_ = 480.0f;
+    float zoomTargetH_ = 360.0f;
+    double zoomLastTime_ = 0.0;
 
     int sequence_ = 0;
     State state_ = State::Idle;

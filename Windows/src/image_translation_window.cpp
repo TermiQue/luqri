@@ -88,7 +88,7 @@ bool ImageTranslationWindow::EnsureWindow() {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     if (!registered) {
         WNDCLASSEXW wc{sizeof(wc)};
-        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        wc.style = CS_DBLCLKS;
         if (!IsWindows11OrGreater()) {
             wc.style |= CS_DROPSHADOW;
         }
@@ -150,6 +150,8 @@ void ImageTranslationWindow::SetShowOriginal(bool show, bool notify) {
 
 void ImageTranslationWindow::CenterAndResize(std::optional<POINT> monitorPt) {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
+    zoomActive_ = false;
+    zoomAnimating_ = false;
 
     POINT pt{};
     if (monitorPt.has_value()) {
@@ -283,14 +285,114 @@ void ImageTranslationWindow::RebuildBitmaps() {
 
 void ImageTranslationWindow::UpdateAnimationTimer() {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
-    bool need = (state_ == State::Loading) && IsVisible() && IsClientAnimationEnabled();
+    bool need = (state_ == State::Loading || zoomAnimating_) && IsVisible() && IsClientAnimationEnabled();
     if (need && !timerRunning_) {
-        SetTimer(hwnd_, kTimerAnim, 16, nullptr);
+        SetTimer(hwnd_, kTimerAnim, 10, nullptr);
         timerRunning_ = true;
     } else if (!need && timerRunning_) {
         KillTimer(hwnd_, kTimerAnim);
         timerRunning_ = false;
     }
+}
+
+void ImageTranslationWindow::OnMouseWheelZoom(int delta) {
+    if (!hwnd_ || !IsWindow(hwnd_) || delta == 0) return;
+
+    RECT rc{};
+    if (!GetWindowRect(hwnd_, &rc)) return;
+    float scale = GetWindowDpiScale(hwnd_);
+
+    if (!zoomActive_) {
+        zoomCenterX_ = static_cast<float>(rc.left + rc.right) * 0.5f;
+        zoomCenterY_ = static_cast<float>(rc.top + rc.bottom) * 0.5f;
+        zoomCurrentW_ = std::max(kMinWinWDip, static_cast<float>(rc.right - rc.left) / scale);
+        zoomCurrentH_ = std::max(kMinWinHDip, static_cast<float>(rc.bottom - rc.top) / scale);
+        zoomTargetW_ = zoomCurrentW_;
+        zoomTargetH_ = zoomCurrentH_;
+        zoomAspect_ = zoomCurrentW_ / std::max(1.0f, zoomCurrentH_);
+        zoomLastTime_ = HighResTimeSeconds();
+        zoomActive_ = true;
+    }
+
+    RECT work = GetMonitorWorkArea(POINT{static_cast<LONG>(std::lround(zoomCenterX_)),
+                                         static_cast<LONG>(std::lround(zoomCenterY_))});
+    float maxW = std::max(kMinWinWDip, static_cast<float>(work.right - work.left) / scale * 0.96f);
+    float maxH = std::max(kMinWinHDip, static_cast<float>(work.bottom - work.top) / scale * 0.96f);
+
+    float minBoundW = std::max(kMinWinWDip, kMinWinHDip * zoomAspect_);
+    float maxBoundW = std::min(maxW, maxH * zoomAspect_);
+    if (minBoundW > maxBoundW) return;
+
+    float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+    float nextTargetW = std::clamp(zoomTargetW_ * std::pow(1.10f, steps), minBoundW, maxBoundW);
+    if (std::fabs(nextTargetW - zoomTargetW_) < 0.25f) return;
+
+    zoomTargetW_ = nextTargetW;
+    zoomTargetH_ = zoomTargetW_ / zoomAspect_;
+
+    if (IsClientAnimationEnabled()) {
+        if (!zoomAnimating_) {
+            zoomAnimating_ = true;
+            zoomLastTime_ = HighResTimeSeconds();
+            UpdateAnimationTimer();
+        }
+    } else {
+        zoomCurrentW_ = zoomTargetW_;
+        zoomCurrentH_ = zoomTargetH_;
+        zoomAnimating_ = false;
+        ApplyZoomSize(zoomCurrentW_, zoomCurrentH_);
+    }
+}
+
+void ImageTranslationWindow::ApplyZoomSize(float widthDip, float heightDip) {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    float scale = GetWindowDpiScale(hwnd_);
+    int newW = static_cast<int>(std::lround(widthDip * scale));
+    int newH = static_cast<int>(std::lround(heightDip * scale));
+    int newX = static_cast<int>(std::lround(zoomCenterX_ - static_cast<float>(newW) * 0.5f));
+    int newY = static_cast<int>(std::lround(zoomCenterY_ - static_cast<float>(newH) * 0.5f));
+
+    RECT cur{};
+    if (GetWindowRect(hwnd_, &cur) &&
+        cur.left == newX && cur.top == newY &&
+        (cur.right - cur.left) == newW && (cur.bottom - cur.top) == newH) {
+        return;
+    }
+
+    applyingZoomPos_ = true;
+    SetWindowPos(hwnd_, nullptr, newX, newY, newW, newH,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+    applyingZoomPos_ = false;
+
+    winWidthDip_ = static_cast<float>(newW) / scale;
+    winHeightDip_ = static_cast<float>(newH) / scale;
+    renderer_.Resize(static_cast<UINT>(std::max(1, newW)),
+                     static_cast<UINT>(std::max(1, newH)),
+                     scale * 96.0f);
+    RecalculateLayout();
+    Render();
+    ValidateRect(hwnd_, nullptr);
+}
+
+void ImageTranslationWindow::StepZoom() {
+    if (!zoomAnimating_) return;
+    double now = HighResTimeSeconds();
+    float dt = static_cast<float>(std::clamp(now - zoomLastTime_, 0.001, 0.05));
+    zoomLastTime_ = now;
+
+    // Smooth exponential interpolation (same curve feel as SmoothScroller).
+    float alpha = 1.0f - std::exp(-24.0f * dt);
+    zoomCurrentW_ += (zoomTargetW_ - zoomCurrentW_) * alpha;
+    zoomCurrentH_ = zoomCurrentW_ / zoomAspect_;
+
+    if (std::fabs(zoomTargetW_ - zoomCurrentW_) <= 0.35f) {
+        zoomCurrentW_ = zoomTargetW_;
+        zoomCurrentH_ = zoomTargetH_;
+        zoomAnimating_ = false;
+        UpdateAnimationTimer();
+    }
+
+    ApplyZoomSize(zoomCurrentW_, zoomCurrentH_);
 }
 
 int ImageTranslationWindow::BeginTranslation(const RawBitmap& sourceImage,
@@ -372,6 +474,8 @@ void ImageTranslationWindow::Dismiss() {
     }
     PopupMenu::DismissActive();
     tooltip_.Hide();
+    zoomActive_ = false;
+    zoomAnimating_ = false;
     if (!hwnd_ || !IsWindow(hwnd_)) return;
     if (timerRunning_) {
         KillTimer(hwnd_, kTimerAnim);
@@ -764,6 +868,7 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
         }
 
         case WM_SIZE: {
+            if (self->applyingZoomPos_) return 0;
             UINT w = LOWORD(lParam);
             UINT h = HIWORD(lParam);
             if (w > 0 && h > 0) {
@@ -776,6 +881,12 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
             }
             return 0;
         }
+
+        case WM_EXITSIZEMOVE:
+            self->zoomActive_ = false;
+            self->zoomAnimating_ = false;
+            self->UpdateAnimationTimer();
+            return 0;
 
         case WM_DPICHANGED: {
             const auto* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -835,44 +946,7 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
             if (GetForegroundWindow() != hwnd || PopupMenu::IsOpen()) {
                 return 0;
             }
-            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if (delta == 0) return 0;
-
-            RECT rc{};
-            if (!GetWindowRect(hwnd, &rc)) return 0;
-            int centerX = (rc.left + rc.right) / 2;
-            int centerY = (rc.top + rc.bottom) / 2;
-
-            float scale = GetWindowDpiScale(hwnd);
-            float curW = std::max(kMinWinWDip, static_cast<float>(rc.right - rc.left) / scale);
-            float curH = std::max(kMinWinHDip, static_cast<float>(rc.bottom - rc.top) / scale);
-
-            RECT work = GetMonitorWorkArea(POINT{centerX, centerY});
-            float maxW = std::max(kMinWinWDip, static_cast<float>(work.right - work.left) / scale * 0.96f);
-            float maxH = std::max(kMinWinHDip, static_cast<float>(work.bottom - work.top) / scale * 0.96f);
-
-            float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
-            float factor = std::pow(1.10f, steps);
-            float minFactor = std::max(kMinWinWDip / curW, kMinWinHDip / curH);
-            float maxFactor = std::min(maxW / curW, maxH / curH);
-            if (minFactor <= maxFactor) {
-                factor = std::clamp(factor, minFactor, maxFactor);
-            } else {
-                return 0;
-            }
-
-            int newW = static_cast<int>(std::lround(curW * factor * scale));
-            int newH = static_cast<int>(std::lround(curH * factor * scale));
-            if (newW == (rc.right - rc.left) && newH == (rc.bottom - rc.top)) {
-                return 0;
-            }
-
-            int newX = centerX - newW / 2;
-            int newY = centerY - newH / 2;
-            SetWindowPos(hwnd, nullptr, newX, newY, newW, newH,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-            self->Render();
-            ValidateRect(hwnd, nullptr);
+            self->OnMouseWheelZoom(GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
         }
 
@@ -922,7 +996,12 @@ LRESULT CALLBACK ImageTranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wPa
 
         case WM_TIMER:
             if (wParam == kTimerAnim) {
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (self->zoomAnimating_) {
+                    self->StepZoom();
+                }
+                if (self->state_ == State::Loading) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 return 0;
             }
             if (wParam == kTimerCopyReset) {
