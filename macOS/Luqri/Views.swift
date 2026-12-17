@@ -92,7 +92,7 @@ final class UtilityPanel: NSPanel {
     }
 }
 
-private struct TranslationWindowDragArea: NSViewRepresentable {
+struct TranslationWindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
 
     func updateNSView(_ view: DragView, context: Context) {}
@@ -211,7 +211,7 @@ private struct CollapseRevealLayout: Layout {
     }
 }
 
-private struct PanelButtonStyle: ButtonStyle {
+struct PanelButtonStyle: ButtonStyle {
     var prominent = false
     var cornerRadius: CGFloat = 6
 
@@ -592,6 +592,7 @@ private struct TranslationServiceRow: View {
             switch output {
             case .translating:
                 LoadingSweepLabel(title: "正在翻译")
+                    .frame(maxWidth: .infinity, minHeight: 22, alignment: .center)
             case .failed(let error):
                 TranslationResultText(text: error, width: resultWidth, maximumHeight: resultHeight)
             case .translated(let text, let language):
@@ -605,7 +606,9 @@ private struct TranslationServiceRow: View {
                     }
                 }
             case .idle:
-                Text("按 Enter 翻译").foregroundStyle(.secondary)
+                Text("按 Enter 翻译")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 22, alignment: .center)
             }
         }
         .font(.system(size: 14))
@@ -702,7 +705,7 @@ private struct SpeechButton: View {
 }
 
 @MainActor
-private func iconButton(
+func iconButton(
     _ icon: String, label: String, selected: Bool = false, size: CGFloat = 14, action: @escaping () -> Void
 ) -> some View {
     Button(action: action) {
@@ -914,7 +917,7 @@ private struct TranslationEditor: NSViewRepresentable {
     }
 }
 
-private struct LoadingSweepLabel: View {
+struct LoadingSweepLabel: View {
     let title: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sweeping = false
