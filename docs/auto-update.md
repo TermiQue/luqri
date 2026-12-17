@@ -10,19 +10,21 @@
 
 | 平台 | 应用架构 | 安装包 |
 | --- | --- | --- |
-| macOS | arm64 | `Luqri-macOS-arm64.dmg` |
-| Windows | x64 | `Luqri-Setup-Windows-x64.exe` |
-| Windows | arm64 | `Luqri-Setup-Windows-arm64.exe` |
+| macOS | arm64 | `Luqri-{version}-macOS-arm64.dmg` |
+| Windows | x64 | `Luqri-{version}-Setup-Windows-x64.exe` |
+| Windows | arm64 | `Luqri-{version}-Setup-Windows-arm64.exe` |
+
+文件名中的 `{version}` 必须与清单的 `version` 完全一致，不含标签前缀 `v`。
 
 ## latest.json
 
-清单采用 UTF-8 无 BOM 编码。顶层为 JSON 对象，仅包含以下三个必填字段。
+清单采用 UTF-8 无 BOM 编码，大小不得超过 256 KiB。顶层为 JSON 对象，仅包含以下三个必填字段。
 
 | 字段 | 类型 | 要求 |
 | --- | --- | --- |
 | `schemaVersion` | 整数 | 固定为 `2`，不兼容其他格式。 |
-| `version` | 字符串 | 正式版号 `主版本.次版本.修订号`。每段为十进制非负整数，除 0 外无前导零。不含 `v`、预发布标识或构建信息。 |
-| `packages` | 对象 | 以表中三个完整文件名为键，区分大小写，三项均必填。 |
+| `version` | 字符串 | 正式版号 `主版本.次版本.修订号`。每段为 0 至 4294967295 的十进制整数，除 0 外无前导零。不含 `v`、预发布标识或构建信息。 |
+| `packages` | 对象 | 以代入版本号后的三个完整文件名为键，区分大小写，三项均必填。 |
 
 每个安装包对象仅包含以下两个必填字段。数值以签名、公证等处理完成后实际发布的文件为准。
 
@@ -31,11 +33,11 @@
 | `size` | 正整数 | 文件的精确字节数。 |
 | `sha256` | 字符串 | 文件的 SHA-256 摘要，64 个小写十六进制字符，无前缀。 |
 
-清单不得包含重复键、额外字段、下载地址或安装指令。完整格式见 [latest.example.json](latest.example.json)。
+清单不得包含重复键、额外字段、下载地址或安装指令。[命名示例](latest.example.json)采用新规则和 1.0.4 安装包的实际大小及摘要。已发布的 [v1.0.4 清单](https://github.com/TermiQue/luqri/releases/download/v1.0.4/latest.json) 使用固定文件名，1.0.4 客户端无法识别带版本号的键。
 
 ## 发布要求
 
-每个正式版以 `v{version}` 为标签，仅发布 `latest.json` 和三个安装包，共四个附件。附件名不含版本号。清单、标签和三个安装包的版本必须一致。已发布的版本不得原地替换附件。
+每个正式版以 `v{version}` 为标签，仅发布 `latest.json` 和三个安装包，共四个附件。清单文件名固定，安装包文件名必须包含版本号。清单、标签和三个安装包的版本必须一致。已发布的版本不得原地替换附件。
 
 仓库地址固定为 `https://github.com/TermiQue/luqri`。所有请求及重定向必须使用 HTTPS。
 

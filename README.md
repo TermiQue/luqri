@@ -45,13 +45,15 @@ Luqri 用来在当前应用里翻译和提取文字。阅读网页、文档或�
 
 ## 平台
 
-[下载最新正式版](https://github.com/TermiQue/luqri/releases/latest)
+[最新正式版](https://github.com/TermiQue/luqri/releases/latest)
 
-| 平台 | 安装包 | 设置入口 |
+| 平台 | [v1.0.4 安装包](https://github.com/TermiQue/luqri/releases/tag/v1.0.4) | 设置入口 |
 | --- | --- | --- |
-| macOS 15.0 及以上，Apple Silicon | `Luqri-macOS-arm64.dmg` | 菜单栏 Luqri 图标 |
-| Windows 10 1703 及以上，x64 | `Luqri-Setup-Windows-x64.exe` | 通知区域 Luqri 图标 |
-| Windows 10 1703 及以上，ARM64 | `Luqri-Setup-Windows-arm64.exe` | 通知区域 Luqri 图标 |
+| macOS 15.0 及以上，Apple Silicon | [Luqri-macOS-arm64.dmg](https://github.com/TermiQue/luqri/releases/download/v1.0.4/Luqri-macOS-arm64.dmg) | 菜单栏 Luqri 图标 |
+| Windows 10 1703 及以上，x64 | [Luqri-Setup-Windows-x64.exe](https://github.com/TermiQue/luqri/releases/download/v1.0.4/Luqri-Setup-Windows-x64.exe) | 通知区域 Luqri 图标 |
+| Windows 10 1703 及以上，ARM64 | [Luqri-Setup-Windows-arm64.exe](https://github.com/TermiQue/luqri/releases/download/v1.0.4/Luqri-Setup-Windows-arm64.exe) | 通知区域 Luqri 图标 |
+
+从 **1.0.3** 升级需手动下载安装包。1.0.4 的 macOS 镜像使用临时签名，未经 Apple 公证。Windows 安装包未使用 Authenticode 签名。
 
 ## 默认快捷键
 
@@ -75,7 +77,10 @@ macOS 默认使用 Apple 翻译和 Vision，Windows 默认使用 bilibili 在线
 
 ## 检查更新
 
-在「设置 → 关于」中可手动检查更新，或关闭自动检查。发现新版本后，由你决定是否更新。macOS 需手动替换应用，Windows 安装版通过安装程序更新并重启。检查失败时可直接访问[发布页](https://github.com/TermiQue/luqri/releases)。
+「设置 → 关于」支持手动检查和关闭自动检查。后台检查只获取版本清单。确认更新后可查看进度或取消下载。安装包通过大小和 SHA-256 校验后才会打开，重启后核实版本。
+
+- **macOS** 需要将镜像中的 Luqri 拖入「应用程序」替换旧版，退出并重新打开。若取词或截图权限失效，需重新授权。
+- **Windows** 可从托盘菜单查看更新状态。安装版通过 Setup 覆盖安装并重启，独立 EXE 不参与自动更新。
 
 ## 开发与反馈
 

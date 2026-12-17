@@ -21,7 +21,7 @@
 
 | 架构 | 独立程序 | 安装包 |
 | --- | --- | --- |
-| x64 | `Luqri-Windows-x64.exe` | `Luqri-Setup-Windows-x64.exe` |
-| arm64 | `Luqri-Windows-arm64.exe` | `Luqri-Setup-Windows-arm64.exe` |
+| x64 | `Luqri-{version}-Windows-x64.exe` | `Luqri-{version}-Setup-Windows-x64.exe` |
+| arm64 | `Luqri-{version}-Windows-arm64.exe` | `Luqri-{version}-Setup-Windows-arm64.exe` |
 
-两种架构均须构建独立程序与安装包。正式发布和自动更新仅使用 Setup，按应用编译架构匹配。覆盖安装须保留用户配置并在完成后重启应用。
+`{version}` 为不带 `v` 的正式版本号。`Setup` 位于版本号之后。两种架构均须构建独立程序与安装包。正式发布和自动更新仅使用 Setup，按应用编译架构匹配。托盘菜单须显示更新状态并提供「设置 → 关于」入口。覆盖安装须保留用户配置并在完成后重启应用。
