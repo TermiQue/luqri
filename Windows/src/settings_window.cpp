@@ -29,6 +29,7 @@ constexpr int64_t kUsageCacheFreshSeconds = 12 * 3600;
 
 constexpr float kSidebarWidthDip   = 196.0f;
 constexpr float kCaptionHeightDip  = 38.0f;
+constexpr float kContentStartYDip  = 42.0f;
 constexpr float kMinWinWidthDip    = 680.0f;
 constexpr float kMinWinHeightDip   = 480.0f;
 constexpr float kContentPadXDip    = 30.0f;
@@ -389,7 +390,10 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                        : palette_.sidebarFallback);
 
         // Brand header: slightly enlarged AppIcon + "Luqri" + plain baseline-aligned version text (no background pill)
-        D2D1_RECT_F logoRc = D2D1::RectF(15.0f, 15.5f, 44.0f, 44.5f);
+        constexpr float kLogoLeft = 20.0f;
+        constexpr float kLogoSize = 29.0f;
+        constexpr float kLogoTop  = kContentStartYDip + (18.0f - kLogoSize) * 0.5f; // Vertically centered with first section title
+        D2D1_RECT_F logoRc = D2D1::RectF(kLogoLeft, kLogoTop, kLogoLeft + kLogoSize, kLogoTop + kLogoSize);
         renderer_.DrawAppIcon(logoRc);
 
         const std::wstring verText = L"v" LUQRI_VERSION_WSTR;
@@ -405,8 +409,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
             brandLayout->GetLineMetrics(&blm, 1, &cnt);
             verLayout->GetLineMetrics(&vlm, 1, &cnt);
 
-            float brandLeft = 51.0f;
-            float brandTop = 15.5f + (29.0f - bm.height) * 0.5f - 0.5f;
+            float brandLeft = logoRc.right + 7.0f;
+            float brandTop = kLogoTop + (kLogoSize - bm.height) * 0.5f - 0.5f;
             renderer_.DrawTextLayout(brandLayout.Get(), brandLeft, brandTop, palette_.ink);
 
             float baselineY = brandTop + blm.baseline;
@@ -416,7 +420,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         }
     }
 
-    float navY = 56.0f;
+    float navY = 80.0f;
     for (const auto& nav : kNavEntries) {
         D2D1_RECT_F pillRc = D2D1::RectF(10.0f, navY, kSidebarWidthDip - 10.0f, navY + 34.0f);
         auto [hov, prs] = registerHit(ControlKind::NavPill, pillRc, false, true, static_cast<int>(nav.section));
@@ -536,7 +540,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     };
 
     auto drawSectionTitle = [&](Section sec, float& y, const wchar_t* title) {
-        sectionTopY_[static_cast<size_t>(sec)] = std::max(0.0f, y - (kCaptionHeightDip + 6.0f));
+        sectionTopY_[static_cast<size_t>(sec)] = std::max(0.0f, y - kContentStartYDip);
         if (paint) {
             D2D1_RECT_F tr = toScreenY(D2D1::RectF(colLeft + 4.0f, y, colRight, y + 18.0f));
             renderer_.DrawTextStr(title, tr, 13.0f, palette_.muted, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -643,7 +647,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         }
     };
 
-    float y = kCaptionHeightDip + 6.0f;
+    float y = kContentStartYDip;
 
     // -------------------- SECTION 1: 翻译服务 --------------------
     drawSectionTitle(Section::Translation, y, L"翻译服务");
