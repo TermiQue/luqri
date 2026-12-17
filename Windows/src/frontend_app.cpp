@@ -1,4 +1,5 @@
 #include "frontend_app.hpp"
+#include "image_translator.hpp"
 #include "providers.hpp"
 #include "windows_ocr.hpp"
 
@@ -12,6 +13,8 @@ constexpr UINT WM_APP_PIPE_MSG      = WM_APP + 60;
 constexpr UINT WM_APP_PIPE_CLOSED   = WM_APP + 61;
 constexpr UINT WM_APP_OCR_COMPLETED = WM_APP + 62;
 constexpr UINT WM_APP_DEFERRED_MSG  = WM_APP + 63;
+constexpr UINT WM_APP_IMG_STATUS    = WM_APP + 64;
+constexpr UINT WM_APP_IMG_COMPLETED = WM_APP + 65;
 
 constexpr UINT_PTR kTimerIdlePoll = 1;
 
@@ -26,6 +29,7 @@ FrontendApp::~FrontendApp() {
     ToastOverlay::CloseActive();
     PopupMenu::DismissActive();
     translationWindow_.reset();
+    imageTranslationWindow_.reset();
     settingsWindow_.reset();
     if (session_) {
         session_->Close();
@@ -50,6 +54,7 @@ void FrontendApp::HideAllWindows() {
     ToastOverlay::CloseActive();
     PopupMenu::DismissActive();
     if (translationWindow_) translationWindow_->Dismiss();
+    if (imageTranslationWindow_) imageTranslationWindow_->Dismiss();
     if (settingsWindow_) settingsWindow_->Dismiss();
     CheckIdle();
 }
@@ -94,6 +99,13 @@ SettingsWindow& FrontendApp::EnsureSettingsWindow() {
                         translationWindow_->RefreshPreferences();
                     }
                 }
+                if (imageTranslationWindow_) {
+                    if (preferences_.lightweightMode && !imageTranslationWindow_->IsVisible()) {
+                        imageTranslationWindow_->Destroy();
+                    } else {
+                        imageTranslationWindow_->RefreshPreferences();
+                    }
+                }
             },
             [this]() { HideAllWindows(); },
             [this]() { RequestQuitApp(); });
@@ -116,6 +128,28 @@ TranslationWindow& FrontendApp::EnsureTranslationWindow() {
             [this]() { CancelActiveWork(); });
     }
     return *translationWindow_;
+}
+
+ImageTranslationWindow& FrontendApp::EnsureImageTranslationWindow() {
+    if (!imageTranslationWindow_) {
+        imageTranslationWindow_ = std::make_unique<ImageTranslationWindow>(
+            [this]() -> Preferences { return preferences_; },
+            [this]() {
+                busyGraceUntilTick_ = TickMs() + 1500;
+                EnsureSettingsWindow().Present(SettingsWindow::Section::ImageTranslation);
+            },
+            [this]() { HideAllWindows(); },
+            [this]() { RequestQuitApp(); },
+            [this]() { CancelActiveWork(); },
+            [this]() {
+                if (imageTranslationWindow_ && !imageTranslationWindow_->SourceImage().Empty()) {
+                    preferences_ = Preferences::Load();
+                    RawBitmap copy = imageTranslationWindow_->SourceImage();
+                    StartImageTranslationJob(std::move(copy), lastImageAnchor_);
+                }
+            });
+    }
+    return *imageTranslationWindow_;
 }
 
 int FrontendApp::Run() {
@@ -234,6 +268,7 @@ void FrontendApp::HandleIncomingMessage(const WindowMessage& msg) {
             ToastOverlay::CloseActive();
             PopupMenu::DismissActive();
             if (translationWindow_) translationWindow_->Destroy();
+            if (imageTranslationWindow_) imageTranslationWindow_->Destroy();
             if (settingsWindow_) settingsWindow_->Destroy();
             PostQuitMessage(0);
             break;
@@ -262,6 +297,11 @@ void FrontendApp::ExecuteCommand(Command cmd, POINT anchor, std::optional<std::s
 
     if (cmd == Command::Recognize || cmd == Command::ScreenshotTranslate) {
         ExecuteOcrCommand(cmd, anchor);
+        return;
+    }
+
+    if (cmd == Command::ImageTranslate) {
+        ExecuteImageTranslateCommand(anchor);
     }
 }
 
@@ -440,15 +480,309 @@ void FrontendApp::OnOcrCompleted(const OcrCompletionPayload& payload) {
     }
 }
 
+void FrontendApp::ExecuteImageTranslateCommand(POINT anchor) {
+    (void)anchor;
+    if (screenCapture_.IsSelecting()) return;
+
+    bool cloakedPinnedTrans = false;
+    bool cloakedPinnedImg = false;
+    if (translationWindow_) {
+        if (translationWindow_->IsPinned() && translationWindow_->IsVisible() && translationWindow_->Handle()) {
+            SetWindowCloaked(translationWindow_->Handle(), true);
+            cloakedPinnedTrans = true;
+        } else {
+            translationWindow_->Dismiss();
+        }
+    }
+    if (imageTranslationWindow_) {
+        if (imageTranslationWindow_->IsPinned() && imageTranslationWindow_->IsVisible() && imageTranslationWindow_->Handle()) {
+            SetWindowCloaked(imageTranslationWindow_->Handle(), true);
+            cloakedPinnedImg = true;
+        } else {
+            imageTranslationWindow_->Dismiss();
+        }
+    }
+
+    auto cancelSrc = std::make_shared<CancellationSource>();
+    activeWorkCancel_ = cancelSrc;
+    CancellationToken captureToken = cancelSrc->Token();
+
+    int maxDim = (preferences_.imageTranslateMode == ImageTranslateMode::Stitched &&
+                  preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr) == CloudProvider::WindowsOcr)
+                     ? WindowsOcr::kMaximumDimension
+                     : OcrImage::kMaximumDimension;
+    auto captured = screenCapture_.SelectRegion(false, maxDim);
+
+    if (cloakedPinnedTrans && translationWindow_ && translationWindow_->Handle()) {
+        SetWindowCloaked(translationWindow_->Handle(), false);
+    }
+    if (cloakedPinnedImg && imageTranslationWindow_ && imageTranslationWindow_->Handle()) {
+        SetWindowCloaked(imageTranslationWindow_->Handle(), false);
+    }
+
+    if (!captured.has_value() || captureToken.IsCancelled()) {
+        busyGraceUntilTick_ = TickMs() + 600;
+        return;
+    }
+
+    RawBitmap bitmap = std::move(captured->frozenImage);
+    POINT resultAnchor = captured->region.anchor;
+    if (bitmap.Empty()) {
+        ToastOverlay::Show(L"无法截取选区，请重新框选。", resultAnchor, ThemePalette::Detect(), 4000);
+        busyGraceUntilTick_ = TickMs() + 4300;
+        return;
+    }
+
+    StartImageTranslationJob(std::move(bitmap), resultAnchor);
+}
+
+void FrontendApp::StartImageTranslationJob(RawBitmap bitmap, POINT anchor) {
+    CancelActiveWork();
+    lastImageAnchor_ = anchor;
+
+    auto cancelSrc = std::make_shared<CancellationSource>();
+    activeWorkCancel_ = cancelSrc;
+    uint64_t workId = activeWorkId_;
+    CancellationToken workToken = cancelSrc->Token();
+
+    Preferences prefs = preferences_;
+    bool isNative = (prefs.imageTranslateMode == ImageTranslateMode::Native);
+
+    if (isNative) {
+        auto activeImg = prefs.ActiveImageTranslateProvider();
+        std::string subtitle = activeImg.has_value()
+            ? ("原生 · " + CloudProviderName(*activeImg))
+            : "原生";
+        int seq = EnsureImageTranslationWindow().BeginTranslation(bitmap, subtitle, anchor);
+        if (!activeImg.has_value()) {
+            imageTranslationWindow_->FailTranslation(seq, "请先在设置「供应商」中配置并开通阿里云或火山引擎的图片翻译服务。");
+            return;
+        }
+
+        CloudProvider imgProvider = *activeImg;
+        ++activeImageJobs_;
+        busyGraceUntilTick_ = TickMs() + 48000;
+        HWND hostHwnd = msgHwnd_;
+        auto session = session_;
+
+        static std::atomic<uint64_t> s_imgSeq{1};
+        std::string reqId = "img-" + std::to_string(s_imgSeq.fetch_add(1));
+
+        std::thread([session, hostHwnd, workId, seq, imgProvider, prefs = std::move(prefs),
+                     reqId, workToken, bmp = std::move(bitmap)]() {
+            ComInitializer comInit(COINIT_MULTITHREADED);
+            auto* out = new ImageCompletionPayload();
+            out->workId = workId;
+            out->sequence = seq;
+            try {
+                if (!session) throw AppError("Luqri 后台进程已断开。");
+                std::vector<uint8_t> jpeg = OcrImage::EncodeJpegNoPad(bmp, OcrImage::kMaximumDimension, 8'000'000, workToken);
+                workToken.ThrowIfCancelled();
+
+                WindowMessage req;
+                req.action = WindowAction::TranslateImage;
+                req.id = reqId;
+                req.provider = imgProvider;
+                req.source = prefs.source;
+                req.target = prefs.target.empty() ? "zh-Hans" : prefs.target;
+                req.payload = std::move(jpeg);
+
+                WindowMessage reply = session->Request(std::move(req), workToken);
+                if (workToken.IsCancelled()) {
+                    out->cancelled = true;
+                } else if (reply.error.has_value() && !reply.error->empty()) {
+                    out->errorText = *reply.error;
+                } else if (reply.payload.empty()) {
+                    out->errorText = "未返回翻译后的图片。";
+                } else {
+                    out->translatedImage = OcrImage::DecodeImageBytes(reply.payload);
+                }
+            } catch (const OperationCancelledError&) {
+                if (workToken.IsCancelled()) out->cancelled = true;
+                else out->errorText = "请求超时，请重试。";
+            } catch (const std::exception& ex) {
+                if (workToken.IsCancelled()) out->cancelled = true;
+                else out->errorText = CloudServices::DescribeError(CloudProviderName(imgProvider) + "图片翻译", ex);
+            }
+
+            if (!IsWindow(hostHwnd) ||
+                !PostMessageW(hostHwnd, WM_APP_IMG_COMPLETED, 0, reinterpret_cast<LPARAM>(out))) {
+                delete out;
+            }
+        }).detach();
+        return;
+    }
+
+    // Stitched mode: local OCR (with bounds) -> text translation -> render onto original image
+    CloudProvider ocrProv = prefs.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
+    auto enabledTrans = prefs.EnabledTranslationSuppliers();
+    std::string transName = enabledTrans.empty() ? "未启用翻译" : enabledTrans.front().DisplayName();
+    std::string subtitle = "拼接 · " + CloudProviderName(ocrProv) + " + " + transName;
+    int seq = EnsureImageTranslationWindow().BeginTranslation(bitmap, subtitle, anchor);
+
+    if (enabledTrans.empty()) {
+        imageTranslationWindow_->FailTranslation(seq, "请先在设置「翻译服务」中启用至少一个翻译供应商。");
+        return;
+    }
+
+    SupplierConfig transSup = enabledTrans.front();
+    ++activeImageJobs_;
+    busyGraceUntilTick_ = TickMs() + 60000;
+    HWND hostHwnd = msgHwnd_;
+    auto session = session_;
+
+    static std::atomic<uint64_t> s_stitchSeq{1};
+    std::string baseId = "stitch-" + std::to_string(s_stitchSeq.fetch_add(1));
+
+    std::thread([session, hostHwnd, workId, seq, ocrProv, transSup = std::move(transSup),
+                 prefs = std::move(prefs), baseId, workToken, bmp = std::move(bitmap)]() {
+        ComInitializer comInit(COINIT_MULTITHREADED);
+        auto postStatus = [&](std::string text) {
+            if (workToken.IsCancelled() || !IsWindow(hostHwnd)) return;
+            auto* st = new ImageStatusPayload{workId, seq, std::move(text)};
+            if (!PostMessageW(hostHwnd, WM_APP_IMG_STATUS, 0, reinterpret_cast<LPARAM>(st))) {
+                delete st;
+            }
+        };
+
+        auto* out = new ImageCompletionPayload();
+        out->workId = workId;
+        out->sequence = seq;
+        try {
+            // 1. OCR with bounding boxes
+            postStatus("正在识别文字…");
+            std::vector<OcrLine> lines;
+            if (ocrProv == CloudProvider::WindowsOcr) {
+                lines = WindowsOcr::RecognizeLines(bmp, prefs.source, workToken);
+            } else {
+                if (!session) throw AppError("Luqri 后台进程已断开。");
+                std::vector<uint8_t> encoded = (ocrProv == CloudProvider::Aliyun)
+                    ? OcrImage::EncodeAliyunJpeg(bmp, workToken)
+                    : OcrImage::EncodeVolcengineForm(bmp, workToken);
+                OcrImage::CanvasTransform tr = OcrImage::ComputeTransform(bmp.width, bmp.height);
+                workToken.ThrowIfCancelled();
+
+                WindowMessage req;
+                req.action = WindowAction::Recognize;
+                req.id = baseId + "-ocr";
+                req.provider = ocrProv;
+                req.returnLines = true;
+                req.payload = std::move(encoded);
+                WindowMessage reply = session->Request(std::move(req), workToken);
+                if (reply.error.has_value() && !reply.error->empty()) {
+                    throw AppError(*reply.error);
+                }
+                if (reply.text.has_value()) {
+                    lines = OcrLine::DeserializeList(*reply.text);
+                    for (auto& l : lines) l.bounds = tr.MapBack(l.bounds);
+                }
+            }
+            workToken.ThrowIfCancelled();
+
+            auto blocks = ImageTranslator::GroupOcrLines(lines);
+            if (blocks.empty()) {
+                throw AppError("选区中没有识别到文字。");
+            }
+
+            // 2. Translate blocks
+            postStatus("正在翻译文字…");
+            if (!session) throw AppError("Luqri 后台进程已断开。");
+            const TranslationLanguage* srcLang = prefs.source.empty()
+                ? nullptr
+                : TranslationLanguage::Find(prefs.source);
+            std::string targetCode = prefs.target;
+            if (targetCode.empty()) {
+                std::string allText;
+                for (const auto& b : blocks) {
+                    if (!allText.empty()) allText.push_back('\n');
+                    allText += b.sourceText;
+                }
+                targetCode = TranslationLanguage::TargetFor(allText, srcLang).code;
+            }
+
+            int subReqIdx = 0;
+            auto translateText = [&](const std::string& text) -> std::string {
+                workToken.ThrowIfCancelled();
+                WindowMessage req;
+                req.action = WindowAction::Translate;
+                req.id = baseId + "-t" + std::to_string(++subReqIdx);
+                req.supplierId = transSup.id;
+                req.text = text;
+                req.source = prefs.source;
+                req.target = targetCode;
+                WindowMessage reply = session->Request(std::move(req), workToken);
+                if (reply.error.has_value() && !reply.error->empty()) {
+                    throw AppError(*reply.error);
+                }
+                return reply.text.value_or("");
+            };
+
+            if (blocks.size() == 1) {
+                blocks[0].translatedText = TrimUtf8(translateText(blocks[0].sourceText));
+            } else {
+                std::string joined = ImageTranslator::JoinForBatch(blocks);
+                std::string batchResp = translateText(joined);
+                auto split = ImageTranslator::SplitBatchResult(batchResp, blocks.size());
+                if (split.has_value()) {
+                    for (size_t i = 0; i < blocks.size(); ++i) {
+                        blocks[i].translatedText = std::move((*split)[i]);
+                    }
+                } else {
+                    for (auto& blk : blocks) {
+                        blk.translatedText = TrimUtf8(translateText(blk.sourceText));
+                    }
+                }
+            }
+            workToken.ThrowIfCancelled();
+
+            // 3. Render translated image locally
+            postStatus("正在合成图片…");
+            out->translatedImage = ImageTranslator::RenderTranslatedImage(bmp, blocks, workToken);
+        } catch (const OperationCancelledError&) {
+            if (workToken.IsCancelled()) out->cancelled = true;
+            else out->errorText = "请求超时，请重试。";
+        } catch (const std::exception& ex) {
+            if (workToken.IsCancelled()) out->cancelled = true;
+            else out->errorText = ex.what();
+        }
+
+        if (!IsWindow(hostHwnd) ||
+            !PostMessageW(hostHwnd, WM_APP_IMG_COMPLETED, 0, reinterpret_cast<LPARAM>(out))) {
+            delete out;
+        }
+    }).detach();
+}
+
+void FrontendApp::OnImageStatus(const ImageStatusPayload& payload) {
+    if (payload.workId != activeWorkId_ || !imageTranslationWindow_) return;
+    imageTranslationWindow_->UpdateStatus(payload.sequence, payload.statusText);
+}
+
+void FrontendApp::OnImageCompleted(const ImageCompletionPayload& payload) {
+    if (activeImageJobs_ > 0) --activeImageJobs_;
+    if (payload.cancelled || payload.workId != activeWorkId_ || !imageTranslationWindow_) {
+        return;
+    }
+    if (!payload.errorText.empty()) {
+        imageTranslationWindow_->FailTranslation(payload.sequence, payload.errorText);
+    } else if (payload.translatedImage.Empty()) {
+        imageTranslationWindow_->FailTranslation(payload.sequence, "未生成有效的翻译图片。");
+    } else {
+        imageTranslationWindow_->CompleteTranslation(payload.sequence, payload.translatedImage);
+    }
+    busyGraceUntilTick_ = TickMs() + 500;
+}
+
 bool FrontendApp::IsIdle() const noexcept {
     if (shuttingDown_) return false;
     if (TickMs() < busyGraceUntilTick_) return false;
     if (screenCapture_.IsSelecting()) return false;
-    if (activeOcrJobs_ > 0) return false;
+    if (activeOcrJobs_ > 0 || activeImageJobs_ > 0) return false;
     if (PopupMenu::IsOpen()) return false;
     if (ToastOverlay::IsVisible()) return false;
     if (settingsWindow_ && (settingsWindow_->IsVisible() || settingsWindow_->Handle() != nullptr)) return false;
     if (translationWindow_ && (translationWindow_->IsVisible() || translationWindow_->Handle() != nullptr)) return false;
+    if (imageTranslationWindow_ && (imageTranslationWindow_->IsVisible() || imageTranslationWindow_->Handle() != nullptr)) return false;
     return true;
 }
 
@@ -501,6 +835,22 @@ LRESULT CALLBACK FrontendApp::MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
+        case WM_APP_IMG_STATUS: {
+            std::unique_ptr<ImageStatusPayload> payload(reinterpret_cast<ImageStatusPayload*>(lParam));
+            if (payload) {
+                self->OnImageStatus(*payload);
+            }
+            return 0;
+        }
+
+        case WM_APP_IMG_COMPLETED: {
+            std::unique_ptr<ImageCompletionPayload> payload(reinterpret_cast<ImageCompletionPayload*>(lParam));
+            if (payload) {
+                self->OnImageCompleted(*payload);
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wParam == kTimerIdlePoll) {
                 self->CheckIdle();
@@ -510,11 +860,15 @@ LRESULT CALLBACK FrontendApp::MsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_NCDESTROY: {
             MSG queued{};
-            while (PeekMessageW(&queued, hwnd, WM_APP_PIPE_MSG, WM_APP_DEFERRED_MSG, PM_REMOVE)) {
+            while (PeekMessageW(&queued, hwnd, WM_APP_PIPE_MSG, WM_APP_IMG_COMPLETED, PM_REMOVE)) {
                 if (queued.message == WM_APP_PIPE_MSG || queued.message == WM_APP_DEFERRED_MSG) {
                     delete reinterpret_cast<WindowMessage*>(queued.lParam);
                 } else if (queued.message == WM_APP_OCR_COMPLETED) {
                     delete reinterpret_cast<OcrCompletionPayload*>(queued.lParam);
+                } else if (queued.message == WM_APP_IMG_STATUS) {
+                    delete reinterpret_cast<ImageStatusPayload*>(queued.lParam);
+                } else if (queued.message == WM_APP_IMG_COMPLETED) {
+                    delete reinterpret_cast<ImageCompletionPayload*>(queued.lParam);
                 }
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
