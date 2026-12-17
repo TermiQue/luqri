@@ -252,14 +252,16 @@ void ResidentApp::ShowTrayContextMenu() noexcept {
         PopupMenuItem it;
         it.id = menuId;
         it.title = ToWide(info->title);
-        if (cmdId == Command::Recognize) {
+        it.accentIcon = false;
+        it.useAppIcon = false;
+        if (cmdId == Command::Translate) {
+            it.iconResId = IDR_SVG_LANGUAGES;
+        } else if (cmdId == Command::Recognize) {
             it.iconResId = IDR_SVG_SCAN_TEXT;
-            it.accentIcon = false;
+        } else if (cmdId == Command::ScreenshotTranslate) {
+            it.iconResId = IDR_SVG_SCAN_SEARCH;
         } else if (cmdId == Command::ImageTranslate) {
             it.iconResId = IDR_SVG_IMAGE;
-            it.accentIcon = false;
-        } else {
-            it.useAppIcon = true;
         }
         if (!shortcuts_ || !shortcuts_->IsUnavailable(cmdId)) {
             it.rightBadge = preferences_.Binding(*info).ToWide();
