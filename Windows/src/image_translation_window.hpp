@@ -93,7 +93,7 @@ private:
     ThemePalette palette_;
     bool hasDwmBorder_ = false;
     bool pinned_ = false;
-    bool showOriginal_ = true;
+    bool showOriginal_ = false;
     bool timerRunning_ = false;
 
     float winWidthDip_ = 480.0f;
@@ -119,12 +119,9 @@ private:
     D2D1_RECT_F pinBtnBounds_{};
     D2D1_RECT_F settingsBtnBounds_{};
     D2D1_RECT_F closeBtnBounds_{};
-    D2D1_RECT_F sourceCardBounds_{};
-    D2D1_RECT_F resultCardBounds_{};
-    D2D1_RECT_F sourceHeaderBounds_{};
-    D2D1_RECT_F resultHeaderBounds_{};
     D2D1_RECT_F sourceImgViewport_{};
     D2D1_RECT_F resultImgViewport_{};
+    D2D1_RECT_F arrowBounds_{};
     D2D1_RECT_F retryBtnBounds_{};
 
     HitZone hoveredZone_ = HitZone::None;

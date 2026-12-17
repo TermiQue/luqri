@@ -17,14 +17,12 @@ constexpr UINT_PTR kTimerCopyReset         = 2;
 constexpr float kOuterPadDip        = 11.0f;
 constexpr float kHeaderRowHeightDip = 26.0f;
 constexpr float kSectionGapDip      = 8.0f;
-constexpr float kCardRadiusDip      = 6.0f;
+constexpr float kArrowGapDip        = 28.0f;
 constexpr float kBtnRadiusDip       = 4.5f;
-constexpr float kCardHeaderHDip     = 34.0f;
-constexpr float kCardPadDip         = 8.0f;
 constexpr float kBtnSizeDip         = 26.0f;
 constexpr float kBtnGapDip          = 4.0f;
-constexpr float kMinWinWDip         = 320.0f;
-constexpr float kMinWinHDip         = 240.0f;
+constexpr float kMinWinWDip         = 280.0f;
+constexpr float kMinWinHDip         = 200.0f;
 
 D2D1_RECT_F FitAspectRect(const D2D1_RECT_F& viewport, int imgW, int imgH) noexcept {
     float vw = std::max(1.0f, viewport.right - viewport.left);
@@ -194,20 +192,17 @@ void ImageTranslationWindow::CenterAndResize(std::optional<POINT> monitorPt) {
     float natImgWDip = std::max(160.0f, static_cast<float>(refW) / scale);
     float natImgHDip = std::max(100.0f, static_cast<float>(refH) / scale);
 
-    float chromeWDip = kOuterPadDip * 2.0f +
-                       (sideBySide_ ? (kSectionGapDip + kCardPadDip * 4.0f) : (kCardPadDip * 2.0f));
-    float chromeHDip = kOuterPadDip * 2.0f + kHeaderRowHeightDip + kSectionGapDip +
-                       (stacked ? (kSectionGapDip + (kCardHeaderHDip + kCardPadDip * 2.0f) * 2.0f)
-                                : (kCardHeaderHDip + kCardPadDip * 2.0f));
+    float chromeWDip = kOuterPadDip * 2.0f + (sideBySide_ ? kArrowGapDip : 0.0f);
+    float chromeHDip = kOuterPadDip * 2.0f + kHeaderRowHeightDip + kSectionGapDip + (stacked ? kArrowGapDip : 0.0f);
 
-    float availPaneWDip = sideBySide_ ? std::max(140.0f, (maxWDip - chromeWDip) * 0.5f)
-                                      : std::max(200.0f, maxWDip - chromeWDip);
-    float availPaneHDip = stacked ? std::max(100.0f, (maxHDip - chromeHDip) * 0.5f)
-                                  : std::max(140.0f, maxHDip - chromeHDip);
+    float availPaneWDip = sideBySide_ ? std::max(120.0f, (maxWDip - chromeWDip) * 0.5f)
+                                      : std::max(160.0f, maxWDip - chromeWDip);
+    float availPaneHDip = stacked ? std::max(90.0f, (maxHDip - chromeHDip) * 0.5f)
+                                  : std::max(120.0f, maxHDip - chromeHDip);
 
     float fitScale = std::min({1.0f, availPaneWDip / natImgWDip, availPaneHDip / natImgHDip});
-    float paneImgW = std::max(sideBySide_ ? 160.0f : 260.0f, natImgWDip * fitScale);
-    float paneImgH = std::max(stacked ? 110.0f : 140.0f, natImgHDip * fitScale);
+    float paneImgW = std::max(sideBySide_ ? 140.0f : 220.0f, natImgWDip * fitScale);
+    float paneImgH = std::max(stacked ? 96.0f : 120.0f, natImgHDip * fitScale);
 
     winWidthDip_ = std::clamp(
         chromeWDip + (sideBySide_ ? paneImgW * 2.0f : paneImgW),
@@ -250,40 +245,25 @@ void ImageTranslationWindow::RecalculateLayout() {
     headerBounds_ = D2D1::RectF(0.0f, 0.0f, toggleOrigBtnBounds_.left - 4.0f, headerTop + kHeaderRowHeightDip + 4.0f);
 
     float bodyTop = headerTop + kHeaderRowHeightDip + kSectionGapDip;
-    float bodyBottom = std::max(bodyTop + 100.0f, winHeightDip_ - kOuterPadDip);
+    float bodyBottom = std::max(bodyTop + 80.0f, winHeightDip_ - kOuterPadDip);
     float bodyW = right - left;
     float bodyH = bodyBottom - bodyTop;
 
     if (!showOriginal_) {
-        sourceCardBounds_ = D2D1::RectF(0, 0, 0, 0);
-        sourceHeaderBounds_ = D2D1::RectF(0, 0, 0, 0);
         sourceImgViewport_ = D2D1::RectF(0, 0, 0, 0);
-        resultCardBounds_ = D2D1::RectF(left, bodyTop, right, bodyBottom);
+        arrowBounds_ = D2D1::RectF(0, 0, 0, 0);
+        resultImgViewport_ = D2D1::RectF(left, bodyTop, right, bodyBottom);
     } else if (sideBySide_) {
-        float halfW = std::max(60.0f, (bodyW - kSectionGapDip) * 0.5f);
-        sourceCardBounds_ = D2D1::RectF(left, bodyTop, left + halfW, bodyBottom);
-        resultCardBounds_ = D2D1::RectF(sourceCardBounds_.right + kSectionGapDip, bodyTop, right, bodyBottom);
+        float halfW = std::max(50.0f, (bodyW - kArrowGapDip) * 0.5f);
+        sourceImgViewport_ = D2D1::RectF(left, bodyTop, left + halfW, bodyBottom);
+        arrowBounds_ = D2D1::RectF(sourceImgViewport_.right, bodyTop, sourceImgViewport_.right + kArrowGapDip, bodyBottom);
+        resultImgViewport_ = D2D1::RectF(arrowBounds_.right, bodyTop, right, bodyBottom);
     } else {
-        float halfH = std::max(60.0f, (bodyH - kSectionGapDip) * 0.5f);
-        sourceCardBounds_ = D2D1::RectF(left, bodyTop, right, bodyTop + halfH);
-        resultCardBounds_ = D2D1::RectF(left, sourceCardBounds_.bottom + kSectionGapDip, right, bodyBottom);
+        float halfH = std::max(50.0f, (bodyH - kArrowGapDip) * 0.5f);
+        sourceImgViewport_ = D2D1::RectF(left, bodyTop, right, bodyTop + halfH);
+        arrowBounds_ = D2D1::RectF(left, sourceImgViewport_.bottom, right, sourceImgViewport_.bottom + kArrowGapDip);
+        resultImgViewport_ = D2D1::RectF(left, arrowBounds_.bottom, right, bodyBottom);
     }
-
-    if (showOriginal_) {
-        sourceHeaderBounds_ = D2D1::RectF(sourceCardBounds_.left, sourceCardBounds_.top,
-                                          sourceCardBounds_.right, sourceCardBounds_.top + kCardHeaderHDip);
-        sourceImgViewport_ = D2D1::RectF(sourceCardBounds_.left + kCardPadDip,
-                                         sourceHeaderBounds_.bottom + kCardPadDip,
-                                         sourceCardBounds_.right - kCardPadDip,
-                                         sourceCardBounds_.bottom - kCardPadDip);
-    }
-
-    resultHeaderBounds_ = D2D1::RectF(resultCardBounds_.left, resultCardBounds_.top,
-                                      resultCardBounds_.right, resultCardBounds_.top + kCardHeaderHDip);
-    resultImgViewport_ = D2D1::RectF(resultCardBounds_.left + kCardPadDip,
-                                     resultHeaderBounds_.bottom + kCardPadDip,
-                                     resultCardBounds_.right - kCardPadDip,
-                                     resultCardBounds_.bottom - kCardPadDip);
 
     float rcx = (resultImgViewport_.left + resultImgViewport_.right) * 0.5f;
     float rcy = (resultImgViewport_.top + resultImgViewport_.bottom) * 0.5f;
@@ -331,7 +311,8 @@ int ImageTranslationWindow::BeginTranslation(const RawBitmap& sourceImage,
 
     ++sequence_;
     state_ = State::Loading;
-    subtitle_ = ToWide(subtitle);
+    (void)subtitle;
+    subtitle_.clear();
     statusText_ = L"正在翻译图片";
     errorText_.clear();
     copiedFlash_ = false;
@@ -564,43 +545,29 @@ void ImageTranslationWindow::Render() {
     drawPanelIconBtn(settingsBtnBounds_, IDR_SVG_SETTINGS, 14.0f, HitZone::SettingsBtn, true, false);
     drawPanelIconBtn(closeBtnBounds_, IDR_SVG_X, 16.0f, HitZone::CloseBtn, true, false);
 
-    // 2. Borderless pane cards matching TranslationWindow result cards (accent icon + title + 1px divider)
-    auto drawCardShell = [&](const D2D1_RECT_F& cRc, const D2D1_RECT_F& hRc, int iconId,
-                             const wchar_t* title, const std::wstring& rightNote) {
-        renderer_.FillRounded(cRc, kCardRadiusDip, palette_.translationCard);
-        float hMidY = (hRc.top + hRc.bottom) * 0.5f;
-        D2D1_RECT_F icRc = D2D1::RectF(hRc.left + 10.0f, hMidY - 7.0f,
-                                       hRc.left + 24.0f, hMidY + 7.0f);
-        renderer_.DrawSvg(iconId, icRc, palette_.translationAccent, 1.25f);
-
-        D2D1_SIZE_F tSz = renderer_.MeasureText(title, 120.0f, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
-        float titleRight = std::min(hRc.right - 10.0f, icRc.right + 8.0f + std::ceil(tSz.width) + 4.0f);
-        renderer_.DrawTextStr(title,
-                              D2D1::RectF(icRc.right + 8.0f, hRc.top, titleRight, hRc.bottom),
-                              14.0f, palette_.ink, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
-
-        if (!rightNote.empty() && hRc.right - 10.0f > titleRight + 24.0f) {
-            renderer_.DrawTextStr(rightNote,
-                                  D2D1::RectF(titleRight + 8.0f, hRc.top, hRc.right - 10.0f, hRc.bottom),
-                                  12.0f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
-                                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
-        }
-
-        float divY = std::round(hRc.bottom) + 0.5f;
-        renderer_.DrawLine(cRc.left + 10.0f, divY, cRc.right - 10.0f, divY, palette_.line, 1.0f);
-    };
-
+    // 2. Render images directly on window surface (no nested card plates, no text labels, no supplier subtitle)
     ID2D1RenderTarget* rt = renderer_.Target();
     if (showOriginal_) {
-        drawCardShell(sourceCardBounds_, sourceHeaderBounds_, IDR_SVG_IMAGE, L"原图", {});
         if (rt && sourceBmp_) {
             D2D1_RECT_F dst = FitAspectRect(sourceImgViewport_, source_.width, source_.height);
             rt->DrawBitmap(sourceBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
+
+        // Direction arrow from original -> translated
+        float ax = (arrowBounds_.left + arrowBounds_.right) * 0.5f;
+        float ay = (arrowBounds_.top + arrowBounds_.bottom) * 0.5f;
+        D2D1_COLOR_F arrowCol = palette_.muted;
+        if (sideBySide_) {
+            renderer_.DrawLine(ax - 7.0f, ay, ax + 6.5f, ay, arrowCol, 1.5f);
+            renderer_.DrawLine(ax + 2.0f, ay - 4.5f, ax + 6.5f, ay, arrowCol, 1.5f);
+            renderer_.DrawLine(ax + 2.0f, ay + 4.5f, ax + 6.5f, ay, arrowCol, 1.5f);
+        } else {
+            renderer_.DrawLine(ax, ay - 7.0f, ax, ay + 6.5f, arrowCol, 1.5f);
+            renderer_.DrawLine(ax - 4.5f, ay + 2.0f, ax, ay + 6.5f, arrowCol, 1.5f);
+            renderer_.DrawLine(ax + 4.5f, ay + 2.0f, ax, ay + 6.5f, arrowCol, 1.5f);
+        }
     }
 
-    drawCardShell(resultCardBounds_, resultHeaderBounds_, IDR_SVG_LANGUAGES, L"译图", subtitle_);
     if (state_ == State::Ready && rt && translatedBmp_) {
         D2D1_RECT_F dst = FitAspectRect(resultImgViewport_, translated_.width, translated_.height);
         rt->DrawBitmap(translatedBmp_.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -664,9 +631,9 @@ void ImageTranslationWindow::UpdateHover(float dipX, float dipY) {
         tip = showOriginal_ ? L"隐藏原图" : L"显示原图";
     } else if (state_ == State::Failed && onRetry_ && ContainsPoint(retryBtnBounds_, dipX, dipY)) {
         next = HitZone::RetryBtn;
-    } else if (showOriginal_ && ContainsPoint(sourceCardBounds_, dipX, dipY)) {
+    } else if (showOriginal_ && ContainsPoint(sourceImgViewport_, dipX, dipY)) {
         next = HitZone::SourcePane;
-    } else if (ContainsPoint(resultCardBounds_, dipX, dipY)) {
+    } else if (ContainsPoint(resultImgViewport_, dipX, dipY)) {
         next = HitZone::ResultPane;
     } else if (ContainsPoint(headerBounds_, dipX, dipY)) {
         next = HitZone::HeaderDrag;
