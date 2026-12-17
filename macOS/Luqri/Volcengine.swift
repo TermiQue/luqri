@@ -28,10 +28,15 @@ struct VolcengineResponseMetadata: Decodable {
 
 enum Volcengine {
     static let translationQuota = MonthlyQuota(.volcengineTranslation, query: queryTranslationUsage)
+    static let imageQuota = MonthlyQuota(.volcengineImageTranslation, query: queryImageTranslationUsage)
 
     struct Operation: Sendable {
         static let translation = Operation(
             host: "translate.volcengineapi.com", query: "Action=TranslateText&Version=2020-06-01",
+            service: "translate", contentType: "application/json"
+        )
+        static let translateImage = Operation(
+            host: "translate.volcengineapi.com", query: "Action=TranslateImage&Version=2020-07-01",
             service: "translate", contentType: "application/json"
         )
         static let multilingualOCR = Operation(
@@ -134,8 +139,190 @@ enum Volcengine {
         }
     }
 
+    private struct ImageRequestBody: Encodable {
+        let image: String
+        let sourceLanguage: String?
+        let targetLanguage: String
+
+        enum CodingKeys: String, CodingKey {
+            case image = "Image"
+            case sourceLanguage = "SourceLanguage"
+            case targetLanguage = "TargetLanguage"
+        }
+    }
+
+    private struct ImageResponseBody: Decodable {
+        struct Nested: Decodable {
+            let Image: String?
+            let TranslateImage: String?
+        }
+
+        let ResponseMetadata: VolcengineResponseMetadata?
+        let Image: String?
+        let TranslateImage: String?
+        let Result: Nested?
+
+        var encodedImage: String? {
+            for candidate in [Image, TranslateImage, Result?.Image, Result?.TranslateImage] {
+                if let value = candidate, !value.isEmpty { return value }
+            }
+            return nil
+        }
+    }
+
+    private struct OCRProbeResponse: Decodable {
+        let code: Int?
+        let status: Int?
+        let message: String?
+        let ResponseMetadata: VolcengineResponseMetadata?
+    }
+
+    static func translateImage(jpegData: Data, source: Language?, target: Language) async throws -> Data {
+        guard !jpegData.isEmpty else { throw CloudFailure("无效的截图数据。") }
+        try Task.checkCancellation()
+        let credentials = try CloudAccount.volcengine.load()
+        let body = ImageRequestBody(
+            image: jpegData.base64EncodedString(),
+            sourceLanguage: source?.cloudCode,
+            targetLanguage: target.cloudCode
+        )
+        let payload = try JSONEncoder().encode(body)
+
+        let base64: String = try await imageQuota.send(credentials, amount: 1) {
+            let request = signedRequest(
+                payload: payload, credentials: credentials, date: .now,
+                operation: .translateImage, timeout: 45
+            )
+            let (data, status) = try await CloudHTTP.send(request)
+            let result = try? JSONDecoder().decode(ImageResponseBody.self, from: data)
+            try validateResponse(status, metadata: result?.ResponseMetadata)
+            guard let encoded = result?.encodedImage else {
+                throw CloudFailure("火山引擎未返回翻译后的图片。")
+            }
+            return encoded
+        }
+
+        guard let decoded = Data(base64Encoded: base64, options: .ignoreUnknownCharacters), !decoded.isEmpty else {
+            throw CloudFailure("无法解码火山引擎返回的图片数据。")
+        }
+        return decoded
+    }
+
+    static func checkCapabilities() async throws -> ProviderCapabilities {
+        let credentials = try CloudAccount.volcengine.load()
+        var caps = ProviderCapabilities(hasChecked: true, checkedAt: .now)
+        var authFailed = false
+
+        func probe(_ work: () async throws -> Void) async throws -> CapabilityCheckItem {
+            var item = CapabilityCheckItem()
+            do {
+                try await work()
+                item.service = .enabled
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if CloudCapabilityClassifier.isNetworkError(error) {
+                    item.service = .unknown
+                    item.detail = error.localizedDescription
+                } else {
+                    let msg = error.localizedDescription
+                    if CloudCapabilityClassifier.isAuthFailure(msg) {
+                        authFailed = true
+                        item.service = .disabled
+                        item.detail = "访问密钥无效或签名不匹配"
+                    } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
+                        item.service = .disabled
+                        item.detail = msg
+                    } else {
+                        // Parameter validation errors confirm the API is authorized & enabled.
+                        item.service = .enabled
+                    }
+                }
+            }
+            return item
+        }
+
+        // 1. Probe Text Translation (0 chars)
+        caps.textTranslate = try await probe {
+            let payload = Data(#"{"TargetLanguage":"en","TextList":[]}"#.utf8)
+            let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .translation, timeout: 15)
+            let (data, status) = try await CloudHTTP.send(request)
+            let resp = try? JSONDecoder().decode(ResponseBody.self, from: data)
+            try validateResponse(status, metadata: resp?.ResponseMetadata)
+        }
+
+        if authFailed {
+            caps.ocr.service = .disabled
+            caps.ocr.detail = "访问密钥无效或签名不匹配"
+            caps.imageTranslate.service = .disabled
+            caps.imageTranslate.detail = "访问密钥无效或签名不匹配"
+            return caps
+        }
+
+        // 2. Probe OCR (empty payload)
+        caps.ocr = try await probe {
+            let payload = Data("image_base64=".utf8)
+            let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .multilingualOCR, timeout: 15)
+            let (data, status) = try await CloudHTTP.send(request)
+            let resp = try? JSONDecoder().decode(OCRProbeResponse.self, from: data)
+            try validateResponse(status, metadata: resp?.ResponseMetadata)
+            if let resp, let code = [resp.code, resp.status].compactMap({ $0 }).first(where: { $0 != 10000 }) {
+                throw VolcengineError.service(String(code), resp.message ?? "OCR 请求失败。")
+            }
+        }
+
+        // 3. Probe Image Translation (empty image)
+        caps.imageTranslate = try await probe {
+            let payload = Data(#"{"TargetLanguage":"en","Image":""}"#.utf8)
+            let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .translateImage, timeout: 15)
+            let (data, status) = try await CloudHTTP.send(request)
+            let resp = try? JSONDecoder().decode(ImageResponseBody.self, from: data)
+            try validateResponse(status, metadata: resp?.ResponseMetadata)
+        }
+
+        // 4. Probe billing usage (shared for text & image translation)
+        do {
+            let now = Date.now
+            let (textUsed, imageUsed) = try await queryBillingUsage(credentials: credentials, now: now)
+            caps.textTranslate.usage = .enabled
+            caps.textTranslate.used = textUsed
+            caps.textTranslate.checkedAt = now
+            caps.imageTranslate.usage = .enabled
+            caps.imageTranslate.used = imageUsed
+            caps.imageTranslate.checkedAt = now
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let msg = error.localizedDescription
+            let state: CapabilityState = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+            caps.textTranslate.usage = state
+            caps.imageTranslate.usage = state
+            if caps.textTranslate.detail.isEmpty { caps.textTranslate.detail = "用量查询失败：\(msg)" }
+            if caps.imageTranslate.detail.isEmpty { caps.imageTranslate.detail = "用量查询失败：\(msg)" }
+        }
+
+        // 5. Probe OCR usage (CloudTrail)
+        do {
+            let now = Date.now
+            let result = try await VolcengineOCR.usage.read(credentials, forceRefresh: false, persistCheckpoint: true)
+            caps.ocr.usage = .enabled
+            caps.ocr.used = result.used
+            caps.ocr.checkedAt = now
+            caps.ocr.note = result.note
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let msg = error.localizedDescription
+            caps.ocr.usage = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+            if caps.ocr.detail.isEmpty { caps.ocr.detail = "用量查询失败：\(msg)" }
+        }
+
+        return caps
+    }
+
     static func signedRequest(
-        payload: Data, credentials: CloudCredentials, date: Date, operation: Operation = .translation
+        payload: Data, credentials: CloudCredentials, date: Date,
+        operation: Operation = .translation, timeout: TimeInterval = 20
     ) -> URLRequest {
         let timestamp = date.formatted(timestampStyle)
         let day = String(timestamp.prefix(8))
@@ -162,6 +349,7 @@ enum Volcengine {
 
         var request = URLRequest(url: operation.endpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = timeout
         request.httpBody = payload
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
@@ -192,15 +380,54 @@ extension Volcengine {
         let Result: Page?
     }
 
-    private struct BillingRow: Decodable {
+    struct BillingRow: Decodable {
         enum CodingKeys: String, CodingKey {
             case ProductZh, Product, Element, ConfigName, Unit, Count
         }
 
         let characters: Decimal
+        let imageCalls: Decimal
 
         init(from decoder: Decoder) throws {
-            characters = try Self.translationCharacters(in: decoder.container(keyedBy: CodingKeys.self))
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let image = try Self.imageTranslationCalls(in: container)
+            if image > 0 {
+                imageCalls = image
+                characters = 0
+            } else {
+                imageCalls = 0
+                characters = try Self.translationCharacters(in: container)
+            }
+        }
+
+        private static func imageTranslationCalls(in row: KeyedDecodingContainer<CodingKeys>) throws -> Decimal {
+            func label(_ field: CodingKeys) throws -> String {
+                try row.decodeIfPresent(String.self, forKey: field)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
+
+            let labels = [try label(.ProductZh), try label(.Product), try label(.ConfigName), try label(.Element)]
+            let imageTranslation = /图片翻译|translateimage|imagetranslation|image[\s_-]*translation/.ignoresCase()
+            guard labels.contains(where: { $0.contains(imageTranslation) }) else {
+                return 0
+            }
+
+            let unit = try label(.Unit)
+            let multiplier: Decimal = switch unit {
+            case "千张", "千次": 1_000
+            case "万张", "万次": 10_000
+            default: 1
+            }
+
+            guard row.contains(.Count), try !row.decodeNil(forKey: .Count) else { return 0 }
+            let count: Decimal?
+            if let value = try? label(.Count) {
+                guard !value.isEmpty, value != "-" else { return 0 }
+                count = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
+            } else {
+                count = try? row.decode(Decimal.self, forKey: .Count)
+            }
+            guard let count, count >= 0 else { return 0 }
+            return count * multiplier
         }
 
         private static func translationCharacters(in row: KeyedDecodingContainer<CodingKeys>) throws -> Decimal {
@@ -244,13 +471,14 @@ extension Volcengine {
         }
     }
 
-    private static func queryTranslationUsage(credentials: CloudCredentials, now: Date) async throws -> Decimal {
+    private static func queryBillingUsage(credentials: CloudCredentials, now: Date) async throws -> (text: Decimal, image: Decimal) {
         let month = CloudBilling.period(at: now)
         let pageSize = 100
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
         var offset = 0
         var usedCharacters: Decimal = 0
+        var usedImages: Decimal = 0
         while true {
             try Task.checkCancellation()
             let body = BillingRequest(BillPeriod: month, Limit: pageSize, Offset: offset)
@@ -264,9 +492,20 @@ extension Volcengine {
                 throw VolcengineError.invalidBillingResult
             }
             let rows = result.List ?? []
-            for row in rows { usedCharacters += row.characters }
-            if rows.count < pageSize { return max(0, usedCharacters) }
+            for row in rows {
+                usedCharacters += row.characters
+                usedImages += row.imageCalls
+            }
+            if rows.count < pageSize { return (max(0, usedCharacters), max(0, usedImages)) }
             offset += rows.count
         }
+    }
+
+    private static func queryTranslationUsage(credentials: CloudCredentials, now: Date) async throws -> Decimal {
+        try await queryBillingUsage(credentials: credentials, now: now).text
+    }
+
+    private static func queryImageTranslationUsage(credentials: CloudCredentials, now: Date) async throws -> Decimal {
+        try await queryBillingUsage(credentials: credentials, now: now).image
     }
 }

@@ -16,11 +16,13 @@ enum CloudMeter: String, Codable, Sendable {
     case aliyunTranslation = "aliyun-translate"
     case volcengineOCR = "volcengine-ocr"
     case aliyunOCR = "aliyun-ocr"
+    case volcengineImageTranslation = "volcengine-image"
+    case aliyunImageTranslation = "aliyun-image"
 
     var account: CloudAccount {
         switch self {
-        case .volcengineTranslation, .volcengineOCR: .volcengine
-        case .aliyunTranslation, .aliyunOCR: .aliyun
+        case .volcengineTranslation, .volcengineOCR, .volcengineImageTranslation: .volcengine
+        case .aliyunTranslation, .aliyunOCR, .aliyunImageTranslation: .aliyun
         }
     }
 
@@ -29,6 +31,7 @@ enum CloudMeter: String, Codable, Sendable {
         case .volcengineTranslation, .aliyunTranslation: "\(account.title)机器翻译月用量"
         case .volcengineOCR: "火山引擎 OCR 累计用量"
         case .aliyunOCR: "阿里云 OCR 月用量"
+        case .volcengineImageTranslation, .aliyunImageTranslation: "\(account.title)图片翻译月用量"
         }
     }
 
@@ -38,13 +41,15 @@ enum CloudMeter: String, Codable, Sendable {
         case .aliyunTranslation: 1_000_000
         case .volcengineOCR: 5_000
         case .aliyunOCR: 200
+        case .volcengineImageTranslation: 100
+        case .aliyunImageTranslation: 100
         }
     }
 
     var unit: String {
         switch self {
         case .volcengineTranslation, .aliyunTranslation: "字符"
-        case .volcengineOCR, .aliyunOCR: "次"
+        case .volcengineOCR, .aliyunOCR, .volcengineImageTranslation, .aliyunImageTranslation: "次"
         }
     }
 
@@ -53,7 +58,7 @@ enum CloudMeter: String, Codable, Sendable {
         switch self {
         case .volcengineTranslation, .aliyunTranslation:
             return "\((used / 10_000).formatted(format)) / \((limit / 10_000).formatted(format)) 万字符"
-        case .volcengineOCR, .aliyunOCR:
+        case .volcengineOCR, .aliyunOCR, .volcengineImageTranslation, .aliyunImageTranslation:
             return "\(used.formatted(format)) / \(limit.formatted(format)) 次"
         }
     }
@@ -69,6 +74,8 @@ enum CloudMeter: String, Codable, Sendable {
         case .volcengineTranslation: (try await Volcengine.translationQuota.read(credentials, forceRefresh: forceRefresh), nil)
         case .aliyunTranslation: (try await Aliyun.translationQuota.read(credentials, forceRefresh: forceRefresh), nil)
         case .aliyunOCR: (try await Aliyun.ocrQuota.read(credentials, forceRefresh: forceRefresh), nil)
+        case .volcengineImageTranslation: (try await Volcengine.imageQuota.read(credentials, forceRefresh: forceRefresh), nil)
+        case .aliyunImageTranslation: (try await Aliyun.imageQuota.read(credentials, forceRefresh: forceRefresh), nil)
         case .volcengineOCR:
             try await VolcengineOCR.usage.read(credentials, forceRefresh: forceRefresh, persistCheckpoint: true)
         }
@@ -78,10 +85,12 @@ enum CloudMeter: String, Codable, Sendable {
         switch account {
         case .volcengine:
             await Volcengine.translationQuota.invalidate()
+            await Volcengine.imageQuota.invalidate()
             await VolcengineOCR.usage.invalidate()
         case .aliyun:
             await Aliyun.translationQuota.invalidate()
             await Aliyun.ocrQuota.invalidate()
+            await Aliyun.imageQuota.invalidate()
         }
     }
 
@@ -303,13 +312,16 @@ actor VolcengineOCRUsage {
         return (current.count, note)
     }
 
-    func send(_ credentials: CloudCredentials, operation: @escaping @Sendable () async throws -> (id: String?, text: String)) async throws -> String {
+    func send<Value: Sendable>(
+        _ credentials: CloudCredentials,
+        operation: @escaping @Sendable () async throws -> (id: String?, value: Value)
+    ) async throws -> Value {
         try await queue.run { try await self.sendTracked(credentials, operation: operation) }
     }
 
-    private func sendTracked(
-        _ credentials: CloudCredentials, operation: @Sendable () async throws -> (id: String?, text: String)
-    ) async throws -> String {
+    private func sendTracked<Value: Sendable>(
+        _ credentials: CloudCredentials, operation: @Sendable () async throws -> (id: String?, value: Value)
+    ) async throws -> Value {
         var current = try load(credentials, now: .now)
         defer { state = current }
         try requireCapacity(current)
@@ -329,7 +341,7 @@ actor VolcengineOCRUsage {
             }
         }
         try Task.checkCancellation()
-        return result.text
+        return result.value
     }
 
     private func requireCapacity(_ current: State) throws {

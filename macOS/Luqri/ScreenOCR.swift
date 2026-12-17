@@ -39,6 +39,14 @@ enum OCRProvider: String, CaseIterable, Identifiable, Codable {
         case .aliyun: try await Aliyun.recognize(consume image)
         }
     }
+
+    func recognizeLines(_ image: consuming CGImage, source: Language? = nil) async throws -> [ImageOCRLine] {
+        switch self {
+        case .appleVision: try await ScreenOCR.recognizeLines(consume image, source: source)
+        case .volcengine: try await VolcengineOCR.recognizeLines(consume image)
+        case .aliyun: try await Aliyun.recognizeLines(consume image)
+        }
+    }
 }
 
 enum OCRFailure: LocalizedError {
@@ -63,6 +71,24 @@ enum ScreenOCR {
                 }
                 try Task.checkCancellation()
                 return text
+            } onCancel: {
+                recognition.cancel()
+            }
+        }
+    }
+
+    static func recognizeLines(_ image: CGImage, source: Language?) async throws -> [ImageOCRLine] {
+        try await jobs.run {
+            let recognition = Recognition(source: source)
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                let lines = try await withCheckedThrowingContinuation { continuation in
+                    worker.async {
+                        continuation.resume(with: Result { try recognition.performLines(on: image) })
+                    }
+                }
+                try Task.checkCancellation()
+                return lines
             } onCancel: {
                 recognition.cancel()
             }
@@ -132,10 +158,87 @@ enum ScreenOCR {
             }
         }
 
+        func performLines(on image: CGImage) throws -> [ImageOCRLine] {
+            try autoreleasepool {
+                let (prepared, transform) = Self.prepareForVision(image)
+                do {
+                    try checkCancellation()
+                    try VNImageRequestHandler(cgImage: prepared).perform([request])
+                } catch {
+                    try checkCancellation()
+                    throw error
+                }
+                try checkCancellation()
+                let width = prepared.width, height = prepared.height
+                let observations = (request.results ?? []).lazy.prefix { _ in
+                    !self.cancelled.withLock { $0 }
+                }
+                let lines: [ImageOCRLine] = Array(observations.compactMap { observation -> ImageOCRLine? in
+                    guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty else { return nil }
+                    let bottomUp = VNImageRectForNormalizedRect(observation.boundingBox, width, height)
+                    let topDown = CGRect(
+                        x: bottomUp.minX,
+                        y: CGFloat(height) - bottomUp.maxY,
+                        width: bottomUp.width,
+                        height: bottomUp.height
+                    )
+                    let mapped = transform.mapBackTopDown(topDown)
+                    guard !mapped.isEmpty else { return nil }
+                    return ImageOCRLine(text: text, bounds: mapped)
+                })
+                try checkCancellation()
+                guard !lines.isEmpty else { throw OCRFailure.noText }
+                return lines
+            }
+        }
+
+        private static func prepareForVision(_ image: CGImage) -> (CGImage, CloudOCRImage.CanvasTransform) {
+            let origW = image.width
+            let origH = image.height
+            let identity = CloudOCRImage.CanvasTransform(
+                scaleX: 1, scaleY: 1, padLeft: 0, padTop: 0, origWidth: origW, origHeight: origH
+            )
+            // Upscale tiny UI crops 2x with slight padding so small glyphs are recognized accurately.
+            guard (origH < 64 || (origW <= 320 && origH <= 160)),
+                  origW * 2 + 24 <= 2048, origH * 2 + 24 <= 2048,
+                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+                return (image, identity)
+            }
+            let scaledW = origW * 2
+            let scaledH = origH * 2
+            let pad = 12
+            let canvasW = scaledW + pad * 2
+            let canvasH = scaledH + pad * 2
+            guard let ctx = CGContext(
+                data: nil, width: canvasW, height: canvasH, bitsPerComponent: 8,
+                bytesPerRow: 0, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else {
+                return (image, identity)
+            }
+            // Fill padding with the image's dominant border color so both light and dark UI crops stay clean.
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: pad, y: pad, width: scaledW, height: scaledH))
+            guard let prepared = ctx.makeImage() else { return (image, identity) }
+            let transform = CloudOCRImage.CanvasTransform(
+                scaleX: 2.0, scaleY: 2.0, padLeft: Double(pad), padTop: Double(pad),
+                origWidth: origW, origHeight: origH
+            )
+            return (prepared, transform)
+        }
+
         private func checkCancellation() throws {
             if cancelled.withLock({ $0 }) { throw CancellationError() }
         }
     }
+}
+
+/// Top-down pixel-coordinate OCR line used for image translation layout & redrawing.
+struct ImageOCRLine: Codable, Equatable, Sendable {
+    let text: String
+    let bounds: CGRect
 }
 
 struct OCRLine {

@@ -9,6 +9,7 @@ enum Aliyun {
         let version: String
 
         static let translation = Self(host: "mt.aliyuncs.com", action: "TranslateGeneral", version: "2018-10-12")
+        static let translateImage = Self(host: "mt.aliyuncs.com", action: "TranslateImage", version: "2018-10-12")
         static let report = Self(host: "mt.aliyuncs.com", action: "GetTranslateReport", version: "2018-10-12")
         static let ocr = Self(host: "ocr-api.cn-hangzhou.aliyuncs.com", action: "RecognizeAllText", version: "2021-07-07")
         static let audit = Self(host: "actiontrail.cn-hangzhou.aliyuncs.com", action: "LookupEvents", version: "2020-07-06")
@@ -33,6 +34,7 @@ enum Aliyun {
     }
 
     private struct Translation: Decodable, Sendable { let Translated: String }
+    private struct ImageTranslationData: Decodable, Sendable { let FinalImageUrl: String? }
 
     private struct Report: Decodable {
         struct Row: Decodable {
@@ -78,6 +80,20 @@ enum Aliyun {
                             width: x.max()! - left, height: bottom - y.min()!
                         ))
                     }
+
+                    func imageLine(transform: CloudOCRImage.CanvasTransform) -> ImageOCRLine? {
+                        let text = BlockContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        guard !text.isEmpty, let points = BlockPoints, points.count == 4 else { return nil }
+                        let xs = points.map(\.X), ys = points.map(\.Y)
+                        guard let left = xs.min(), let right = xs.max(),
+                              let top = ys.min(), let bottom = ys.max(),
+                              right > left, bottom > top else { return nil }
+                        let mapped = transform.mapBackTopDown(CGRect(
+                            x: left, y: top, width: right - left, height: bottom - top
+                        ))
+                        guard !mapped.isEmpty else { return nil }
+                        return ImageOCRLine(text: text, bounds: mapped)
+                    }
                 }
 
                 let BlockDetails: [Block]?
@@ -104,6 +120,7 @@ enum Aliyun {
 
     static let translationQuota = MonthlyQuota(.aliyunTranslation, query: queryTranslationUsage)
     static let ocrQuota = MonthlyQuota(.aliyunOCR, query: queryOCRUsage)
+    static let imageQuota = MonthlyQuota(.aliyunImageTranslation, query: queryImageTranslationUsage)
     private static let algorithm = "ACS3-HMAC-SHA256"
     private static let reportTimeStyle = Date.VerbatimFormatStyle(
         format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
@@ -159,7 +176,7 @@ enum Aliyun {
 
     static func recognize(_ image: consuming CGImage) async throws -> String {
         let credentials = try CloudAccount.aliyun.load()
-        let (body, height) = try encodeImage(consume image)
+        let (body, height, _) = try encodeImage(consume image)
         let result: OCRResult = try await ocrQuota.send(credentials, amount: 1) {
             let data = try await send(.ocr, query: [
                 "Type": "MultiLang", "MultiLanConfig": #"{"Languages":"chn,eng,ja,kor,lading,rus,tai,mys,idn,viet,ukr"}"#,
@@ -177,25 +194,181 @@ enum Aliyun {
         return text
     }
 
-    private static func encodeImage(_ image: consuming CGImage) throws -> (Data, Int) {
+    static func recognizeLines(_ image: consuming CGImage) async throws -> [ImageOCRLine] {
+        let credentials = try CloudAccount.aliyun.load()
+        let (body, _, transform) = try encodeImage(consume image)
+        let result: OCRResult = try await ocrQuota.send(credentials, amount: 1) {
+            let data = try await send(.ocr, query: [
+                "Type": "MultiLang", "MultiLanConfig": #"{"Languages":"chn,eng,ja,kor,lading,rus,tai,mys,idn,viet,ukr"}"#,
+                "OutputCoordinate": "points", "OutputOricoord": "true"
+            ], body: body, contentType: "application/octet-stream", credentials: credentials)
+            return try decode(data)
+        }
+        try Task.checkCancellation()
+        let lines = (result.SubImages ?? [])
+            .flatMap { $0.BlockInfo?.BlockDetails ?? [] }
+            .compactMap { $0.imageLine(transform: transform) }
+        guard !lines.isEmpty else { throw OCRFailure.noText }
+        return lines
+    }
+
+    static func translateImage(jpegData: Data, source: Language?, target: Language) async throws -> Data {
+        guard !jpegData.isEmpty else { throw CloudFailure("无效的截图数据。") }
+        try Task.checkCancellation()
+        let credentials = try CloudAccount.aliyun.load()
+        let sourceCode = source.map(languageCode) ?? "auto"
+        let targetCode = languageCode(target)
+        let body = Data(parameters([
+            "Field": "general",
+            "SourceLanguage": sourceCode,
+            "TargetLanguage": targetCode,
+            "ImageBase64": jpegData.base64EncodedString()
+        ]).utf8)
+
+        let finalURLString: String = try await imageQuota.send(credentials, amount: 1) {
+            let data = try await send(.translateImage, body: body, contentType: "application/x-www-form-urlencoded",
+                                      credentials: credentials, timeout: 45)
+            let value: ImageTranslationData = try decode(data, requiresCode: true)
+            let url = (value.FinalImageUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !url.isEmpty else { throw CloudFailure("阿里云未返回翻译后的图片链接。") }
+            return url
+        }
+
+        guard let finalURL = URL(string: finalURLString) else {
+            throw CloudFailure("阿里云返回的图片链接格式无效。")
+        }
+        let (downloaded, status) = try await CloudHTTP.download(finalURL, maxBytes: 16 * 1024 * 1024, timeout: 45)
+        guard (200..<300).contains(status), !downloaded.isEmpty else {
+            throw CloudFailure("无法下载阿里云翻译后的图片（HTTP \(status)）。")
+        }
+        return downloaded
+    }
+
+    static func checkCapabilities() async throws -> ProviderCapabilities {
+        let credentials = try CloudAccount.aliyun.load()
+        var caps = ProviderCapabilities(hasChecked: true, checkedAt: .now)
+        var authFailed = false
+
+        func probe(_ work: () async throws -> Void) async throws -> CapabilityCheckItem {
+            var item = CapabilityCheckItem()
+            do {
+                try await work()
+                item.service = .enabled
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if CloudCapabilityClassifier.isNetworkError(error) {
+                    item.service = .unknown
+                    item.detail = error.localizedDescription
+                } else {
+                    let msg = error.localizedDescription
+                    if CloudCapabilityClassifier.isAuthFailure(msg) {
+                        authFailed = true
+                        item.service = .disabled
+                        item.detail = "访问密钥无效或签名不匹配"
+                    } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
+                        item.service = .disabled
+                        item.detail = msg
+                    } else {
+                        // Parameter validation errors confirm the API is authorized & enabled.
+                        item.service = .enabled
+                    }
+                }
+            }
+            return item
+        }
+
+        // 1. Probe Text Translation (empty SourceText, 0 chars)
+        caps.textTranslate = try await probe {
+            let body = Data(parameters([
+                "FormatType": "text", "Scene": "general",
+                "SourceLanguage": "zh", "TargetLanguage": "en", "SourceText": ""
+            ]).utf8)
+            let data = try await send(.translation, body: body, contentType: "application/x-www-form-urlencoded",
+                                      credentials: credentials, timeout: 15)
+            let _: Translation = try decode(data, requiresCode: true)
+        }
+
+        if authFailed {
+            caps.ocr.service = .disabled
+            caps.ocr.detail = "访问密钥无效或签名不匹配"
+            caps.imageTranslate.service = .disabled
+            caps.imageTranslate.detail = "访问密钥无效或签名不匹配"
+            return caps
+        }
+
+        // 2. Probe OCR (empty body, 0 calls)
+        caps.ocr = try await probe {
+            let data = try await send(.ocr, query: ["Type": "MultiLang"], body: Data(),
+                                      contentType: "application/octet-stream", credentials: credentials, timeout: 15)
+            if let status = try? JSONDecoder().decode(Status.self, from: data),
+               let code = status.code, !code.isEmpty, code != "200", code != "Success" {
+                throw rejection(status, code: code)
+            }
+        }
+
+        // 3. Probe Image Translation (empty ImageBase64, 0 calls)
+        caps.imageTranslate = try await probe {
+            let body = Data(parameters([
+                "Field": "general", "SourceLanguage": "zh", "TargetLanguage": "en", "ImageBase64": ""
+            ]).utf8)
+            let data = try await send(.translateImage, body: body, contentType: "application/x-www-form-urlencoded",
+                                      credentials: credentials, timeout: 15)
+            let _: ImageTranslationData = try decode(data, requiresCode: true)
+        }
+
+        // 4. Probe usage queries (checks permissions & populates initial usage)
+        func probeUsage(_ query: () async throws -> Decimal, into item: inout CapabilityCheckItem) async throws {
+            do {
+                let now = Date.now
+                let used = try await query()
+                item.usage = .enabled
+                item.used = used
+                item.checkedAt = now
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let msg = error.localizedDescription
+                item.usage = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+                if item.detail.isEmpty { item.detail = "用量查询失败：\(msg)" }
+            }
+        }
+
+        let now = Date.now
+        try await probeUsage({ try await queryTranslationUsage(credentials, now) }, into: &caps.textTranslate)
+        try await probeUsage({ try await queryOCRUsage(credentials, now) }, into: &caps.ocr)
+        try await probeUsage({ try await queryImageTranslationUsage(credentials, now) }, into: &caps.imageTranslate)
+
+        return caps
+    }
+
+    private static func encodeImage(_ image: consuming CGImage) throws -> (Data, Int, CloudOCRImage.CanvasTransform) {
         try autoreleasepool {
-            let prepared = try CloudOCRImage.prepare(image)
+            let (prepared, transform) = try CloudOCRImage.prepareWithTransform(image)
             for quality in CloudOCRImage.jpegQualities {
                 let jpeg = try CloudOCRImage.jpeg(prepared, quality: quality)
-                if jpeg.count <= 10_000_000 { return (jpeg, prepared.height) }
+                if jpeg.count <= 10_000_000 { return (jpeg, prepared.height, transform) }
             }
             throw CloudFailure("截图超过阿里云 OCR 的大小限制，请缩小选区。")
         }
     }
 
-    private static func queryTranslationUsage(_ credentials: CloudCredentials, _ now: Date) async throws -> Decimal {
+    private static func queryTranslateReport(apiName: String, credentials: CloudCredentials, now: Date) async throws -> Decimal {
         let data = try await send(.report, query: [
-            "ApiName": "translate_standard", "Group": "day",
+            "ApiName": apiName, "Group": "day",
             "BeginTime": reportTimeStyle.format(CloudBilling.monthStart(at: now)),
             "EndTime": reportTimeStyle.format(now)
         ], credentials: credentials)
         let report: Report = try decode(data, requiresCode: true)
         return report.result.reduce(0) { $0 + $1.total }
+    }
+
+    private static func queryTranslationUsage(_ credentials: CloudCredentials, _ now: Date) async throws -> Decimal {
+        try await queryTranslateReport(apiName: "translate_standard", credentials: credentials, now: now)
+    }
+
+    private static func queryImageTranslationUsage(_ credentials: CloudCredentials, _ now: Date) async throws -> Decimal {
+        try await queryTranslateReport(apiName: "it_general", credentials: credentials, now: now)
     }
 
     private static func queryOCRUsage(_ credentials: CloudCredentials, _ now: Date) async throws -> Decimal {
@@ -258,17 +431,24 @@ enum Aliyun {
     }
 
     private static func rejection(_ status: Status, code: String) -> CloudRejected {
-        let message = code.caseInsensitiveCompare("ocrServiceNotOpen") == .orderedSame
-            ? "阿里云 OCR 统一识别尚未开通。请在文字识别控制台的「服务管理与开通」中开通此服务。"
-            : "阿里云返回 \(code) · \(status.message ?? "请求失败。")"
+        let message: String
+        if code.caseInsensitiveCompare("ocrServiceNotOpen") == .orderedSame {
+            message = "阿里云 OCR 统一识别尚未开通。请在文字识别控制台的「服务管理与开通」中开通此服务。"
+        } else if code == "10010" || code == "10013" || code.caseInsensitiveCompare("ServiceNotOpen") == .orderedSame {
+            message = "阿里云对应服务尚未开通或已欠费停用，请在阿里云控制台确认开通状态。"
+        } else {
+            message = "阿里云返回 \(code) · \(status.message ?? "请求失败。")"
+        }
         return CloudRejected(error: CloudFailure(message))
     }
 
     private static func send(_ operation: Operation, query: [String: String] = [:], body: Data = Data(),
-                             contentType: String? = nil, credentials: CloudCredentials) async throws -> Data {
+                             contentType: String? = nil, credentials: CloudCredentials,
+                             timeout: TimeInterval = 20) async throws -> Data {
         try Task.checkCancellation()
-        let request = signedRequest(operation, query: parameters(query), body: body, contentType: contentType,
+        var request = signedRequest(operation, query: parameters(query), body: body, contentType: contentType,
                                     credentials: credentials)
+        request.timeoutInterval = timeout
         let (data, status) = try await CloudHTTP.send(request)
         guard !(200..<300).contains(status) else { return data }
         if let detail = try? JSONDecoder().decode(Status.self, from: data), let code = detail.code, !code.isEmpty {

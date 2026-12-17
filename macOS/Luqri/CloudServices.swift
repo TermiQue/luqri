@@ -6,6 +6,9 @@ enum CloudAccount: String, CaseIterable, Identifiable, Codable {
     var id: Self { self }
     var title: String { self == .volcengine ? "火山引擎" : "阿里云" }
     var file: URL { CloudCredentials.directory.appendingPathComponent(rawValue + ".json") }
+    var imageTranslationMeter: CloudMeter {
+        self == .volcengine ? .volcengineImageTranslation : .aliyunImageTranslation
+    }
 
     func load() throws -> CloudCredentials {
         guard let credentials = try CloudCredentials.load(from: file) else {
@@ -71,13 +74,65 @@ enum CloudHTTP {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 45
+        configuration.timeoutIntervalForResource = 60
         return URLSession(configuration: configuration)
     }()
 
     static func send(_ request: URLRequest) async throws -> (Data, Int) {
         let (data, response) = try await session.data(for: request)
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    static func download(_ url: URL, maxBytes: Int = 16 * 1024 * 1024, timeout: TimeInterval = 45) async throws -> (Data, Int) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            throw CloudFailure("返回的图片链接无效。")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        let (bytes, response) = try await session.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if let expected = (response as? HTTPURLResponse)?.expectedContentLength, expected > Int64(maxBytes) {
+            throw CloudFailure("返回的图片体积超过限制。")
+        }
+        var data = Data()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw CloudFailure("返回的图片体积超过限制。")
+            }
+            data.append(byte)
+        }
+        return (data, status)
+    }
+}
+
+enum CloudCapabilityClassifier {
+    private static let authTokens = [
+        "InvalidAccessKey", "SignatureDoesNotMatch", "AccessKeyNotFound",
+        "InvalidCredential", "AuthFailure", "IncompleteSignature",
+        "InvalidSecurityToken", "密钥无效"
+    ]
+
+    private static let disabledTokens = [
+        "ServiceNotOpen", "ocrServiceNotOpen", "NotOpened", "not open",
+        "AccountNotActivated", "Unsubscribed", "AccessDenied",
+        "Unauthorized", "Forbidden", "NoPermission", "NotAuthorized",
+        "Arrearage", "Arrears", "InvalidAccountStatus",
+        "10010", "10013", "50200", "50400",
+        "未开通", "尚未开通", "无权限", "未授权", "欠费"
+    ]
+
+    static func isAuthFailure(_ message: String) -> Bool {
+        authTokens.contains { message.localizedCaseInsensitiveContains($0) }
+    }
+
+    static func isServiceDisabled(_ message: String) -> Bool {
+        disabledTokens.contains { message.localizedCaseInsensitiveContains($0) }
+    }
+
+    static func isNetworkError(_ error: any Error) -> Bool {
+        error is URLError
     }
 }
 
