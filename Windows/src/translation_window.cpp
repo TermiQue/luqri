@@ -527,12 +527,12 @@ void TranslationWindow::RecalculateLayoutAndResize(bool allowShrink) {
                 float contentTop = cardTop + headerH + 9.0f; // 1px divider + 8px gap
                 if (card.status == CardStatus::Idle || card.status == CardStatus::Translating) {
                     card.textLayout.Reset();
-                    card.textHeightDip = 20.0f;
+                    card.textHeightDip = 24.0f;
                     card.innerScrollY = 0.0f;
                     card.innerScroller.Reset(0.0f);
                     card.textViewportBounds = D2D1::RectF(left + 10.0f, contentTop,
-                                                          right - 10.0f, contentTop + 20.0f);
-                    bodyH = 9.0f + 20.0f + 8.0f;
+                                                          right - 10.0f, contentTop + 24.0f);
+                    bodyH = 9.0f + 24.0f + 8.0f;
                 } else {
                     const std::wstring& bodyText = CardDisplayText(card);
                     card.textLayout = renderer_.CreateLayout(bodyText, textMaxW, 20000.0f,
@@ -1508,8 +1508,8 @@ void TranslationWindow::Render() {
             renderer_.DrawSweepText(L"正在识别文字", sweepRc, 15.0f, palette_.muted, sweepPeak, sweepPhase);
         } else {
             renderer_.DrawTextStr(L"正在识别文字", sweepRc, 15.0f, palette_.muted,
-                                  DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
-                                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                  DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
     }
 
@@ -1641,12 +1641,16 @@ void TranslationWindow::Render() {
 
                 D2D1_RECT_F tvRc = shiftRect(card.textViewportBounds);
                 if (card.status == CardStatus::Idle) {
-                    renderer_.DrawTextStr(L"按 Enter 翻译", tvRc, 14.0f, palette_.muted);
+                    renderer_.DrawTextStr(L"按 Enter 翻译", tvRc, 14.0f, palette_.muted,
+                                          DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 } else if (card.status == CardStatus::Translating) {
                     if (animEnabled) {
                         renderer_.DrawSweepText(L"正在翻译", tvRc, 14.0f, palette_.muted, sweepPeak, sweepPhase);
                     } else {
-                        renderer_.DrawTextStr(L"正在翻译", tvRc, 14.0f, palette_.muted);
+                        renderer_.DrawTextStr(L"正在翻译", tvRc, 14.0f, palette_.muted,
+                                              DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     }
                 } else if (card.textLayout) {
                     renderer_.PushAxisAlignedClip(tvRc);
@@ -2418,11 +2422,22 @@ LRESULT CALLBACK TranslationWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             break;
         }
 
+        case WM_NCACTIVATE:
+            if (wParam == FALSE) {
+                return TRUE;
+            }
+            break;
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) != WA_INACTIVE) {
                 self->tookFocus_ = true;
-            } else if (self->tookFocus_ && !self->pinned_ && self->IsVisible()) {
-                PostMessageW(hwnd, WM_APP_CHECK_DEACTIVATE, static_cast<WPARAM>(self->presentSeq_), 0);
+                self->hasDwmBorder_ = SetDwmWindowBorderColor(hwnd, self->palette_.translationOutline);
+            } else {
+                // Suppress Windows 11 DWM inactive 1px border ring when pinned and unfocused.
+                ClearDwmWindowBorder(hwnd);
+                if (self->tookFocus_ && !self->pinned_ && self->IsVisible()) {
+                    PostMessageW(hwnd, WM_APP_CHECK_DEACTIVATE, static_cast<WPARAM>(self->presentSeq_), 0);
+                }
             }
             break;
 

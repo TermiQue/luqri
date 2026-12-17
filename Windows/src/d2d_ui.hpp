@@ -62,6 +62,7 @@ RECT GetMonitorBounds(POINT screenPt) noexcept;
 
 void ApplyDwmWindowFrame(HWND hwnd, bool darkTheme, bool roundCorners = true) noexcept;
 bool SetDwmWindowBorderColor(HWND hwnd, const D2D1_COLOR_F& borderColor) noexcept;
+bool ClearDwmWindowBorder(HWND hwnd) noexcept;
 bool EnableDwmFrostedBackdrop(HWND hwnd, bool darkTheme, int leftGlassPx = -1) noexcept;
 void SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
 bool IsWindowCloaked(HWND hwnd) noexcept;
