@@ -38,6 +38,7 @@ public:
 
     void UpdateUnavailableShortcuts(std::vector<Command> unavailable);
     void UpdateAutoUpdateStatus(UpdateStatusSnapshot status);
+    void ReloadPreferences();
 
     [[nodiscard]] bool IsVisible() const noexcept;
     [[nodiscard]] HWND Handle() const noexcept { return hwnd_; }
@@ -59,6 +60,9 @@ private:
         OcrProviderCombo,
         ImageModeCombo,
         ImageProviderCombo,
+        ImageStitchOcrCombo,
+        ImageStitchTransCombo,
+        ImageShowOriginalToggle,
         SupplierRowHeader,
         SupplierCapIcon,
         EditorCapStatusIcon,
@@ -166,6 +170,8 @@ private:
     void OpenOcrProviderMenu(D2D1_RECT_F anchorContentRect);
     void OpenImageModeMenu(D2D1_RECT_F anchorContentRect);
     void OpenImageProviderMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageStitchOcrMenu(D2D1_RECT_F anchorContentRect);
+    void OpenImageStitchTransMenu(D2D1_RECT_F anchorContentRect);
 
     // Async cloud quota & capability querying
     static constexpr int kUsageSlotCount = 6;

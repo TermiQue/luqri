@@ -25,8 +25,10 @@ constexpr int kMenuTagSourceLang    = 1;
 constexpr int kMenuTagTargetLang    = 2;
 constexpr int kMenuTagOcrProvider   = 3;
 constexpr int kMenuTagAddSupplier   = 4;
-constexpr int kMenuTagImageMode     = 5;
-constexpr int kMenuTagImageProvider = 6;
+constexpr int kMenuTagImageMode        = 5;
+constexpr int kMenuTagImageProvider    = 6;
+constexpr int kMenuTagImageStitchOcr   = 7;
+constexpr int kMenuTagImageStitchTrans = 8;
 
 constexpr int64_t kUsageCacheFreshSeconds = 12 * 3600;
 
@@ -340,6 +342,15 @@ void SettingsWindow::UpdateAutoUpdateStatus(UpdateStatusSnapshot status) {
     if (hwnd_ && IsWindow(hwnd_)) {
         BuildLayout();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::ReloadPreferences() {
+    preferences_ = Preferences::Load();
+    if (hwnd_ && IsWindow(hwnd_)) {
+        BuildLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        RefreshVisibleUsageRings();
     }
 }
 
@@ -823,7 +834,8 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
     {
         bool isNative = (preferences_.imageTranslateMode == ImageTranslateMode::Native);
         auto imgProviders = preferences_.AvailableImageTranslateProviders();
-        D2D1_RECT_F imgCard = D2D1::RectF(colLeft, y, colRight, y + kRowHeightDip * 2.0f);
+        int rowCount = isNative ? 3 : 4;
+        D2D1_RECT_F imgCard = D2D1::RectF(colLeft, y, colRight, y + kRowHeightDip * static_cast<float>(rowCount));
         drawCardPlate(imgCard);
 
         // Row 1: 翻译模式
@@ -842,7 +854,7 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
         ry += kRowHeightDip;
         drawRowDivider(ry);
 
-        // Row 2: 原生服务选择 or 拼接说明
+        // Row 2..3: 原生服务选择 or 拼接流水线（识别服务 + 翻译服务）
         if (isNative) {
             if (imgProviders.empty()) {
                 if (paint) {
@@ -872,22 +884,76 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                 auto pFb = registerHit(ControlKind::ImageProviderCombo, imgCombo, true);
                 drawOriginalCombo(imgCombo, imgLabel, pFb);
             }
+            ry += kRowHeightDip;
         } else {
-            CloudProvider activeOcr = preferences_.ActiveOcrProvider().value_or(CloudProvider::WindowsOcr);
-            auto enabledTrans = preferences_.EnabledTranslationSuppliers();
-            std::wstring pipeline = ToWide(CloudProviderName(activeOcr)) + L" + " +
-                (enabledTrans.empty() ? L"未启用翻译" : ToWide(enabledTrans.front().DisplayName()));
+            // Row 2: 识别服务
+            CloudProvider stitchOcr = preferences_.ActiveImageStitchOcrProvider();
             if (paint) {
-                renderer_.DrawTextStr(L"本地流水线",
+                renderer_.DrawTextStr(L"识别服务",
                                       toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
                                                             colLeft + 140.0f, ry + kRowHeightDip)),
                                       13.0f, palette_.ink);
-                renderer_.DrawTextStr(pipeline,
-                                      toScreenY(D2D1::RectF(colLeft + 140.0f, ry,
-                                                            colRight - kCardPadXDip, ry + kRowHeightDip)),
-                                      12.5f, palette_.muted, DWRITE_FONT_WEIGHT_NORMAL,
-                                      DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
             }
+            float ocrMidY = ry + kRowHeightDip * 0.5f;
+            std::wstring sOcrLabel = ToWide(CloudProviderName(stitchOcr));
+            D2D1_RECT_F sOcrCombo = measureComboRect(ry, sOcrLabel);
+            if (CloudServices::HasQuota(stitchOcr)) {
+                drawUsageRingWidget(sOcrCombo.left - 14.0f, ocrMidY, stitchOcr, UsageKind::Ocr);
+            }
+            auto soFb = registerHit(ControlKind::ImageStitchOcrCombo, sOcrCombo, true);
+            drawOriginalCombo(sOcrCombo, sOcrLabel, soFb);
+
+            ry += kRowHeightDip;
+            drawRowDivider(ry);
+
+            // Row 3: 翻译服务
+            auto stitchTrans = preferences_.ActiveImageStitchTranslationSupplier();
+            if (!stitchTrans.has_value()) {
+                if (paint) {
+                    renderer_.DrawTextStr(L"尚未配置可用的翻译供应商",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colRight - 120.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.muted);
+                }
+                D2D1_RECT_F jumpBtn = D2D1::RectF(colRight - kCardPadXDip - 92.0f, ry + 7.5f,
+                                                  colRight - kCardPadXDip, ry + 32.5f);
+                auto jFb = registerHit(ControlKind::JumpToSuppliers, jumpBtn, true);
+                drawFlatButton(jumpBtn, L"配置供应商…", jFb);
+            } else {
+                if (paint) {
+                    renderer_.DrawTextStr(L"翻译服务",
+                                          toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                                colLeft + 140.0f, ry + kRowHeightDip)),
+                                          13.0f, palette_.ink);
+                }
+                float trMidY = ry + kRowHeightDip * 0.5f;
+                std::wstring sTrLabel = ToWide(stitchTrans->DisplayName());
+                D2D1_RECT_F sTrCombo = measureComboRect(ry, sTrLabel);
+                if (auto mp = stitchTrans->MeteredProvider()) {
+                    drawUsageRingWidget(sTrCombo.left - 14.0f, trMidY, *mp, UsageKind::Translation);
+                }
+                auto stFb = registerHit(ControlKind::ImageStitchTransCombo, sTrCombo, true);
+                drawOriginalCombo(sTrCombo, sTrLabel, stFb);
+            }
+            ry += kRowHeightDip;
+        }
+
+        // Last Row: 显示原图
+        drawRowDivider(ry);
+        if (paint) {
+            renderer_.DrawTextStr(L"显示原图",
+                                  toScreenY(D2D1::RectF(colLeft + kCardPadXDip, ry,
+                                                        colRight - 50.0f, ry + kRowHeightDip)),
+                                  13.0f, palette_.ink);
+        }
+        float showMidY = ry + kRowHeightDip * 0.5f;
+        D2D1_RECT_F showHit = D2D1::RectF(colRight - kCardPadXDip - 20.0f, showMidY - 11.0f,
+                                          colRight - kCardPadXDip + 2.0f, showMidY + 11.0f);
+        auto showFb = registerHit(ControlKind::ImageShowOriginalToggle, showHit, true);
+        if (paint) {
+            D2D1_RECT_F boxRc = toScreenY(D2D1::RectF(colRight - kCardPadXDip - 17.5f, showMidY - 8.5f,
+                                                      colRight - kCardPadXDip - 0.5f, showMidY + 8.5f));
+            renderer_.DrawCheckbox(boxRc, preferences_.imageTranslateShowOriginal, showFb.hovered, false, palette_);
         }
 
         y = imgCard.bottom;
@@ -1185,12 +1251,9 @@ void SettingsWindow::LayoutOrPaint(bool paint) {
                                     if (kind == UsageKind::Translation) {
                                         std::swprintf(ubuf, std::size(ubuf), L"\n用量正常 · %.2f/%.2f万字符",
                                                       *item.used / 10000.0, lim / 10000.0);
-                                    } else if (lim > 0.0) {
+                                    } else {
                                         std::swprintf(ubuf, std::size(ubuf), L"\n用量正常 · %.0f/%.0f次",
                                                       *item.used, lim);
-                                    } else {
-                                        std::swprintf(ubuf, std::size(ubuf), L"\n用量正常 · 已用 %.0f 次（按量）",
-                                                      *item.used);
                                     }
                                     tip += ubuf;
                                 } else {
@@ -2684,6 +2747,82 @@ void SettingsWindow::OpenImageProviderMenu(D2D1_RECT_F anchorContentRect) {
         nullptr, true, kMenuTagImageProvider);
 }
 
+void SettingsWindow::OpenImageStitchOcrMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageStitchOcr)) return;
+
+    auto avail = preferences_.AvailableOcrProviders();
+    if (avail.empty()) return;
+
+    CloudProvider current = preferences_.ActiveImageStitchOcrProvider();
+    std::vector<PopupMenuItem> items;
+    for (CloudProvider cp : avail) {
+        PopupMenuItem it;
+        it.id = static_cast<int>(cp) + 1;
+        it.title = ToWide(CloudProviderName(cp));
+        it.selected = (cp == current);
+        items.push_back(std::move(it));
+    }
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 148.0f, std::move(items), palette_,
+        [this](int chosenId) {
+            preferences_.imageStitchOcrProvider = static_cast<CloudProvider>(chosenId - 1);
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            RequestUsage(preferences_.imageStitchOcrProvider, UsageKind::Ocr, false);
+        },
+        nullptr, true, kMenuTagImageStitchOcr);
+}
+
+void SettingsWindow::OpenImageStitchTransMenu(D2D1_RECT_F anchorContentRect) {
+    if (PopupMenu::WasJustDismissedFor(hwnd_, kMenuTagImageStitchTrans)) return;
+
+    auto configured = preferences_.ConfiguredTranslationSuppliers();
+    if (configured.empty()) return;
+
+    auto current = preferences_.ActiveImageStitchTranslationSupplier();
+    std::string currentId = current.has_value() ? current->id : "";
+
+    std::vector<PopupMenuItem> items;
+    for (size_t i = 0; i < configured.size(); ++i) {
+        const auto& sup = configured[i];
+        PopupMenuItem it;
+        it.id = static_cast<int>(i) + 1;
+        it.title = ToWide(sup.DisplayName());
+        it.selected = (sup.id == currentId);
+        items.push_back(std::move(it));
+    }
+
+    float scale = GetWindowDpiScale(hwnd_);
+    POINT pt{
+        static_cast<int>(std::lround(anchorContentRect.right * scale)),
+        static_cast<int>(std::lround((anchorContentRect.bottom - scrollOffset_) * scale))
+    };
+    ClientToScreen(hwnd_, &pt);
+
+    PopupMenu::Show(hwnd_, pt, 168.0f, std::move(items), palette_,
+        [this, configured = std::move(configured)](int chosenId) {
+            size_t idx = static_cast<size_t>(chosenId - 1);
+            if (idx < configured.size()) {
+                preferences_.imageStitchTranslationId = configured[idx].id;
+                SaveAndNotify();
+                BuildLayout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (auto mp = configured[idx].MeteredProvider()) {
+                    RequestUsage(*mp, UsageKind::Translation, false);
+                }
+            }
+        },
+        nullptr, true, kMenuTagImageStitchTrans);
+}
+
 // ==================== ASYNC CLOUD QUOTA RINGS ====================
 
 void SettingsWindow::RefreshVisibleUsageRings() {
@@ -2712,6 +2851,13 @@ void SettingsWindow::RefreshVisibleUsageRings() {
     if (preferences_.imageTranslateMode == ImageTranslateMode::Native) {
         if (auto activeImg = preferences_.ActiveImageTranslateProvider()) {
             RequestUsage(*activeImg, UsageKind::ImageTranslation, false);
+        }
+    } else {
+        RequestUsage(preferences_.ActiveImageStitchOcrProvider(), UsageKind::Ocr, false);
+        if (auto st = preferences_.ActiveImageStitchTranslationSupplier()) {
+            if (auto mp = st->MeteredProvider()) {
+                RequestUsage(*mp, UsageKind::Translation, false);
+            }
         }
     }
 }
@@ -2986,10 +3132,8 @@ std::wstring SettingsWindow::FormatUsagePopoverText(int slot) const {
         wchar_t buf[64]{};
         if (kind == UsageKind::Translation) {
             std::swprintf(buf, std::size(buf), L"%.2f/%.2f万字符", *shownUsed / 10000.0, st.limit / 10000.0);
-        } else if (st.limit > 0.0) {
-            std::swprintf(buf, std::size(buf), L"%.0f/%.0f次", *shownUsed, st.limit);
         } else {
-            std::swprintf(buf, std::size(buf), L"本月已用 %.0f 次（按量）", *shownUsed);
+            std::swprintf(buf, std::size(buf), L"%.0f/%.0f次", *shownUsed, st.limit);
         }
         countStr = buf;
     }
@@ -3587,6 +3731,21 @@ void SettingsWindow::OnLeftButtonUp(float dipX, float dipY) {
 
         case ControlKind::ImageProviderCombo:
             OpenImageProviderMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageStitchOcrCombo:
+            OpenImageStitchOcrMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageStitchTransCombo:
+            OpenImageStitchTransMenu(hr.rect);
+            break;
+
+        case ControlKind::ImageShowOriginalToggle:
+            preferences_.imageTranslateShowOriginal = !preferences_.imageTranslateShowOriginal;
+            SaveAndNotify();
+            BuildLayout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             break;
 
         case ControlKind::EditorCapStatusIcon:
