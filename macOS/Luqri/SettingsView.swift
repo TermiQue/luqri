@@ -9,9 +9,55 @@ final class SettingsPermissions {
     var loginItem = LoginItemStatus.unavailable
 }
 
+@MainActor
+@Observable
+final class ImageTranslateSettings {
+    var mode: ImageTranslateMode
+    var nativeProvider: CloudAccount
+    var showOriginal: Bool
+    var stitchOCRProvider: OCRProvider
+    var stitchTranslationID: String
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let loaded = ImageTranslatePreferences.load(from: defaults)
+        mode = loaded.mode
+        nativeProvider = loaded.nativeProvider
+        showOriginal = loaded.showOriginal
+        stitchOCRProvider = loaded.stitchOCRProvider
+        stitchTranslationID = loaded.stitchTranslationID
+    }
+
+    var preferences: ImageTranslatePreferences {
+        ImageTranslatePreferences(
+            mode: mode,
+            nativeProvider: nativeProvider,
+            showOriginal: showOriginal,
+            stitchOCRProvider: stitchOCRProvider,
+            stitchTranslationID: stitchTranslationID
+        )
+    }
+
+    func reload() {
+        let loaded = ImageTranslatePreferences.load(from: defaults)
+        if mode != loaded.mode { mode = loaded.mode }
+        if nativeProvider != loaded.nativeProvider { nativeProvider = loaded.nativeProvider }
+        if showOriginal != loaded.showOriginal { showOriginal = loaded.showOriginal }
+        if stitchOCRProvider != loaded.stitchOCRProvider { stitchOCRProvider = loaded.stitchOCRProvider }
+        if stitchTranslationID != loaded.stitchTranslationID { stitchTranslationID = loaded.stitchTranslationID }
+    }
+
+    func save() {
+        preferences.save(to: defaults)
+    }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
     case translation
     case ocr
+    case imageTranslation
     case suppliers
     case shortcuts
     case permissions
@@ -24,6 +70,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .translation: "翻译服务"
         case .ocr: "OCR 服务"
+        case .imageTranslation: "图片翻译"
         case .suppliers: "供应商"
         case .shortcuts: "快捷键"
         case .permissions: "系统权限"
@@ -36,6 +83,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .translation: "languages"
         case .ocr: "scan-text"
+        case .imageTranslation: "image"
         case .suppliers: "server"
         case .shortcuts: "keyboard"
         case .permissions: "shield-check"
@@ -61,13 +109,16 @@ struct SettingsView: View {
     static let preferredSize = CGSize(width: 780, height: 590)
     static let minimumSize = CGSize(width: 680, height: 480)
     private static let sidebarWidth: CGFloat = 196
+    private static let unifiedPickerWidth: CGFloat = 144
 
     @Bindable var model: TranslationModel
+    @Bindable var imageSettings: ImageTranslateSettings
     let shortcuts: GlobalShortcuts
     let updateState: UpdateState
     let navigation: SettingsNavigation
     let credentialsChanged: (CloudAccount) -> Void
     let ocrChanged: (OCRProvider) -> Void
+    let imagePreferencesChanged: (ImageTranslatePreferences) -> Void
     let checkForUpdates: () -> Void
     let startUpdateDownload: () -> Void
     let cancelUpdateDownload: () -> Void
@@ -79,6 +130,7 @@ struct SettingsView: View {
     let requestPermission: (AppPermission) -> Void
     let lightweightModeChanged: (Bool) -> Void
     let readUsage: (CloudMeter, Bool) async throws -> (used: Decimal, note: String?)
+    let checkCapabilities: (CloudAccount) async throws -> ProviderCapabilities
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(OCRProvider.preferenceKey) private var ocrProvider = OCRProvider.appleVision
@@ -92,6 +144,10 @@ struct SettingsView: View {
     @State private var openAIDrafts: [String: OpenAIDraft] = [:]
     @State private var cloudDrafts: [CloudAccount: CloudCredentials] = [:]
     @State private var supplierStatus: [String: String] = [:]
+    @State private var supplierStatusIsError: [String: Bool] = [:]
+    @State private var checkingAccounts = Set<CloudAccount>()
+    @State private var capabilityVersions: [CloudAccount: Int] = [:]
+    @State private var capabilityTasks: [CloudAccount: Task<Void, Never>] = [:]
     @State private var usageVersions: [CloudAccount: Int] = [:]
     @State private var usage = SettingsUsage()
 
@@ -123,12 +179,25 @@ struct SettingsView: View {
             .onAppear {
                 refreshPermissions()
                 syncCredentialState()
+                imageSettings.reload()
+                for supplier in model.suppliers {
+                    if let account = supplier.cloudAccount,
+                       model.hasCredential(for: supplier.id),
+                       !supplier.capabilities.hasChecked {
+                        requestCapabilityCheck(account, userInitiated: false, autoEnableOnFirstConfig: false)
+                    }
+                }
                 if let section = navigation.requestedSection {
                     navigation.requestedSection = nil
                     Task { @MainActor in
                         scrollTo(section, using: proxy)
                     }
                 }
+            }
+            .onDisappear {
+                for task in capabilityTasks.values { task.cancel() }
+                capabilityTasks.removeAll()
+                checkingAccounts.removeAll()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -199,6 +268,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 26) {
                 sectionContainer(.translation) { translationSection }
                 sectionContainer(.ocr) { ocrSection }
+                sectionContainer(.imageTranslation) { imageTranslationSection(scrollProxy: scrollProxy) }
                 sectionContainer(.suppliers) { suppliersSection }
                 sectionContainer(.shortcuts) { shortcutsSection }
                 sectionContainer(.permissions) { permissionsSection }
@@ -276,7 +346,7 @@ struct SettingsView: View {
                     ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
                 }
                 .labelsHidden()
-                .fixedSize()
+                .frame(width: Self.unifiedPickerWidth)
             }
             cardDivider
             settingsRow("译文语言") {
@@ -285,7 +355,7 @@ struct SettingsView: View {
                     ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
                 }
                 .labelsHidden()
-                .fixedSize()
+                .frame(width: Self.unifiedPickerWidth)
             }
             ForEach(model.configuredTranslationSuppliers) { supplier in
                 cardDivider
@@ -336,10 +406,161 @@ struct SettingsView: View {
                         ForEach(providers) { Text($0.title).tag($0) }
                     }
                     .labelsHidden()
-                    .fixedSize()
+                    .frame(width: Self.unifiedPickerWidth)
                 }
             }
         }
+    }
+
+    // MARK: - Section 3: 图片翻译（支持拼接流水线与云端原生两种模式）
+
+    private func imageTranslationSection(scrollProxy: ScrollViewProxy) -> some View {
+        let isNative = imageSettings.mode == .native
+        let availableNative = model.availableImageTranslateAccounts
+        let availableOCR = model.availableOCRProviders
+        let configuredTrans = model.configuredTranslationSuppliers
+
+        return SettingsCard {
+            settingsRow("翻译模式") {
+                Picker("翻译模式", selection: Binding(
+                    get: { imageSettings.mode },
+                    set: { next in
+                        imageSettings.mode = next
+                        if next == .native,
+                           let active = imageSettings.preferences.activeNativeProvider(available: availableNative) {
+                            imageSettings.nativeProvider = active
+                        }
+                        persistImageSettings()
+                    }
+                )) {
+                    ForEach(ImageTranslateMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: Self.unifiedPickerWidth)
+            }
+            .help("拼接：本地 OCR 识别并重绘原图；原生：云端直接返回译后图片。")
+
+            cardDivider
+
+            if isNative {
+                if availableNative.isEmpty {
+                    settingsRow {
+                        Button("配置供应商…") {
+                            scrollTo(.suppliers, using: scrollProxy)
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        Text("尚未开通可用的原生图片翻译服务")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let activeAccount = imageSettings.preferences.activeNativeProvider(available: availableNative) ?? availableNative[0]
+                    settingsRow("图片翻译服务") {
+                        HStack(spacing: 6) {
+                            usageRing(activeAccount.imageTranslationMeter)
+                            Picker("图片翻译服务", selection: Binding(
+                                get: { activeAccount },
+                                set: { next in
+                                    imageSettings.nativeProvider = next
+                                    persistImageSettings()
+                                }
+                            )) {
+                                ForEach(availableNative) { account in
+                                    Text(account.title).tag(account)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: Self.unifiedPickerWidth)
+                        }
+                    }
+                }
+            } else {
+                let activeStitchOCR = imageSettings.preferences.activeStitchOCRProvider(
+                    available: availableOCR, fallback: ocrProvider
+                )
+                settingsRow("识别服务") {
+                    HStack(spacing: 6) {
+                        if let meter = activeStitchOCR.meter {
+                            usageRing(meter)
+                        }
+                        Picker("识别服务", selection: Binding(
+                            get: { activeStitchOCR },
+                            set: { next in
+                                imageSettings.stitchOCRProvider = next
+                                persistImageSettings()
+                            }
+                        )) {
+                            ForEach(availableOCR) { provider in
+                                Text(provider.title).tag(provider)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: Self.unifiedPickerWidth)
+                    }
+                }
+
+                cardDivider
+
+                if configuredTrans.isEmpty {
+                    settingsRow {
+                        Button("配置供应商…") {
+                            scrollTo(.suppliers, using: scrollProxy)
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        Text("尚未配置可用的翻译供应商")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let activeTrans = imageSettings.preferences.activeStitchTranslationSupplier(
+                        configured: configuredTrans, enabled: model.enabledSuppliers
+                    ) ?? configuredTrans[0]
+                    settingsRow("翻译服务") {
+                        HStack(spacing: 6) {
+                            if let meter = activeTrans.translationMeter {
+                                usageRing(meter)
+                            }
+                            Picker("翻译服务", selection: Binding(
+                                get: { activeTrans.id },
+                                set: { nextID in
+                                    imageSettings.stitchTranslationID = nextID
+                                    persistImageSettings()
+                                }
+                            )) {
+                                ForEach(configuredTrans) { supplier in
+                                    Text(supplier.displayTitle).tag(supplier.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: Self.unifiedPickerWidth)
+                        }
+                    }
+                }
+            }
+
+            cardDivider
+
+            settingsRow("显示原图") {
+                Toggle("显示原图", isOn: Binding(
+                    get: { imageSettings.showOriginal },
+                    set: { show in
+                        imageSettings.showOriginal = show
+                        persistImageSettings()
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            }
+        }
+    }
+
+    private func persistImageSettings() {
+        imageSettings.save()
+        imagePreferencesChanged(imageSettings.preferences)
     }
 
     // MARK: - Section 3: 供应商（添加制 + 对齐能力列 + 平滑可打断展开动画）
@@ -391,10 +612,11 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Fixed 2-Column Aligned Capability Badges
+            // Fixed 3-Column Aligned Capability Badges
             HStack(spacing: 4) {
                 capabilitySlot(active: supplier.supportsTextTranslation, icon: "type", tooltip: "支持文本翻译")
                 capabilitySlot(active: supplier.supportsOCR, icon: "scan-text", tooltip: "支持 OCR 识别")
+                capabilitySlot(active: supplier.supportsImageTranslation, icon: "image", tooltip: "支持图片翻译")
             }
 
             Text(supplier.statusLabel(hasCredential: hasCred))
@@ -571,6 +793,8 @@ struct SettingsView: View {
         )
         let hasCred = model.hasCredential(for: supplier.id)
         let message = supplierStatus[supplier.id] ?? ""
+        let isError = supplierStatusIsError[supplier.id] ?? false
+        let checking = checkingAccounts.contains(account)
 
         return VStack(alignment: .leading, spacing: 10) {
             editorFieldRow("Access Key ID") {
@@ -583,13 +807,14 @@ struct SettingsView: View {
                     supplierID: supplier.id
                 )
             }
+            capabilityStatusRow(supplier: supplier, account: account, hasCred: hasCred, checking: checking)
             HStack(spacing: 8) {
                 deleteSupplierButton(for: supplier)
 
                 if !message.isEmpty {
                     Text(message)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isError ? Color(nsColor: .systemRed) : .secondary)
                         .lineLimit(1)
                 }
 
@@ -612,6 +837,56 @@ struct SettingsView: View {
                 )
             }
             .padding(.top, 2)
+        }
+    }
+
+    private func capabilityStatusRow(
+        supplier: SupplierConfig, account: CloudAccount, hasCred: Bool, checking: Bool
+    ) -> some View {
+        func tooltip(name: String, item: CapabilityCheckItem) -> String {
+            if checking { return "正在检测\(name)…" }
+            if !hasCred { return "\(name)未开通（请先保存密钥）" }
+            if !supplier.capabilities.hasChecked || item.service == .unknown {
+                return "\(name)未检测"
+            }
+            if item.service == .enabled { return "\(name)已开通" }
+            return item.detail.isEmpty ? "\(name)未开通" : "\(name)未开通\n\(item.detail)"
+        }
+
+        let specs: [(icon: String, name: String, item: CapabilityCheckItem)] = [
+            ("type", "文本翻译", supplier.capabilities.textTranslate),
+            ("scan-text", "OCR 识别", supplier.capabilities.ocr),
+            ("image", "图片翻译", supplier.capabilities.imageTranslate)
+        ]
+
+        return HStack(spacing: 10) {
+            Text("功能状态")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 112, alignment: .leading)
+
+            HStack(spacing: 8) {
+                ForEach(Array(specs.enumerated()), id: \.offset) { _, spec in
+                    let isOpen = hasCred && supplier.capabilities.hasChecked && spec.item.service == .enabled
+                    CapabilityStatusPill(
+                        icon: spec.icon,
+                        isOpen: isOpen,
+                        tooltip: tooltip(name: spec.name, item: spec.item)
+                    )
+                }
+            }
+
+            Spacer()
+
+            if hasCred {
+                Button(checking ? "检测中…" : "重新检测") {
+                    supplierStatus[supplier.id] = "正在检测功能与用量…"
+                    supplierStatusIsError[supplier.id] = false
+                    requestCapabilityCheck(account, userInitiated: true, autoEnableOnFirstConfig: false)
+                }
+                .controlSize(.small)
+                .disabled(checking)
+            }
         }
     }
 
@@ -1111,30 +1386,40 @@ struct SettingsView: View {
         let access = draft.accessKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = draft.secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !access.isEmpty, !secret.isEmpty else { return }
+        let wasConfigured = model.isConfigured(supplier)
         do {
             try CloudCredentials(accessKey: access, secretKey: secret).save(to: account.file)
             cloudDrafts[account] = CloudCredentials(accessKey: access, secretKey: secret)
-            supplierStatus[supplier.id] = "密钥已保存在本机。"
+            model.resetCapabilities(for: account)
+            supplierStatus[supplier.id] = "密钥已保存，正在检测功能与用量…"
+            supplierStatusIsError[supplier.id] = false
             syncCredentialState(autoEnable: supplier.id)
             usage.invalidate(account)
             usageVersions[account, default: 0] += 1
             credentialsChanged(account)
+            requestCapabilityCheck(account, userInitiated: true, autoEnableOnFirstConfig: !wasConfigured)
         } catch {
             supplierStatus[supplier.id] = error.localizedDescription
+            supplierStatusIsError[supplier.id] = true
         }
     }
 
     private func removeCloudCredentials(for supplier: SupplierConfig, account: CloudAccount) {
         do {
             try CloudCredentials.remove(from: account.file)
+            cancelCapabilityCheck(for: account)
+            model.resetCapabilities(for: account)
             cloudDrafts[account] = CloudCredentials(accessKey: "", secretKey: "")
             supplierStatus[supplier.id] = "密钥已移除。"
+            supplierStatusIsError[supplier.id] = false
             syncCredentialState()
+            syncImageSettingsFallbacks()
             usage.invalidate(account)
             usageVersions[account, default: 0] += 1
             credentialsChanged(account)
         } catch {
             supplierStatus[supplier.id] = error.localizedDescription
+            supplierStatusIsError[supplier.id] = true
         }
     }
 
@@ -1144,7 +1429,9 @@ struct SettingsView: View {
         }
         openAIDrafts.removeValue(forKey: supplier.id)
         supplierStatus.removeValue(forKey: supplier.id)
+        supplierStatusIsError.removeValue(forKey: supplier.id)
         if let account = supplier.cloudAccount {
+            cancelCapabilityCheck(for: account)
             cloudDrafts.removeValue(forKey: account)
         }
         let outcome = model.removeSupplier(id: supplier.id, currentOCR: ocrProvider)
@@ -1156,6 +1443,89 @@ struct SettingsView: View {
         if let fallbackOCR = outcome.fallbackOCR {
             ocrProvider = fallbackOCR
             ocrChanged(fallbackOCR)
+        }
+        syncImageSettingsFallbacks()
+    }
+
+    private func cancelCapabilityCheck(for account: CloudAccount) {
+        capabilityVersions[account, default: 0] += 1
+        capabilityTasks.removeValue(forKey: account)?.cancel()
+        checkingAccounts.remove(account)
+    }
+
+    private func requestCapabilityCheck(
+        _ account: CloudAccount, userInitiated: Bool, autoEnableOnFirstConfig: Bool
+    ) {
+        guard !checkingAccounts.contains(account),
+              let supplier = model.supplier(for: account),
+              model.hasCredential(for: supplier.id) else { return }
+
+        checkingAccounts.insert(account)
+        let version = capabilityVersions[account, default: 0] + 1
+        capabilityVersions[account] = version
+        let supplierID = supplier.id
+
+        capabilityTasks[account] = Task { @MainActor in
+            do {
+                let caps = try await checkCapabilities(account)
+                guard !Task.isCancelled, capabilityVersions[account] == version else { return }
+                checkingAccounts.remove(account)
+                capabilityTasks[account] = nil
+
+                let fallbackOCR = model.applyCapabilities(
+                    caps,
+                    for: account,
+                    autoEnableOnFirstConfig: autoEnableOnFirstConfig,
+                    currentOCR: ocrProvider
+                )
+                usage.applyProbedUsage(for: account, capabilities: caps)
+                if let fallbackOCR {
+                    ocrProvider = fallbackOCR
+                    ocrChanged(fallbackOCR)
+                }
+                syncImageSettingsFallbacks()
+
+                if userInitiated {
+                    var opened: [String] = []
+                    if caps.textTranslate.service == .enabled { opened.append("文本翻译") }
+                    if caps.ocr.service == .enabled { opened.append("OCR") }
+                    if caps.imageTranslate.service == .enabled { opened.append("图片翻译") }
+                    if opened.isEmpty {
+                        supplierStatus[supplierID] = "未检测到已开通功能"
+                        supplierStatusIsError[supplierID] = true
+                    } else {
+                        supplierStatus[supplierID] = "已开通：\(opened.joined(separator: "、"))"
+                        supplierStatusIsError[supplierID] = false
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, capabilityVersions[account] == version else { return }
+                checkingAccounts.remove(account)
+                capabilityTasks[account] = nil
+                if userInitiated {
+                    supplierStatus[supplierID] = "功能检测失败：\(error.localizedDescription)"
+                    supplierStatusIsError[supplierID] = true
+                }
+            }
+        }
+    }
+
+    private func syncImageSettingsFallbacks() {
+        var changed = false
+        let availableNative = model.availableImageTranslateAccounts
+        if let activeNative = imageSettings.preferences.activeNativeProvider(available: availableNative),
+           imageSettings.nativeProvider != activeNative {
+            imageSettings.nativeProvider = activeNative
+            changed = true
+        }
+        let availableOCR = model.availableOCRProviders
+        let activeStitchOCR = imageSettings.preferences.activeStitchOCRProvider(available: availableOCR, fallback: ocrProvider)
+        if imageSettings.stitchOCRProvider != activeStitchOCR {
+            imageSettings.stitchOCRProvider = activeStitchOCR
+            changed = true
+        }
+        if changed {
+            persistImageSettings()
         }
     }
 
@@ -1361,6 +1731,48 @@ private struct CapabilityBadge: View {
     }
 }
 
+private struct CapabilityStatusPill: View {
+    let icon: String
+    let isOpen: Bool
+    let tooltip: String
+    @State private var hovered = false
+
+    var body: some View {
+        LucideIcon(name: icon, size: 12.5)
+            .foregroundStyle(isOpen ? Color.accentColor : Color.secondary.opacity(0.78))
+            .frame(width: 28, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isOpen
+                            ? Color.accentColor.opacity(hovered ? 0.22 : 0.14)
+                            : Color.primary.opacity(hovered ? 0.12 : 0.07)
+                    )
+            )
+            .onHover { hovered = $0 }
+            .overlay(alignment: .top) {
+                if hovered {
+                    Text(tooltip)
+                        .font(.caption2)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(4)
+                        .frame(maxWidth: 240, alignment: .leading)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .fixedSize()
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.separator) }
+                        .offset(y: -30)
+                        .allowsHitTesting(false)
+                }
+            }
+            .zIndex(hovered ? 3 : 0)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tooltip)
+    }
+}
+
 // MARK: - Cloud Usage Ring
 
 @MainActor
@@ -1430,6 +1842,40 @@ private final class SettingsUsage {
             }
             self?.entries[meter]?.querying = false
             self?.tasks[meter] = nil
+        }
+    }
+
+    func applyProbedUsage(for account: CloudAccount, capabilities: ProviderCapabilities) {
+        let pairs: [(CloudMeter, CapabilityCheckItem)] = account == .volcengine
+            ? [
+                (.volcengineTranslation, capabilities.textTranslate),
+                (.volcengineOCR, capabilities.ocr),
+                (.volcengineImageTranslation, capabilities.imageTranslate)
+            ]
+            : [
+                (.aliyunTranslation, capabilities.textTranslate),
+                (.aliyunOCR, capabilities.ocr),
+                (.aliyunImageTranslation, capabilities.imageTranslate)
+            ]
+
+        for (meter, item) in pairs {
+            if item.usage == .enabled, let used = item.used {
+                tasks.removeValue(forKey: meter)?.cancel()
+                attempted.insert(meter)
+                entries[meter] = Entry(
+                    cached: CloudUsageSnapshot(used: used, checkedAt: item.checkedAt),
+                    live: item.note == nil ? used : nil,
+                    note: item.note,
+                    querying: false
+                )
+            } else if item.usage == .disabled, !item.detail.isEmpty {
+                tasks.removeValue(forKey: meter)?.cancel()
+                attempted.insert(meter)
+                var entry = entries[meter] ?? Entry()
+                entry.note = item.detail
+                entry.querying = false
+                entries[meter] = entry
+            }
         }
     }
 
