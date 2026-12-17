@@ -10,29 +10,42 @@ namespace luqri {
 
 namespace {
 
+BCRYPT_ALG_HANDLE CachedSha256Algorithm(bool hmac) {
+    struct CachedAlg {
+        BCRYPT_ALG_HANDLE handle = nullptr;
+        explicit CachedAlg(bool isHmac) noexcept {
+            ULONG flags = isHmac ? BCRYPT_ALG_HANDLE_HMAC_FLAG : 0;
+            BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, flags);
+        }
+        ~CachedAlg() {
+            if (handle) BCryptCloseAlgorithmProvider(handle, 0);
+        }
+    };
+    if (hmac) {
+        static CachedAlg kHmacAlg(true);
+        return kHmacAlg.handle;
+    }
+    static CachedAlg kShaAlg(false);
+    return kShaAlg.handle;
+}
+
+struct HashCloser {
+    BCRYPT_HASH_HANDLE h = nullptr;
+    ~HashCloser() { if (h) BCryptDestroyHash(h); }
+};
+
 std::array<uint8_t, 32> ComputeSha256OrHmac(std::span<const uint8_t> key,
                                             std::span<const uint8_t> data,
                                             bool hmac) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    ULONG flags = hmac ? BCRYPT_ALG_HANDLE_HMAC_FLAG : 0;
-    NTSTATUS status = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, flags);
-    if (status < 0 || !alg) throw AppError("初始化系统 SHA-256 组件失败。");
-
-    struct AlgCloser {
-        BCRYPT_ALG_HANDLE h;
-        ~AlgCloser() { if (h) BCryptCloseAlgorithmProvider(h, 0); }
-    } closeAlg{alg};
+    BCRYPT_ALG_HANDLE alg = CachedSha256Algorithm(hmac);
+    if (!alg) throw AppError("初始化系统 SHA-256 组件失败。");
 
     BCRYPT_HASH_HANDLE hash = nullptr;
     PUCHAR keyPtr = hmac ? const_cast<PUCHAR>(key.data()) : nullptr;
     ULONG keyLen = hmac ? static_cast<ULONG>(key.size()) : 0;
-    status = BCryptCreateHash(alg, &hash, nullptr, 0, keyPtr, keyLen, 0);
+    NTSTATUS status = BCryptCreateHash(alg, &hash, nullptr, 0, keyPtr, keyLen, 0);
     if (status < 0 || !hash) throw AppError("创建哈希上下文失败。");
-
-    struct HashCloser {
-        BCRYPT_HASH_HANDLE h;
-        ~HashCloser() { if (h) BCryptDestroyHash(h); }
-    } closeHash{hash};
+    HashCloser closeHash{hash};
 
     if (!data.empty()) {
         status = BCryptHashData(hash, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()), 0);
@@ -152,6 +165,39 @@ std::string Sha256HexLower(std::span<const uint8_t> data) {
 std::string Sha256HexLower(std::string_view text) {
     auto d = Sha256(text);
     return HexLower(d);
+}
+
+std::string Sha256FileHexLower(const std::filesystem::path& path, const CancellationToken& token) {
+    token.ThrowIfCancelled();
+    BCRYPT_ALG_HANDLE alg = CachedSha256Algorithm(false);
+    if (!alg) throw AppError("初始化系统 SHA-256 组件失败。");
+
+    UniqueHandle file(CreateFileW(path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file) throw AppError("无法打开待校验的文件。");
+
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    NTSTATUS status = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+    if (status < 0 || !hash) throw AppError("创建哈希上下文失败。");
+    HashCloser closeHash{hash};
+
+    std::vector<uint8_t> buf(64 * 1024);
+    while (true) {
+        token.ThrowIfCancelled();
+        DWORD read = 0;
+        if (!ReadFile(file.Get(), buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr)) {
+            throw AppError("读取待校验文件失败。");
+        }
+        if (read == 0) break;
+        status = BCryptHashData(hash, buf.data(), read, 0);
+        if (status < 0) throw AppError("计算文件哈希数据失败。");
+    }
+
+    std::array<uint8_t, 32> digest{};
+    status = BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+    if (status < 0) throw AppError("完成文件哈希摘要失败。");
+    return HexLower(digest);
 }
 
 std::array<uint8_t, 32> HmacSha256(std::span<const uint8_t> key, std::span<const uint8_t> data) {
@@ -298,6 +344,37 @@ std::filesystem::path ExecutableDirectory() {
     return exe.empty() ? std::filesystem::path{} : exe.parent_path();
 }
 
+std::wstring QueryProcessImagePath(HANDLE process) {
+    if (!process) return {};
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD size = static_cast<DWORD>(buf.size());
+        if (QueryFullProcessImageNameW(process, 0, buf.data(), &size)) {
+            buf.resize(size);
+            return buf;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool StatFileSignature(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept {
+    outWriteTime = 0;
+    outSize = 0;
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
 std::filesystem::path LocalAppDataLuqriDirectory() {
     static const std::filesystem::path kCachedDir = []() -> std::filesystem::path {
         PWSTR rawPath = nullptr;
@@ -426,12 +503,34 @@ HttpResponse HttpClient::Send(const HttpRequest& req, const CancellationToken& t
     return Download(req, 32 * 1024 * 1024, nullptr, token);
 }
 
-HttpResponse HttpClient::Download(const HttpRequest& req,
-                                  size_t maxBytes,
-                                  HttpProgressCallback onProgress,
-                                  const CancellationToken& token) const {
+namespace {
+
+std::string QueryFinalWinHttpUrl(HINTERNET reqHandle, std::string_view fallback) {
+    DWORD bufBytes = 0;
+    WinHttpQueryOption(reqHandle, WINHTTP_OPTION_URL, nullptr, &bufBytes);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bufBytes < sizeof(wchar_t)) {
+        return std::string(fallback);
+    }
+    std::wstring wide(bufBytes / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryOption(reqHandle, WINHTTP_OPTION_URL, wide.data(), &bufBytes)) {
+        return std::string(fallback);
+    }
+    size_t len = bufBytes / sizeof(wchar_t);
+    while (len > 0 && wide[len - 1] == L'\0') --len;
+    wide.resize(len);
+    return wide.empty() ? std::string(fallback) : ToUtf8(wide);
+}
+
+HttpResponse ExecuteWinHttpRequest(HINTERNET session,
+                                   const HttpRequest& req,
+                                   uint64_t maxBytes,
+                                   bool enableDecompression,
+                                   const std::function<void(uint64_t contentLength)>& onHeaders,
+                                   const std::function<void(const uint8_t* data, size_t len)>& onChunk,
+                                   const HttpProgressCallback& onProgress,
+                                   const CancellationToken& token) {
     token.ThrowIfCancelled();
-    if (!session_) throw NetworkError("无法初始化系统 WinHTTP 会话。");
+    if (!session) throw NetworkError("无法初始化系统 WinHTTP 会话。");
 
     std::wstring wideUrl = ToWide(req.url);
     URL_COMPONENTS parts{};
@@ -457,7 +556,7 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
     else pathAndQuery.push_back(L'/');
     if (parts.dwExtraInfoLength > 0) pathAndQuery.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
 
-    HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), host.c_str(), parts.nPort, 0);
+    HINTERNET conn = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
     if (!conn) throw NetworkError("无法创建网络连接。");
 
     std::wstring method = ToWide(req.method);
@@ -484,11 +583,15 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
         int connectT = std::min(10000, t);
         WinHttpSetTimeouts(op.Get(), connectT, connectT, t, t);
 
-        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        DWORD redirectPolicy = (req.disallowInsecureRedirects && secure)
+                                   ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                                   : WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         WinHttpSetOption(op.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-        WinHttpSetOption(op.Get(), WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+        if (enableDecompression) {
+            DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            WinHttpSetOption(op.Get(), WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+        }
 
         for (const auto& [name, val] : req.headers) {
             std::string cleanName = SanitizeHeaderToken(TrimView(name));
@@ -502,31 +605,35 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
 
     token.ThrowIfCancelled();
 
+    auto throwSendOrRecvError = [&](DWORD err, const char* fallbackMsg) {
+        token.ThrowIfCancelled();
+        if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
+        if (err == ERROR_WINHTTP_REDIRECT_FAILED && req.disallowInsecureRedirects) {
+            throw NetworkError("连接发生了不安全的重定向，已停止请求。");
+        }
+        throw NetworkError(fallbackMsg);
+    };
+
     LPVOID bodyPtr = req.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<uint8_t*>(req.body.data());
     DWORD bodyLen = static_cast<DWORD>(req.body.size());
     {
         auto op = state->BeginOp();
         if (!WinHttpSendRequest(op.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPtr, bodyLen, bodyLen, 0)) {
-            DWORD err = GetLastError();
-            token.ThrowIfCancelled();
-            if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
-            throw NetworkError("网络请求发送失败。");
+            throwSendOrRecvError(GetLastError(), "网络请求发送失败。");
         }
     }
 
     {
         auto op = state->BeginOp();
         if (!WinHttpReceiveResponse(op.Get(), nullptr)) {
-            DWORD err = GetLastError();
-            token.ThrowIfCancelled();
-            if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
-            throw NetworkError("网络响应接收失败。");
+            throwSendOrRecvError(GetLastError(), "网络响应接收失败。");
         }
     }
 
     DWORD statusCode = 0;
     DWORD statusSize = sizeof(statusCode);
     uint64_t contentLength = 0;
+    std::string finalUrl;
     {
         auto op = state->BeginOp();
         if (!WinHttpQueryHeaders(op.Get(),
@@ -543,6 +650,12 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
                                 lenBuf, &lenBytes, WINHTTP_NO_HEADER_INDEX)) {
             contentLength = _wcstoui64(lenBuf, nullptr, 10);
         }
+
+        finalUrl = QueryFinalWinHttpUrl(op.Get(), req.url);
+    }
+
+    if (req.disallowInsecureRedirects && secure && !StartsWithIgnoreCase(finalUrl, "https://")) {
+        throw NetworkError("连接发生了非 HTTPS 重定向，已停止请求。");
     }
 
     if (contentLength > maxBytes) {
@@ -551,15 +664,20 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
 
     HttpResponse response;
     response.statusCode = static_cast<int>(statusCode);
-    if (contentLength > 0 && contentLength <= maxBytes) {
-        response.body.reserve(static_cast<size_t>(contentLength));
+    response.contentLength = contentLength;
+    response.finalUrl = std::move(finalUrl);
+
+    if (onHeaders) {
+        onHeaders(contentLength);
     }
 
+    uint64_t totalDownloaded = 0;
     uint64_t lastProgressTick = 0;
     if (onProgress) {
         onProgress(0, contentLength);
     }
 
+    std::vector<uint8_t> chunkBuf(64 * 1024);
     while (true) {
         token.ThrowIfCancelled();
         DWORD avail = 0;
@@ -573,41 +691,128 @@ HttpResponse HttpClient::Download(const HttpRequest& req,
             }
         }
         if (avail == 0) break;
-        DWORD toRead = std::min<DWORD>(avail, 64 * 1024);
-        if (response.body.size() + toRead > maxBytes) {
+        DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(chunkBuf.size()));
+        if (totalDownloaded > maxBytes || toRead > maxBytes - totalDownloaded) {
             throw NetworkError("服务响应体积超出限制。");
         }
-        size_t prev = response.body.size();
-        response.body.resize(prev + toRead);
         DWORD downloaded = 0;
         {
             auto op = state->BeginOp();
-            if (!WinHttpReadData(op.Get(), response.body.data() + prev, toRead, &downloaded)) {
+            if (!WinHttpReadData(op.Get(), chunkBuf.data(), toRead, &downloaded)) {
                 DWORD err = GetLastError();
                 token.ThrowIfCancelled();
                 if (err == ERROR_WINHTTP_TIMEOUT) throw TimeoutError();
                 throw NetworkError("下载网络数据块失败。");
             }
         }
-        response.body.resize(prev + downloaded);
         if (downloaded == 0) break;
+        if (onChunk) {
+            onChunk(chunkBuf.data(), downloaded);
+        }
+        totalDownloaded += downloaded;
 
         if (onProgress) {
             uint64_t now = GetTickCount64();
             if (now - lastProgressTick >= 50) {
                 lastProgressTick = now;
-                onProgress(response.body.size(), contentLength);
+                onProgress(totalDownloaded, contentLength);
             }
         }
     }
 
     if (onProgress) {
-        onProgress(response.body.size(), contentLength > 0 ? contentLength : response.body.size());
+        onProgress(totalDownloaded, contentLength > 0 ? contentLength : totalDownloaded);
     }
 
     cancelReg.Unregister();
     state->CancelAndClose();
     return response;
+}
+
+} // namespace
+
+HttpResponse HttpClient::Download(const HttpRequest& req,
+                                  size_t maxBytes,
+                                  HttpProgressCallback onProgress,
+                                  const CancellationToken& token) const {
+    std::vector<uint8_t> buffer;
+    HttpResponse resp = ExecuteWinHttpRequest(
+        static_cast<HINTERNET>(session_),
+        req,
+        static_cast<uint64_t>(maxBytes),
+        true,
+        [&](uint64_t contentLength) {
+            if (contentLength > 0 && contentLength <= maxBytes) {
+                buffer.reserve(static_cast<size_t>(contentLength));
+            }
+        },
+        [&](const uint8_t* data, size_t len) {
+            buffer.insert(buffer.end(), data, data + len);
+        },
+        onProgress,
+        token);
+    resp.body = std::move(buffer);
+    return resp;
+}
+
+HttpResponse HttpClient::DownloadToFile(const HttpRequest& req,
+                                        const std::filesystem::path& destPath,
+                                        uint64_t maxBytes,
+                                        HttpProgressCallback onProgress,
+                                        const CancellationToken& token) const {
+    std::error_code ec;
+    if (destPath.has_parent_path()) {
+        std::filesystem::create_directories(destPath.parent_path(), ec);
+    }
+
+    UniqueHandle file;
+    bool succeeded = false;
+    struct FileGuard {
+        UniqueHandle& h;
+        const std::filesystem::path& p;
+        bool& ok;
+        ~FileGuard() {
+            if (h) h.Reset();
+            if (!ok) DeleteFileW(p.c_str());
+        }
+    } guard{file, destPath, succeeded};
+
+    HttpResponse resp = ExecuteWinHttpRequest(
+        static_cast<HINTERNET>(session_),
+        req,
+        maxBytes,
+        false,
+        [&](uint64_t) {
+            file.Reset(CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (!file) {
+                throw AppError("无法创建下载临时文件。");
+            }
+        },
+        [&](const uint8_t* data, size_t len) {
+            if (!file) return;
+            size_t offset = 0;
+            while (offset < len) {
+                DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 1 << 20));
+                DWORD written = 0;
+                if (!WriteFile(file.Get(), data + offset, chunk, &written, nullptr) || written != chunk) {
+                    throw AppError("写入下载临时文件失败。");
+                }
+                offset += written;
+            }
+        },
+        onProgress,
+        token);
+
+    if (!resp.IsSuccess()) {
+        return resp;
+    }
+    if (file) {
+        FlushFileBuffers(file.Get());
+        file.Reset();
+    }
+    succeeded = true;
+    return resp;
 }
 
 } // namespace luqri

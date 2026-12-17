@@ -25,7 +25,7 @@ VersionInfoVersion={#Version}.0
 VersionInfoProductName=Luqri
 VersionInfoDescription=Luqri Setup
 WizardStyle=modern
-OutputBaseFilename=Luqri-Setup-{#Version}-Windows-{#Architecture}
+OutputBaseFilename=Luqri-Setup-Windows-{#Architecture}
 Compression=lzma2/ultra64
 SolidCompression=yes
 

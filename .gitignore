@@ -6,5 +6,5 @@ xcuserdata/
 *.xcuserstate
 /Windows/build/
 /Windows/.build/*
-!/Windows/.build/Luqri-*-Windows-*.exe
-!/Windows/.build/Luqri-Setup-*-Windows-*.exe
+!/Windows/.build/Luqri-Windows-*.exe
+!/Windows/.build/Luqri-Setup-Windows-*.exe

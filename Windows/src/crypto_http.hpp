@@ -20,6 +20,7 @@ std::array<uint8_t, 32> Sha256(std::span<const uint8_t> data);
 std::array<uint8_t, 32> Sha256(std::string_view text);
 std::string Sha256HexLower(std::span<const uint8_t> data);
 std::string Sha256HexLower(std::string_view text);
+std::string Sha256FileHexLower(const std::filesystem::path& path, const CancellationToken& token = {});
 
 std::array<uint8_t, 32> HmacSha256(std::span<const uint8_t> key, std::span<const uint8_t> data);
 std::array<uint8_t, 32> HmacSha256(std::string_view key, std::string_view data);
@@ -44,6 +45,8 @@ enum class AppEdition : int {
 // Executable & user data directory paths (Portable vs Installed edition detection; unified %LOCALAPPDATA%\Luqri storage)
 std::filesystem::path ExecutablePath();
 std::filesystem::path ExecutableDirectory();
+std::wstring QueryProcessImagePath(HANDLE process);
+bool StatFileSignature(const std::wstring& path, uint64_t& outWriteTime, uint64_t& outSize) noexcept;
 std::filesystem::path LocalAppDataLuqriDirectory();
 AppEdition DetectAppEdition() noexcept;
 [[nodiscard]] inline bool IsPortableEdition() noexcept {
@@ -64,6 +67,7 @@ struct HttpRequest {
     std::vector<std::pair<std::string, std::string>> headers;
     std::vector<uint8_t> body;
     int timeoutMs = 20000;
+    bool disallowInsecureRedirects = false;
 
     void SetJsonBody(std::string_view json) {
         body.assign(reinterpret_cast<const uint8_t*>(json.data()),
@@ -77,6 +81,8 @@ struct HttpRequest {
 
 struct HttpResponse {
     int statusCode = 0;
+    uint64_t contentLength = 0;
+    std::string finalUrl;
     std::vector<uint8_t> body;
 
     [[nodiscard]] bool IsSuccess() const noexcept {
@@ -102,6 +108,11 @@ public:
                                         size_t maxBytes = 128 * 1024 * 1024,
                                         HttpProgressCallback onProgress = nullptr,
                                         const CancellationToken& token = {}) const;
+    [[nodiscard]] HttpResponse DownloadToFile(const HttpRequest& req,
+                                              const std::filesystem::path& destPath,
+                                              uint64_t maxBytes,
+                                              HttpProgressCallback onProgress = nullptr,
+                                              const CancellationToken& token = {}) const;
 
 private:
     void* session_ = nullptr; // HINTERNET

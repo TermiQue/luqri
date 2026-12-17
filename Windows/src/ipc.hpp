@@ -26,7 +26,8 @@ enum class WindowAction : int {
     CheckUpdate = 15,
     ApplyUpdate = 16,
     PreferencesUpdated = 17,
-    Prewarm = 18
+    Prewarm = 18,
+    CancelUpdate = 19
 };
 
 struct WindowMessage {

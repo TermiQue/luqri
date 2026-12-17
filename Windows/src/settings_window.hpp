@@ -73,6 +73,7 @@ private:
         LightweightToggle,
         CheckUpdateBtn,
         ApplyUpdateBtn,
+        CancelUpdateBtn,
         AutoCheckUpdateToggle
     };
 
