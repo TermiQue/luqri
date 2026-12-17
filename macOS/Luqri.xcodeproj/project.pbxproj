@@ -30,6 +30,8 @@
 		1A2B3C4D00000000000000DD /* OnlineTranslators.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D000000000000007B /* OnlineTranslators.swift */; };
 		1A2B3C4D00000000000000DE /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D000000000000007C /* UpdateChecker.swift */; };
 		1A2B3C4D00000000000000E0 /* LuqriBrandIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D000000000000007E /* LuqriBrandIcon.png */; };
+		1A2B3C4D00000000000000E1 /* ImageTranslator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D000000000000007F /* ImageTranslator.swift */; };
+		1A2B3C4D00000000000000E2 /* ImageTranslationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000080 /* ImageTranslationView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -60,6 +62,8 @@
 		1A2B3C4D000000000000007B /* OnlineTranslators.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnlineTranslators.swift; sourceTree = "<group>"; };
 		1A2B3C4D000000000000007C /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
 		1A2B3C4D000000000000007E /* LuqriBrandIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = LuqriBrandIcon.png; sourceTree = "<group>"; };
+		1A2B3C4D000000000000007F /* ImageTranslator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageTranslator.swift; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000080 /* ImageTranslationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageTranslationView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -100,6 +104,8 @@
 				1A2B3C4D000000000000007A /* Suppliers.swift */,
 				1A2B3C4D000000000000007B /* OnlineTranslators.swift */,
 				1A2B3C4D000000000000007C /* UpdateChecker.swift */,
+				1A2B3C4D000000000000007F /* ImageTranslator.swift */,
+				1A2B3C4D0000000000000080 /* ImageTranslationView.swift */,
 				1A2B3C4D000000000000006A /* Icons */,
 				1A2B3C4D000000000000006B /* Lucide-LICENSE.txt */,
 				1A2B3C4D000000000000006C /* Info.plist */,
@@ -189,6 +195,8 @@
 				1A2B3C4D00000000000000DC /* Suppliers.swift in Sources */,
 				1A2B3C4D00000000000000DD /* OnlineTranslators.swift in Sources */,
 				1A2B3C4D00000000000000DE /* UpdateChecker.swift in Sources */,
+				1A2B3C4D00000000000000E1 /* ImageTranslator.swift in Sources */,
+				1A2B3C4D00000000000000E2 /* ImageTranslationView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

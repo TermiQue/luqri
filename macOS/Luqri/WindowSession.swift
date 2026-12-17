@@ -3,11 +3,17 @@ import Foundation
 enum WindowOperation: Codable {
     case translate(text: String, supplier: SupplierConfig, source: Language?, target: Language)
     case recognize(UUID, source: Language?)
+    case recognizeLines(provider: OCRProvider, imagePNG: Data, source: Language?)
+    case translateImage(account: CloudAccount, jpegData: Data, source: Language?, target: Language)
     case usage(CloudMeter, forceRefresh: Bool)
+    case checkCapabilities(CloudAccount)
 }
 
 struct WindowResult: Codable {
     var text: String? = nil
+    var ocrLines: [ImageOCRLine]? = nil
+    var imageData: Data? = nil
+    var capabilities: ProviderCapabilities? = nil
     var used: Decimal? = nil
     var note: String? = nil
     var error: String? = nil
@@ -16,9 +22,13 @@ struct WindowResult: Codable {
 enum WindowMessage: Codable {
     case showSettings(UUID, section: String?)
     case showTranslation(UUID, input: String?, screenshot: UUID?)
+    case showImageTranslation(UUID, imagePNG: Data, anchorX: Double, anchorY: Double)
     case opened(UUID)
     case requestFocus
     case closeTranslation
+    case closeImageTranslation
+    case prepareForCapture
+    case finishCapture
     case discardScreenshot(UUID)
     case closing
     case quit
@@ -29,6 +39,7 @@ enum WindowMessage: Codable {
     case requestPermission(AppPermission)
     case credentialsChanged(CloudAccount)
     case ocrChanged(OCRProvider)
+    case imagePreferencesChanged(ImageTranslatePreferences)
     case updateStatus(UpdateStatus)
     case checkForUpdates
     case startUpdateDownload

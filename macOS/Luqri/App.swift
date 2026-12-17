@@ -63,12 +63,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private lazy var updateState = UpdateState()
     private lazy var settingsNavigation = SettingsNavigation()
     private lazy var selectedOCR = OCRProvider.selected()
+    private lazy var imageSettings = ImageTranslateSettings()
     private var frontendProcess: WindowProcess?
     private var frontendRequests: [UUID: CheckedContinuation<WindowResult, any Error>] = [:]
     private var coreRequests: [UUID: Task<Void, Never>] = [:]
     private var pendingOCR: (id: UUID, provider: OCRProvider, screenshot: Screenshot)?
     private var frontendExiting = false
-    private var frontendIsIdle: Bool { translationWindow == nil && settingsWindow == nil }
+    private var frontendIsIdle: Bool {
+        translationWindow == nil && imageTranslationWindow == nil && settingsWindow == nil
+    }
     private var statusItem: NSStatusItem?
     private var updateMenuItem: NSMenuItem?
     private var updateStatus = UpdateStatus()
@@ -84,6 +87,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var translationResize: Task<Void, Never>?
     private var pendingTranslationSize: CGSize?
     private var translationHasTakenFocus = false
+    private var imageTranslationPanel: ImageTranslationPanel?
+    private var imageTranslationWindow: (panel: ImageTranslationPanel, hosting: NSHostingController<ImageTranslationView>)?
+    private lazy var imageTranslationState = ImageTranslationState()
+    private var imageTranslationHasTakenFocus = false
+    private var imageTranslationTask: Task<Void, Never>?
+    private var lastImageAnchor: CGPoint?
+    private var temporarilyHiddenPanels: [NSPanel] = []
     private var settingsWindow: NSWindow?
     private weak var settingsAwaitingFocus: NSWindow?
     private var settingsRaiseTask: Task<Void, Never>?
@@ -205,6 +215,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 UserDefaults.standard.set(OCRProvider.appleVision.rawValue, forKey: OCRProvider.preferenceKey)
             }
         case .ocrChanged(let provider): selectedOCR = provider
+        case .imagePreferencesChanged: break
         case .checkForUpdates: checkForUpdates()
         case .startUpdateDownload: startUpdateDownload()
         case .cancelUpdateDownload: cancelUpdateDownload()
@@ -249,9 +260,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self.pendingOCR = nil
             let text = try await pendingOCR.provider.recognize(pendingOCR.screenshot.takeImage(), source: source)
             return WindowResult(text: text)
+        case .recognizeLines(let provider, let imagePNG, let source):
+            let cgImage = try CloudOCRImage.decodeCGImage(from: imagePNG)
+            let lines = try await provider.recognizeLines(cgImage, source: source)
+            return WindowResult(ocrLines: lines)
+        case .translateImage(let account, let jpegData, let source, let target):
+            let data: Data = switch account {
+            case .aliyun: try await Aliyun.translateImage(jpegData: jpegData, source: source, target: target)
+            case .volcengine: try await Volcengine.translateImage(jpegData: jpegData, source: source, target: target)
+            }
+            return WindowResult(imageData: data)
         case .usage(let meter, let forceRefresh):
             let usage = try await meter.read(meter.account.load(), forceRefresh: forceRefresh)
             return WindowResult(used: usage.used, note: usage.note)
+        case .checkCapabilities(let account):
+            let caps: ProviderCapabilities = switch account {
+            case .aliyun: try await Aliyun.checkCapabilities()
+            case .volcengine: try await Volcengine.checkCapabilities()
+            }
+            return WindowResult(capabilities: caps)
         }
     }
 
@@ -273,7 +300,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 showTranslation(input)
             }
             frontendChannel?.send(.opened(id))
+        case .showImageTranslation(let id, let imagePNG, let anchorX, let anchorY):
+            restoreTemporarilyHiddenPanels()
+            showImageTranslation(imagePNG: imagePNG, anchor: CGPoint(x: anchorX, y: anchorY))
+            frontendChannel?.send(.opened(id))
         case .closeTranslation: closeTranslation()
+        case .closeImageTranslation: closeImageTranslation()
+        case .prepareForCapture: prepareFrontendForCapture()
+        case .finishCapture: restoreTemporarilyHiddenPanels()
         case .quit: exitFrontend()
         case .shortcuts(let snapshot): shortcuts?.update(from: snapshot)
         case .permissions(let granted, let loginItem):
@@ -647,11 +681,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             panel.makeKeyAndOrderFront(nil)
             if panel.isKeyWindow { translationHasTakenFocus = true }
         }
+        if let panel = imageTranslationPanel, !imageTranslationHasTakenFocus {
+            panel.makeKeyAndOrderFront(nil)
+            if panel.isKeyWindow { imageTranslationHasTakenFocus = true }
+        }
     }
 
     func applicationDidResignActive(_ notification: Notification) {
         shortcuts?.cancelRecording()
         dismissUnpinnedTranslation()
+        dismissUnpinnedImageTranslation()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -662,13 +701,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return false
         }
         if translationPanel != nil, !translationHasTakenFocus { return false }
+        if imageTranslationPanel != nil, !imageTranslationHasTakenFocus { return false }
         guard let window = settingsWindow else { return true }
         focusSettings(window)
         return false
     }
 
     private enum StatusMenuIcon {
-        case appIcon
         case lucide(String)
     }
 
@@ -681,8 +720,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.autoenablesItems = false
         menu.delegate = self
         for command in Command.allCases {
-            let icon: StatusMenuIcon = command == .recognize ? .lucide("scan-text") : .appIcon
-            addItem(command.title, icon: icon, action: #selector(runCommand(_:)), to: menu) { entry in
+            let iconName: String = switch command {
+            case .translate: "languages"
+            case .recognize: "scan-text"
+            case .screenshotTranslate: "scan-search"
+            case .imageTranslate: "image"
+            }
+            addItem(command.title, icon: .lucide(iconName), action: #selector(runCommand(_:)), to: menu) { entry in
                 entry.tag = Int(command.rawValue)
             }
         }
@@ -695,18 +739,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        var cachedAppIcon: NSImage?
         for item in menu.items {
             guard let icon = item.representedObject as? StatusMenuIcon else { continue }
             switch icon {
-            case .appIcon:
-                if cachedAppIcon == nil {
-                    cachedAppIcon = LuqriApp.loadAppIcon(size: NSSize(width: 16, height: 16))
-                        ?? LucideIcon.menuImage("languages", size: 15)
-                }
-                item.image = cachedAppIcon
             case .lucide(let name):
-                item.image = LucideIcon.menuImage(name, size: 15)
+                item.image = LucideIcon.menuImage(name, size: 16)
             }
             item.representedObject = nil
         }
@@ -865,12 +902,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func canClose(_ window: NSWindow?) -> Bool {
         guard let window, window.attachedSheet == nil else { return false }
-        return window === settingsWindow || window === translationPanel || permissionPrompt?.containsWindow(window) == true
+        return window === settingsWindow
+            || window === translationPanel
+            || window === imageTranslationPanel
+            || permissionPrompt?.containsWindow(window) == true
     }
 
     private func closeWindow(_ window: NSWindow?) {
         guard let window else { return }
         if window === translationPanel { closeTranslation() }
+        else if window === imageTranslationPanel { closeImageTranslation() }
         else if window === settingsWindow { window.performClose(nil) }
         else if permissionPrompt?.containsWindow(window) == true { permissionPrompt?.dismiss() }
     }
@@ -925,6 +966,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.pendingOCR = (id, provider, screenshot)
                 self.openFrontend(.showTranslation(id, input: nil, screenshot: id), id: id)
             }
+        case .imageTranslate:
+            captureForImageTranslation()
         }
     }
 
@@ -979,12 +1022,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         closePermissionPrompt()
         let previousApp = keepsFocus ? NSWorkspace.shared.frontmostApplication : nil
-        frontendProcess?.channel.send(.closeTranslation)
+        frontendProcess?.channel.send(.prepareForCapture)
         let provider = selectedOCR
         work = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             var anchor = NSEvent.mouseLocation
-            defer { if !Task.isCancelled { self.work = nil } }
+            defer {
+                self.frontendProcess?.channel.send(.finishCapture)
+                if !Task.isCancelled { self.work = nil }
+            }
             do {
                 guard let screenshot = try await self.screenshotCapture.capture(
                     keepsFocus: keepsFocus, maximumPixelDimension: provider.maximumCaptureDimension,
@@ -1001,6 +1047,63 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 guard !Task.isCancelled else { return }
                 ScreenshotCapture.restoreFocus(to: previousApp)
                 let message = (error as? LocalizedError)?.errorDescription ?? "截图或识别失败，请重新框选。"
+                self.showOCRError(message, at: anchor)
+            }
+        }
+    }
+
+    private func captureForImageTranslation() {
+        guard AppPermission.screenRecording.isGranted else {
+            showPermissionPrompt(.screenRecording)
+            return
+        }
+        closePermissionPrompt()
+        let previousApp = NSWorkspace.shared.frontmostApplication
+        frontendProcess?.channel.send(.prepareForCapture)
+
+        let imgPrefs = ImageTranslatePreferences.load()
+        let loadedSuppliers = SupplierStore.load().suppliers
+        let availableOCR: [OCRProvider] = loadedSuppliers.compactMap { supplier in
+            guard supplier.isOCREnabled, let ocr = supplier.ocrProvider,
+                  supplier.isConfigured(hasCredential: supplier.hasStoredCredential()) else { return nil }
+            return ocr
+        }
+        let stitchOCR = imgPrefs.activeStitchOCRProvider(available: availableOCR, fallback: selectedOCR)
+        let maxDim: Int? = (imgPrefs.mode == .stitched && stitchOCR == .appleVision)
+            ? nil : CloudOCRImage.maximumDimension
+
+        work = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            var anchor = NSEvent.mouseLocation
+            defer {
+                self.frontendProcess?.channel.send(.finishCapture)
+                if !Task.isCancelled { self.work = nil }
+            }
+            do {
+                guard let screenshot = try await self.screenshotCapture.capture(
+                    keepsFocus: true, maximumPixelDimension: maxDim,
+                    excluding: self.frontendProcess?.process.processIdentifier
+                ) else { return }
+                try Task.checkCancellation()
+                anchor = screenshot.anchor
+                let cgImage = screenshot.takeImage()
+                let pngData = try await Task.detached(priority: .userInitiated) {
+                    try CloudOCRImage.encodePNG(cgImage)
+                }.value
+                try Task.checkCancellation()
+                let id = UUID()
+                self.openFrontend(
+                    .showImageTranslation(id, imagePNG: pngData, anchorX: Double(anchor.x), anchorY: Double(anchor.y)),
+                    id: id
+                )
+            } catch ScreenshotCapture.Failure.permissionDenied {
+                if !Task.isCancelled { self.showPermissionPrompt(.screenRecording) }
+            } catch is CancellationError {
+                if !Task.isCancelled { ScreenshotCapture.restoreFocus(to: previousApp) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                ScreenshotCapture.restoreFocus(to: previousApp)
+                let message = (error as? LocalizedError)?.errorDescription ?? "无法截取选区，请重新框选。"
                 self.showOCRError(message, at: anchor)
             }
         }
@@ -1178,9 +1281,348 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func updateLightweightMode(_ enabled: Bool) {
-        guard enabled, translationPanel == nil else { return }
-        discardTranslationWindow()
+        guard enabled else { return }
+        if translationPanel == nil { discardTranslationWindow() }
+        if imageTranslationPanel == nil { discardImageTranslationWindow() }
         exitFrontendIfIdle()
+    }
+
+    private func prepareFrontendForCapture() {
+        if let panel = translationPanel {
+            if translationPresentation.pinned {
+                panel.alphaValue = 0
+                if !temporarilyHiddenPanels.contains(where: { $0 === panel }) {
+                    temporarilyHiddenPanels.append(panel)
+                }
+            } else {
+                closeTranslation(checkForExit: false)
+            }
+        }
+        if let panel = imageTranslationPanel {
+            if imageTranslationState.pinned {
+                panel.alphaValue = 0
+                if !temporarilyHiddenPanels.contains(where: { $0 === panel }) {
+                    temporarilyHiddenPanels.append(panel)
+                }
+            } else {
+                closeImageTranslation(checkForExit: false)
+            }
+        }
+    }
+
+    private func restoreTemporarilyHiddenPanels() {
+        for panel in temporarilyHiddenPanels {
+            panel.alphaValue = 1
+        }
+        temporarilyHiddenPanels.removeAll()
+    }
+
+    private func showImageTranslation(imagePNG: Data, anchor: CGPoint) {
+        guard let cgImage = try? CloudOCRImage.decodeCGImage(from: imagePNG) else { return }
+        if let window = settingsAwaitingFocus { finishSettingsRaise(window) }
+
+        imageTranslationTask?.cancel()
+        imageTranslationTask = nil
+        imageSettings.reload()
+        model.refreshCredentials()
+
+        let window = imageTranslationWindow ?? makeImageTranslationWindow()
+        imageTranslationWindow = window
+        let panel = window.panel
+        let sequence = imageTranslationState.begin(source: cgImage, showOriginal: imageSettings.showOriginal)
+        lastImageAnchor = anchor
+
+        panel.level = .floating
+        panel.alphaValue = 1
+        panel.centerAndResize(
+            source: cgImage,
+            translated: nil,
+            showOriginal: imageTranslationState.showOriginal,
+            anchor: anchor
+        )
+        imageTranslationPanel = panel
+        imageTranslationHasTakenFocus = false
+        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
+
+        startImageTranslationJob(source: cgImage, sourcePNG: imagePNG, sequence: sequence)
+    }
+
+    private func makeImageTranslationWindow() -> (panel: ImageTranslationPanel, hosting: NSHostingController<ImageTranslationView>) {
+        let panel = ImageTranslationPanel(
+            contentRect: CGRect(x: 0, y: 0, width: 480, height: 360),
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.hidesOnDeactivate = false
+        panel.isMovable = true
+        panel.minSize = ImageTranslationPanel.minimumSize
+        panel.delegate = self
+        panel.title = "Luqri 图片翻译"
+        panel.onEscape = { [weak self] in self?.closeImageTranslation() }
+        panel.onCopyResult = { [weak self] in self?.copyImageTranslationResult() }
+        panel.onCopySource = { [weak self] in self?.copyImageTranslationSource() }
+        panel.onToggleOriginal = { [weak self] in self?.toggleImageTranslationOriginal() }
+        panel.canCopyResult = { [weak self] in self?.imageTranslationState.canCopyResult ?? false }
+        panel.canCopySource = { [weak self] in self?.imageTranslationState.canCopySource ?? false }
+        panel.isShowingOriginal = { [weak self] in self?.imageTranslationState.showOriginal ?? false }
+
+        let view = ImageTranslationView(
+            state: imageTranslationState,
+            onToggleOriginal: { [weak self] in self?.toggleImageTranslationOriginal() },
+            onCopyResult: { [weak self] in self?.copyImageTranslationResult() },
+            onTogglePin: { [weak self] in self?.toggleImageTranslationPin() },
+            onOpenSettings: { [weak self] in
+                guard let self else { return }
+                if !self.imageTranslationState.pinned {
+                    self.closeImageTranslation(checkForExit: false)
+                }
+                self.openSettings(section: .imageTranslation)
+            },
+            onClose: { [weak self] in self?.closeImageTranslation() },
+            onRetry: { [weak self] in self?.retryImageTranslation() }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = []
+        panel.contentViewController = hosting
+        return (panel, hosting)
+    }
+
+    private func toggleImageTranslationOriginal() {
+        let next = !imageTranslationState.showOriginal
+        imageTranslationState.showOriginal = next
+        imageSettings.showOriginal = next
+        imageSettings.save()
+        frontendChannel?.send(.imagePreferencesChanged(imageSettings.preferences))
+        imageTranslationPanel?.centerAndResize(
+            source: imageTranslationState.sourceImage,
+            translated: imageTranslationState.translatedImage,
+            showOriginal: next,
+            anchor: nil
+        )
+    }
+
+    private func toggleImageTranslationPin() {
+        imageTranslationState.pinned.toggle()
+        imageTranslationPanel?.level = imageTranslationState.pinned ? .floating : .normal
+    }
+
+    private func copyImageTranslationResult() {
+        guard imageTranslationState.canCopyResult, let img = imageTranslationState.translatedImage else { return }
+        if Clipboard.writeImage(img) {
+            imageTranslationState.flashCopied()
+        }
+    }
+
+    private func copyImageTranslationSource() {
+        guard let img = imageTranslationState.sourceImage else { return }
+        Clipboard.writeImage(img)
+    }
+
+    private func retryImageTranslation() {
+        guard let source = imageTranslationState.sourceImage else { return }
+        imageSettings.reload()
+        model.refreshCredentials()
+        let seq = imageTranslationState.begin(source: source, showOriginal: imageSettings.showOriginal)
+        imageTranslationPanel?.centerAndResize(
+            source: source,
+            translated: nil,
+            showOriginal: imageTranslationState.showOriginal,
+            anchor: lastImageAnchor
+        )
+        startImageTranslationJob(source: source, sourcePNG: nil, sequence: seq)
+    }
+
+    private func startImageTranslationJob(source: CGImage, sourcePNG: Data?, sequence: Int) {
+        imageTranslationTask?.cancel()
+        imageTranslationTask = nil
+
+        let prefs = imageSettings.preferences
+        let sourceLang = model.source
+        let targetLang = model.target
+
+        if prefs.mode == .native {
+            guard let activeAccount = prefs.activeNativeProvider(available: model.availableImageTranslateAccounts) else {
+                imageTranslationState.fail("请先在设置「供应商」中配置并开通阿里云或火山引擎的图片翻译服务。", sequence: sequence)
+                return
+            }
+            let destination = targetLang ?? (sourceLang?.isChinese == true ? .english : .simplifiedChinese)
+            imageTranslationTask = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                do {
+                    let jpeg = try await Task.detached(priority: .userInitiated) {
+                        try CloudOCRImage.encodeJpegNoPad(source)
+                    }.value
+                    try Task.checkCancellation()
+                    let reply = try await self.request(.translateImage(
+                        account: activeAccount, jpegData: jpeg, source: sourceLang, target: destination
+                    ))
+                    try Task.checkCancellation()
+                    guard let data = reply.imageData, !data.isEmpty else {
+                        throw CloudFailure("未返回翻译后的图片。")
+                    }
+                    let decoded = try await Task.detached(priority: .userInitiated) {
+                        try CloudOCRImage.decodeCGImage(from: data)
+                    }.value
+                    try Task.checkCancellation()
+                    self.imageTranslationState.complete(image: decoded, sequence: sequence)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.imageTranslationState.fail(TranslationModel.message(for: error), sequence: sequence)
+                }
+            }
+            return
+        }
+
+        // Stitched mode: selected OCR (with bounds) -> selected translation -> Coons-patch inpaint & redraw
+        let fallbackOCR = OCRProvider.selected()
+        let ocrProvider = prefs.activeStitchOCRProvider(available: model.availableOCRProviders, fallback: fallbackOCR)
+        guard let transSupplier = prefs.activeStitchTranslationSupplier(
+            configured: model.configuredTranslationSuppliers,
+            enabled: model.enabledSuppliers
+        ) else {
+            imageTranslationState.fail("请先在设置「供应商」中配置可用的翻译服务。", sequence: sequence)
+            return
+        }
+
+        imageTranslationTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            do {
+                // 1. OCR with bounding boxes
+                self.imageTranslationState.updateStatus("正在识别文字", sequence: sequence)
+                let lines: [ImageOCRLine]
+                if ocrProvider == .appleVision {
+                    lines = try await ScreenOCR.recognizeLines(source, source: sourceLang)
+                } else {
+                    let png: Data
+                    if let sourcePNG {
+                        png = sourcePNG
+                    } else {
+                        png = try await Task.detached(priority: .userInitiated) {
+                            try CloudOCRImage.encodePNG(source)
+                        }.value
+                    }
+                    try Task.checkCancellation()
+                    let reply = try await self.request(.recognizeLines(
+                        provider: ocrProvider, imagePNG: png, source: sourceLang
+                    ))
+                    lines = reply.ocrLines ?? []
+                }
+                try Task.checkCancellation()
+
+                let rawSource = try await Task.detached(priority: .userInitiated) {
+                    try RawRGBAImage(cgImage: source)
+                }.value
+                var blocks = await Task.detached(priority: .userInitiated) {
+                    ImageTranslator.groupOcrLines(lines, source: rawSource)
+                }.value
+                guard !blocks.isEmpty else { throw OCRFailure.noText }
+                try Task.checkCancellation()
+
+                // 2. Translate grouped text blocks
+                self.imageTranslationState.updateStatus("正在翻译文字", sequence: sequence)
+                let destination: Language
+                if let targetLang {
+                    destination = targetLang
+                } else if let sourceLang {
+                    destination = sourceLang.isChinese ? .english : .simplifiedChinese
+                } else {
+                    let combined = blocks.map(\.sourceText).joined(separator: "\n")
+                    destination = await TranslationModel.automaticTarget(for: combined)
+                }
+                try Task.checkCancellation()
+
+                if transSupplier.kind == .apple {
+                    if sourceLang == destination {
+                        throw CloudFailure("原文和译文语言相同，请选择其他语言。")
+                    }
+                    let translated = try await self.imageTranslationState.runAppleBatchTranslation(
+                        texts: blocks.map(\.sourceText),
+                        source: sourceLang,
+                        target: destination
+                    )
+                    for i in blocks.indices where i < translated.count {
+                        blocks[i].translatedText = translated[i]
+                    }
+                } else {
+                    func translateText(_ text: String) async throws -> String {
+                        try Task.checkCancellation()
+                        let reply = try await self.request(.translate(
+                            text: text, supplier: transSupplier, source: sourceLang, target: destination
+                        ))
+                        return (reply.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+
+                    if blocks.count == 1 {
+                        blocks[0].translatedText = try await translateText(blocks[0].sourceText)
+                    } else {
+                        let joined = ImageTranslator.joinForBatch(blocks)
+                        let batchResp = try await translateText(joined)
+                        if let split = ImageTranslator.splitBatchResult(batchResp, expectedCount: blocks.count) {
+                            for i in blocks.indices {
+                                blocks[i].translatedText = split[i]
+                            }
+                        } else {
+                            for i in blocks.indices {
+                                blocks[i].translatedText = try await translateText(blocks[i].sourceText)
+                            }
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+
+                // 3. Render translated image locally
+                self.imageTranslationState.updateStatus("正在合成图片", sequence: sequence)
+                let finalBlocks = blocks
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    try ImageTranslator.renderTranslatedImage(raw: rawSource, blocks: finalBlocks)
+                }.value
+                try Task.checkCancellation()
+                self.imageTranslationState.complete(image: rendered, sequence: sequence)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.imageTranslationState.fail(TranslationModel.message(for: error), sequence: sequence)
+            }
+        }
+    }
+
+    private func closeImageTranslation(checkForExit: Bool = true) {
+        imageTranslationTask?.cancel()
+        imageTranslationTask = nil
+        imageTranslationState.cancelAppleJob()
+        let panel = imageTranslationPanel
+        imageTranslationPanel = nil
+        imageTranslationHasTakenFocus = false
+        if let panel {
+            temporarilyHiddenPanels.removeAll { $0 === panel }
+            panel.orderOut(nil)
+            imageTranslationState.reset()
+            if UserDefaults.standard.bool(forKey: TranslationPresentation.lightweightModeKey) {
+                discardImageTranslationWindow()
+            }
+        }
+        if checkForExit { exitFrontendIfIdle() }
+    }
+
+    private func discardImageTranslationWindow() {
+        guard let panel = imageTranslationWindow?.panel else { return }
+        imageTranslationWindow = nil
+        panel.delegate = nil
+        panel.initialFirstResponder = nil
+        panel.close()
+        panel.contentViewController = nil
     }
 
     private func dismissUnpinnedTranslation() {
@@ -1188,14 +1630,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         closeTranslation()
     }
 
+    private func dismissUnpinnedImageTranslation() {
+        guard imageTranslationHasTakenFocus,
+              !imageTranslationState.pinned,
+              imageTranslationPanel?.attachedSheet == nil,
+              imageTranslationPanel?.isContextMenuOpen != true else { return }
+        closeImageTranslation()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === translationPanel { translationHasTakenFocus = true }
+        if window === imageTranslationPanel { imageTranslationHasTakenFocus = true }
         if NSApp.isActive { finishSettingsRaise(window) }
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === translationPanel { dismissUnpinnedTranslation() }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === translationPanel { dismissUnpinnedTranslation() }
+        else if window === imageTranslationPanel { dismissUnpinnedImageTranslation() }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if (notification.object as? NSWindow) === imageTranslationPanel {
+            imageTranslationPanel?.handleUserGeometryChange()
+        }
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === imageTranslationPanel {
+            imageTranslationPanel?.handleUserGeometryChange()
+        }
     }
 
     @objc private func showSettings() {
@@ -1220,10 +1685,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         } else {
             window = autoreleasepool {
                 let controller = NSHostingController(rootView: SettingsView(
-                    model: model, shortcuts: shortcuts,
+                    model: model,
+                    imageSettings: imageSettings,
+                    shortcuts: shortcuts,
                     updateState: updateState, navigation: settingsNavigation,
                     credentialsChanged: { frontendChannel.send(.credentialsChanged($0)) },
                     ocrChanged: { frontendChannel.send(.ocrChanged($0)) },
+                    imagePreferencesChanged: { [weak self] prefs in
+                        frontendChannel.send(.imagePreferencesChanged(prefs))
+                        guard let self, let panel = self.imageTranslationPanel,
+                              self.imageTranslationState.showOriginal != prefs.showOriginal else { return }
+                        self.imageTranslationState.showOriginal = prefs.showOriginal
+                        panel.centerAndResize(
+                            source: self.imageTranslationState.sourceImage,
+                            translated: self.imageTranslationState.translatedImage,
+                            showOriginal: prefs.showOriginal,
+                            anchor: nil
+                        )
+                    },
                     checkForUpdates: { frontendChannel.send(.checkForUpdates) },
                     startUpdateDownload: { frontendChannel.send(.startUpdateDownload) },
                     cancelUpdateDownload: { frontendChannel.send(.cancelUpdateDownload) },
@@ -1239,6 +1718,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                         let reply = try await self.request(.usage(meter, forceRefresh: forceRefresh))
                         guard let used = reply.used else { throw CloudFailure("云服务未返回用量。") }
                         return (used, reply.note)
+                    },
+                    checkCapabilities: { [weak self] account in
+                        guard let self else { throw CancellationError() }
+                        let reply = try await self.request(.checkCapabilities(account))
+                        guard let capabilities = reply.capabilities else { throw CloudFailure("未返回功能检测结果。") }
+                        return capabilities
                     }
                 ))
                 controller.sizingOptions = []
