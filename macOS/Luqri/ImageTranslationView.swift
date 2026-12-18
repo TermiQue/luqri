@@ -40,10 +40,6 @@ final class ImageTranslationState {
         return src.height > src.width
     }
 
-    var stacked: Bool {
-        showOriginal && !sideBySide
-    }
-
     var canCopyResult: Bool {
         phase == .ready && translatedImage != nil
     }

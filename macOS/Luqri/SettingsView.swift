@@ -194,9 +194,13 @@ struct SettingsView: View {
                 }
             }
             .onDisappear {
+                scrollLockTask?.cancel()
+                scrollLockTask = nil
                 for task in capabilityTasks.values { task.cancel() }
                 capabilityTasks.removeAll()
                 checkingAccounts.removeAll()
+                usage.cancelAll()
+                FloatingTooltipPresenter.shared.tearDown()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -1781,6 +1785,12 @@ private final class FloatingTooltipPresenter {
         panel?.contentView = nil
     }
 
+    func tearDown() {
+        hideNow()
+        panel?.close()
+        panel = nil
+    }
+
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
         let p = NSPanel(
@@ -2276,6 +2286,14 @@ private final class SettingsUsage {
                 entry.querying = false
                 entries[meter] = entry
             }
+        }
+    }
+
+    func cancelAll() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        for meter in entries.keys {
+            entries[meter]?.querying = false
         }
     }
 

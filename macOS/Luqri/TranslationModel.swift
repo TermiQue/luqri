@@ -465,7 +465,7 @@ final class TranslationModel {
         await executeAppleSession(for: job, session: session)
     }
 
-    func executeAppleSession(for job: TranslationJob, session: TranslationSession) async {
+    private func executeAppleSession(for job: TranslationJob, session: TranslationSession) async {
         guard appleJob?.id == job.id, !Task.isCancelled else { return }
         do {
             let translated = try await AppleTranslation.translateText(job.text, using: session)

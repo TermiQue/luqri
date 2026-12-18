@@ -35,13 +35,6 @@ enum ImageTranslateMode: String, CaseIterable, Identifiable, Codable, Sendable {
         case .native: "原生"
         }
     }
-
-    var subtitle: String {
-        switch self {
-        case .stitched: "本地 OCR 识别并重绘原图"
-        case .native: "云端直接返回译后图片"
-        }
-    }
 }
 
 struct ImageTranslatePreferences: Equatable, Codable, Sendable {
@@ -163,14 +156,6 @@ enum SupplierKind: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    var imageTranslationMeter: CloudMeter? {
-        switch self {
-        case .volcengine: .volcengineImageTranslation
-        case .aliyun: .aliyunImageTranslation
-        default: nil
-        }
-    }
-
     var ocrProvider: OCRProvider? {
         switch self {
         case .apple: .appleVision
@@ -285,7 +270,6 @@ struct SupplierConfig: Codable, Equatable, Hashable, Identifiable, Sendable {
     var supportsOCR: Bool { kind.supportsOCR }
     var supportsImageTranslation: Bool { kind.supportsImageTranslation }
     var translationMeter: CloudMeter? { kind.translationMeter }
-    var imageTranslationMeter: CloudMeter? { kind.imageTranslationMeter }
     var ocrProvider: OCRProvider? { kind.ocrProvider }
     var cloudAccount: CloudAccount? { kind.cloudAccount }
 

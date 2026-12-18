@@ -38,6 +38,7 @@ enum LuqriApp {
 
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
         let application = NSApplication.shared
         let frontend = CommandLine.arguments.dropFirst().first == WindowProcess.launchArgument
         let channel = frontend ? WindowChannel(input: .standardInput, output: .standardOutput) : nil
@@ -219,7 +220,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 UserDefaults.standard.set(OCRProvider.appleVision.rawValue, forKey: OCRProvider.preferenceKey)
             }
         case .ocrChanged(let provider): selectedOCR = provider
-        case .imagePreferencesChanged: break
         case .checkForUpdates: checkForUpdates()
         case .startUpdateDownload: startUpdateDownload()
         case .cancelUpdateDownload: cancelUpdateDownload()
@@ -308,8 +308,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             restoreTemporarilyHiddenPanels()
             showImageTranslation(imagePNG: imagePNG, anchor: CGPoint(x: anchorX, y: anchorY))
             frontendChannel?.send(.opened(id))
-        case .closeTranslation: closeTranslation()
-        case .closeImageTranslation: closeImageTranslation()
         case .prepareForCapture: prepareFrontendForCapture()
         case .finishCapture: restoreTemporarilyHiddenPanels()
         case .quit: exitFrontend()
@@ -1461,7 +1459,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         imageTranslationState.showOriginal = next
         imageSettings.showOriginal = next
         imageSettings.save()
-        frontendChannel?.send(.imagePreferencesChanged(imageSettings.preferences))
         imageTranslationPanel?.centerAndResize(
             source: imageTranslationState.sourceImage,
             translated: imageTranslationState.translatedImage,
@@ -1555,6 +1552,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return
         }
 
+        // Only retain sourcePNG when cloud OCR actually needs to forward it to Core.
+        let cloudOCRSourcePNG: Data? = (ocrProvider == .appleVision) ? nil : sourcePNG
         imageTranslationTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -1564,9 +1563,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 if ocrProvider == .appleVision {
                     lines = try await ScreenOCR.recognizeLines(source, source: sourceLang)
                 } else {
+                    var pendingPNG = cloudOCRSourcePNG
                     let png: Data
-                    if let sourcePNG {
-                        png = sourcePNG
+                    if let cached = pendingPNG {
+                        png = cached
+                        pendingPNG = nil
                     } else {
                         png = try await Task.detached(priority: .userInitiated) {
                             try CloudOCRImage.encodePNG(source)
@@ -1753,7 +1754,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     credentialsChanged: { frontendChannel.send(.credentialsChanged($0)) },
                     ocrChanged: { frontendChannel.send(.ocrChanged($0)) },
                     imagePreferencesChanged: { [weak self] prefs in
-                        frontendChannel.send(.imagePreferencesChanged(prefs))
                         guard let self, let panel = self.imageTranslationPanel,
                               self.imageTranslationState.showOriginal != prefs.showOriginal else { return }
                         self.imageTranslationState.showOriginal = prefs.showOriginal
