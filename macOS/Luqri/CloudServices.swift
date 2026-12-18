@@ -1,6 +1,7 @@
 import Foundation
+import os
 
-enum CloudAccount: String, CaseIterable, Identifiable, Codable {
+enum CloudAccount: String, CaseIterable, Identifiable, Codable, Sendable {
     case volcengine, aliyun
 
     var id: Self { self }
@@ -71,10 +72,12 @@ enum CloudHTTP {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
+        configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 60
+        configuration.timeoutIntervalForResource = 90
         return URLSession(configuration: configuration)
     }()
 
@@ -87,23 +90,130 @@ enum CloudHTTP {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
             throw CloudFailure("返回的图片链接无效。")
         }
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
-        let (bytes, response) = try await session.bytes(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if let expected = (response as? HTTPURLResponse)?.expectedContentLength, expected > Int64(maxBytes) {
-            throw CloudFailure("返回的图片体积超过限制。")
-        }
-        var data = Data()
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            if data.count >= maxBytes {
-                throw CloudFailure("返回的图片体积超过限制。")
+        let delegate = BoundedDownloadDelegate(maxBytes: maxBytes)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, continuation: continuation)
             }
-            data.append(byte)
+        } onCancel: {
+            delegate.cancel()
         }
-        return (data, status)
+    }
+
+    private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private struct State {
+            var data = Data()
+            var statusCode = 0
+            var exceededLimit = false
+            var cancelled = false
+            var task: URLSessionDataTask?
+            var continuation: CheckedContinuation<(Data, Int), any Error>?
+        }
+
+        private let maxBytes: Int
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, Int), any Error>) {
+            let shouldResume = state.withLock { s -> Bool in
+                if s.cancelled { return false }
+                s.task = task
+                s.continuation = continuation
+                return true
+            }
+            if shouldResume {
+                task.resume()
+            } else {
+                task.cancel()
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+
+        func cancel() {
+            let (task, continuation) = state.withLock { s -> (URLSessionDataTask?, CheckedContinuation<(Data, Int), any Error>?) in
+                s.cancelled = true
+                let t = s.task
+                let c = s.continuation
+                s.task = nil
+                s.continuation = nil
+                return (t, c)
+            }
+            task?.cancel()
+            continuation?.resume(throwing: CancellationError())
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let expected = response.expectedContentLength
+            let exceeded = state.withLock { s -> Bool in
+                s.statusCode = status
+                if expected > Int64(maxBytes) {
+                    s.exceededLimit = true
+                    return true
+                }
+                if expected > 0 && expected <= Int64(maxBytes) {
+                    s.data.reserveCapacity(Int(expected))
+                }
+                return false
+            }
+            completionHandler(exceeded ? .cancel : .allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel = state.withLock { s -> Bool in
+                guard !s.cancelled, !s.exceededLimit else { return true }
+                if s.data.count + data.count > maxBytes {
+                    s.exceededLimit = true
+                    s.data = Data()
+                    return true
+                }
+                s.data.append(data)
+                return false
+            }
+            if shouldCancel { dataTask.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            let (continuation, result) = state.withLock { s -> (CheckedContinuation<(Data, Int), any Error>?, Result<(Data, Int), any Error>) in
+                let c = s.continuation
+                s.continuation = nil
+                s.task = nil
+                if s.cancelled {
+                    s.data = Data()
+                    return (c, .failure(CancellationError()))
+                }
+                if s.exceededLimit {
+                    s.data = Data()
+                    return (c, .failure(CloudFailure("返回的图片体积超过限制。")))
+                }
+                if let error {
+                    s.data = Data()
+                    if (error as? URLError)?.code == .cancelled {
+                        return (c, .failure(CancellationError()))
+                    }
+                    return (c, .failure(error))
+                }
+                let body = s.data
+                s.data = Data()
+                return (c, .success((body, s.statusCode)))
+            }
+            continuation?.resume(with: result)
+        }
     }
 }
 

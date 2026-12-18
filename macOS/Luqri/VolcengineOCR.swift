@@ -179,13 +179,15 @@ enum VolcengineOCR {
         var cursor: String?
         var cursors = Set<String>()
         var ids = Set<String>()
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         while true {
             try Task.checkCancellation()
             let query = AuditQuery(StartTime: startTime, EndTime: endTime, NextToken: cursor)
-            let request = Volcengine.signedRequest(payload: try JSONEncoder().encode(query), credentials: credentials,
+            let request = Volcengine.signedRequest(payload: try encoder.encode(query), credentials: credentials,
                                                    date: .now, operation: .ocrAudit)
             let (data, status) = try await CloudHTTP.send(request)
-            let response = try? JSONDecoder().decode(AuditResponse.self, from: data)
+            let response = try? decoder.decode(AuditResponse.self, from: data)
             try Volcengine.validateResponse(status, metadata: response?.ResponseMetadata)
             guard let page = response?.Result, page.Trails != nil || (page.NextToken ?? "").isEmpty else {
                 throw CloudFailure("火山引擎返回的 OCR 审计结果格式异常。")
@@ -193,7 +195,7 @@ enum VolcengineOCR {
             for event in page.Trails ?? [] where event.EventName == "MultiLanguageOCR" && event.EventSource == "cv" {
                 if let error = event.ErrorCode, !error.isEmpty { continue }
                 if let encoded = event.EventDetail,
-                   let detail = try? JSONDecoder().decode(AuditDetail.self, from: Data(encoded.utf8)),
+                   let detail = try? decoder.decode(AuditDetail.self, from: Data(encoded.utf8)),
                    let error = detail.ErrorCode, !error.isEmpty { continue }
                 guard let id = event.RequestID, !id.isEmpty else {
                     throw CloudFailure("火山引擎 OCR 审计事件缺少请求编号。")

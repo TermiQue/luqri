@@ -247,39 +247,40 @@ enum Aliyun {
     static func checkCapabilities() async throws -> ProviderCapabilities {
         let credentials = try CloudAccount.aliyun.load()
         var caps = ProviderCapabilities(hasChecked: true, checkedAt: .now)
-        var authFailed = false
 
-        func probe(_ work: () async throws -> Void) async throws -> CapabilityCheckItem {
+        @Sendable
+        func probe(_ work: @Sendable () async throws -> Void) async throws -> (item: CapabilityCheckItem, authFailed: Bool) {
             var item = CapabilityCheckItem()
             do {
                 try await work()
                 item.service = .enabled
+                return (item, false)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if CloudCapabilityClassifier.isNetworkError(error) {
                     item.service = .unknown
                     item.detail = error.localizedDescription
-                } else {
-                    let msg = error.localizedDescription
-                    if CloudCapabilityClassifier.isAuthFailure(msg) {
-                        authFailed = true
-                        item.service = .disabled
-                        item.detail = "访问密钥无效或签名不匹配"
-                    } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
-                        item.service = .disabled
-                        item.detail = msg
-                    } else {
-                        // Parameter validation errors confirm the API is authorized & enabled.
-                        item.service = .enabled
-                    }
+                    return (item, false)
                 }
+                let msg = error.localizedDescription
+                if CloudCapabilityClassifier.isAuthFailure(msg) {
+                    item.service = .disabled
+                    item.detail = "访问密钥无效或签名不匹配"
+                    return (item, true)
+                } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
+                    item.service = .disabled
+                    item.detail = msg
+                } else {
+                    // Parameter validation errors confirm the API is authorized & enabled.
+                    item.service = .enabled
+                }
+                return (item, false)
             }
-            return item
         }
 
-        // 1. Probe Text Translation (empty SourceText, 0 chars)
-        caps.textTranslate = try await probe {
+        // 1. Probe Text Translation first to short-circuit invalid credentials before extra probes.
+        let textProbe = try await probe {
             let body = Data(parameters([
                 "FormatType": "text", "Scene": "general",
                 "SourceLanguage": "zh", "TargetLanguage": "en", "SourceText": ""
@@ -288,8 +289,9 @@ enum Aliyun {
                                       credentials: credentials, timeout: 15)
             let _: Translation = try decode(data, requiresCode: true)
         }
+        caps.textTranslate = textProbe.item
 
-        if authFailed {
+        if textProbe.authFailed {
             caps.ocr.service = .disabled
             caps.ocr.detail = "访问密钥无效或签名不匹配"
             caps.imageTranslate.service = .disabled
@@ -297,8 +299,8 @@ enum Aliyun {
             return caps
         }
 
-        // 2. Probe OCR (empty body, 0 calls)
-        caps.ocr = try await probe {
+        // 2 & 3. Probe OCR and Image Translation concurrently (0 billable calls).
+        async let ocrProbe = probe {
             let data = try await send(.ocr, query: ["Type": "MultiLang"], body: Data(),
                                       contentType: "application/octet-stream", credentials: credentials, timeout: 15)
             if let status = try? JSONDecoder().decode(Status.self, from: data),
@@ -306,9 +308,7 @@ enum Aliyun {
                 throw rejection(status, code: code)
             }
         }
-
-        // 3. Probe Image Translation (empty ImageBase64, 0 calls)
-        caps.imageTranslate = try await probe {
+        async let imageProbe = probe {
             let body = Data(parameters([
                 "Field": "general", "SourceLanguage": "zh", "TargetLanguage": "en", "ImageBase64": ""
             ]).utf8)
@@ -316,28 +316,43 @@ enum Aliyun {
                                       credentials: credentials, timeout: 15)
             let _: ImageTranslationData = try decode(data, requiresCode: true)
         }
+        caps.ocr = try await ocrProbe.item
+        caps.imageTranslate = try await imageProbe.item
 
-        // 4. Probe usage queries (checks permissions & populates initial usage)
-        func probeUsage(_ query: () async throws -> Decimal, into item: inout CapabilityCheckItem) async throws {
+        // 4. Probe all three usage endpoints concurrently.
+        @Sendable
+        func queryUsage(_ query: @Sendable () async throws -> Decimal) async throws -> (state: CapabilityState, used: Decimal?, checkedAt: Date?, errorDetail: String?) {
             do {
                 let now = Date.now
                 let used = try await query()
-                item.usage = .enabled
-                item.used = used
-                item.checkedAt = now
+                return (.enabled, used, now, nil)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 let msg = error.localizedDescription
-                item.usage = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
-                if item.detail.isEmpty { item.detail = "用量查询失败：\(msg)" }
+                let state: CapabilityState = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+                return (state, nil, nil, "用量查询失败：\(msg)")
             }
         }
 
         let now = Date.now
-        try await probeUsage({ try await queryTranslationUsage(credentials, now) }, into: &caps.textTranslate)
-        try await probeUsage({ try await queryOCRUsage(credentials, now) }, into: &caps.ocr)
-        try await probeUsage({ try await queryImageTranslationUsage(credentials, now) }, into: &caps.imageTranslate)
+        async let textUsage = queryUsage { try await queryTranslationUsage(credentials, now) }
+        async let ocrUsage = queryUsage { try await queryOCRUsage(credentials, now) }
+        async let imageUsage = queryUsage { try await queryImageTranslationUsage(credentials, now) }
+
+        func apply(
+            _ result: (state: CapabilityState, used: Decimal?, checkedAt: Date?, errorDetail: String?),
+            to item: inout CapabilityCheckItem
+        ) {
+            item.usage = result.state
+            item.used = result.used
+            item.checkedAt = result.checkedAt
+            if let detail = result.errorDetail, item.detail.isEmpty { item.detail = detail }
+        }
+
+        apply(try await textUsage, to: &caps.textTranslate)
+        apply(try await ocrUsage, to: &caps.ocr)
+        apply(try await imageUsage, to: &caps.imageTranslate)
 
         return caps
     }
@@ -393,9 +408,10 @@ enum Aliyun {
             "LookupAttribute.1.Key": "EventName", "LookupAttribute.1.Value": Operation.ocr.action
         ]
         var cursors = Set<String>()
+        let decoder = JSONDecoder()
         while true {
             let data = try await send(.audit, query: query, credentials: credentials)
-            let page = try JSONDecoder().decode(AuditPage.self, from: data)
+            let page = try decoder.decode(AuditPage.self, from: data)
             for event in page.Events where event.eventName == Operation.ocr.action && (event.errorCode ?? "").isEmpty {
                 guard let id = event.requestId ?? event.eventId, !id.isEmpty else {
                     throw CloudFailure("阿里云 OCR 审计事件缺少请求编号。")

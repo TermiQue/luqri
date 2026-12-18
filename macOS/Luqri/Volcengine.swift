@@ -211,47 +211,49 @@ enum Volcengine {
     static func checkCapabilities() async throws -> ProviderCapabilities {
         let credentials = try CloudAccount.volcengine.load()
         var caps = ProviderCapabilities(hasChecked: true, checkedAt: .now)
-        var authFailed = false
 
-        func probe(_ work: () async throws -> Void) async throws -> CapabilityCheckItem {
+        @Sendable
+        func probe(_ work: @Sendable () async throws -> Void) async throws -> (item: CapabilityCheckItem, authFailed: Bool) {
             var item = CapabilityCheckItem()
             do {
                 try await work()
                 item.service = .enabled
+                return (item, false)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if CloudCapabilityClassifier.isNetworkError(error) {
                     item.service = .unknown
                     item.detail = error.localizedDescription
-                } else {
-                    let msg = error.localizedDescription
-                    if CloudCapabilityClassifier.isAuthFailure(msg) {
-                        authFailed = true
-                        item.service = .disabled
-                        item.detail = "访问密钥无效或签名不匹配"
-                    } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
-                        item.service = .disabled
-                        item.detail = msg
-                    } else {
-                        // Parameter validation errors confirm the API is authorized & enabled.
-                        item.service = .enabled
-                    }
+                    return (item, false)
                 }
+                let msg = error.localizedDescription
+                if CloudCapabilityClassifier.isAuthFailure(msg) {
+                    item.service = .disabled
+                    item.detail = "访问密钥无效或签名不匹配"
+                    return (item, true)
+                } else if CloudCapabilityClassifier.isServiceDisabled(msg) {
+                    item.service = .disabled
+                    item.detail = msg
+                } else {
+                    // Parameter validation errors confirm the API is authorized & enabled.
+                    item.service = .enabled
+                }
+                return (item, false)
             }
-            return item
         }
 
-        // 1. Probe Text Translation (0 chars)
-        caps.textTranslate = try await probe {
+        // 1. Probe Text Translation first to short-circuit invalid credentials cleanly.
+        let textProbe = try await probe {
             let payload = Data(#"{"TargetLanguage":"en","TextList":[]}"#.utf8)
             let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .translation, timeout: 15)
             let (data, status) = try await CloudHTTP.send(request)
             let resp = try? JSONDecoder().decode(ResponseBody.self, from: data)
             try validateResponse(status, metadata: resp?.ResponseMetadata)
         }
+        caps.textTranslate = textProbe.item
 
-        if authFailed {
+        if textProbe.authFailed {
             caps.ocr.service = .disabled
             caps.ocr.detail = "访问密钥无效或签名不匹配"
             caps.imageTranslate.service = .disabled
@@ -259,8 +261,8 @@ enum Volcengine {
             return caps
         }
 
-        // 2. Probe OCR (empty payload)
-        caps.ocr = try await probe {
+        // 2 & 3. Probe OCR and Image Translation concurrently.
+        async let ocrProbe = probe {
             let payload = Data("image_base64=".utf8)
             let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .multilingualOCR, timeout: 15)
             let (data, status) = try await CloudHTTP.send(request)
@@ -270,50 +272,77 @@ enum Volcengine {
                 throw VolcengineError.service(String(code), resp.message ?? "OCR 请求失败。")
             }
         }
-
-        // 3. Probe Image Translation (empty image)
-        caps.imageTranslate = try await probe {
+        async let imageProbe = probe {
             let payload = Data(#"{"TargetLanguage":"en","Image":""}"#.utf8)
             let request = signedRequest(payload: payload, credentials: credentials, date: .now, operation: .translateImage, timeout: 15)
             let (data, status) = try await CloudHTTP.send(request)
             let resp = try? JSONDecoder().decode(ImageResponseBody.self, from: data)
             try validateResponse(status, metadata: resp?.ResponseMetadata)
         }
+        caps.ocr = try await ocrProbe.item
+        caps.imageTranslate = try await imageProbe.item
 
-        // 4. Probe billing usage (shared for text & image translation)
-        do {
-            let now = Date.now
-            let (textUsed, imageUsed) = try await queryBillingUsage(credentials: credentials, now: now)
+        // 4 & 5. Probe Billing (text & image translation) and CloudTrail (OCR) usage concurrently.
+        enum BillingProbeResult: Sendable {
+            case ok(text: Decimal, image: Decimal, checkedAt: Date)
+            case failed(state: CapabilityState, message: String)
+        }
+        enum OCRUsageProbeResult: Sendable {
+            case ok(used: Decimal, note: String?, checkedAt: Date)
+            case failed(state: CapabilityState, message: String)
+        }
+
+        async let billingResult: BillingProbeResult = {
+            do {
+                let now = Date.now
+                let (textUsed, imageUsed) = try await queryBillingUsage(credentials: credentials, now: now)
+                return .ok(text: textUsed, image: imageUsed, checkedAt: now)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let msg = error.localizedDescription
+                let state: CapabilityState = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+                return .failed(state: state, message: msg)
+            }
+        }()
+
+        async let ocrUsageResult: OCRUsageProbeResult = {
+            do {
+                let now = Date.now
+                let result = try await VolcengineOCR.usage.read(credentials, forceRefresh: false, persistCheckpoint: true)
+                return .ok(used: result.used, note: result.note, checkedAt: now)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let msg = error.localizedDescription
+                let state: CapabilityState = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+                return .failed(state: state, message: msg)
+            }
+        }()
+
+        switch try await billingResult {
+        case .ok(let textUsed, let imageUsed, let checkedAt):
             caps.textTranslate.usage = .enabled
             caps.textTranslate.used = textUsed
-            caps.textTranslate.checkedAt = now
+            caps.textTranslate.checkedAt = checkedAt
             caps.imageTranslate.usage = .enabled
             caps.imageTranslate.used = imageUsed
-            caps.imageTranslate.checkedAt = now
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            let msg = error.localizedDescription
-            let state: CapabilityState = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+            caps.imageTranslate.checkedAt = checkedAt
+        case .failed(let state, let msg):
             caps.textTranslate.usage = state
             caps.imageTranslate.usage = state
             if caps.textTranslate.detail.isEmpty { caps.textTranslate.detail = "用量查询失败：\(msg)" }
             if caps.imageTranslate.detail.isEmpty { caps.imageTranslate.detail = "用量查询失败：\(msg)" }
         }
 
-        // 5. Probe OCR usage (CloudTrail)
-        do {
-            let now = Date.now
-            let result = try await VolcengineOCR.usage.read(credentials, forceRefresh: false, persistCheckpoint: true)
+        switch try await ocrUsageResult {
+        case .ok(let used, let note, let checkedAt):
             caps.ocr.usage = .enabled
-            caps.ocr.used = result.used
-            caps.ocr.checkedAt = now
-            caps.ocr.note = result.note
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            let msg = error.localizedDescription
-            caps.ocr.usage = CloudCapabilityClassifier.isServiceDisabled(msg) ? .disabled : .unknown
+            caps.ocr.used = used
+            caps.ocr.checkedAt = checkedAt
+            caps.ocr.note = note
+        case .failed(let state, let msg):
+            caps.ocr.usage = state
             if caps.ocr.detail.isEmpty { caps.ocr.detail = "用量查询失败：\(msg)" }
         }
 
@@ -385,6 +414,32 @@ extension Volcengine {
             case ProductZh, Product, Element, ConfigName, Unit, Count
         }
 
+        private static func compactLowercased(_ text: String) -> String {
+            var out = ""
+            out.reserveCapacity(text.utf8.count)
+            for scalar in text.lowercased().unicodeScalars {
+                switch scalar.value {
+                case 0x20, 0x09, 0x0A, 0x0D, 0x2D, 0x5F: continue // whitespace, '-', '_'
+                default: out.unicodeScalars.append(scalar)
+                }
+            }
+            return out
+        }
+
+        private static func isImageTranslationLabel(_ text: String) -> Bool {
+            guard !text.isEmpty else { return false }
+            if text.contains("图片翻译") { return true }
+            let compact = compactLowercased(text)
+            return compact.contains("translateimage") || compact.contains("imagetranslation")
+        }
+
+        private static func isTextTranslationLabel(_ text: String) -> Bool {
+            guard !text.isEmpty else { return false }
+            if text.contains("文本翻译") { return true }
+            let compact = compactLowercased(text)
+            return compact.contains("texttranslation") || compact.contains("translatetext")
+        }
+
         let characters: Decimal
         let imageCalls: Decimal
 
@@ -406,8 +461,7 @@ extension Volcengine {
             }
 
             let labels = [try label(.ProductZh), try label(.Product), try label(.ConfigName), try label(.Element)]
-            let imageTranslation = /图片翻译|translateimage|imagetranslation|image[\s_-]*translation/.ignoresCase()
-            guard labels.contains(where: { $0.contains(imageTranslation) }) else {
+            guard labels.contains(where: Self.isImageTranslationLabel) else {
                 return 0
             }
 
@@ -451,9 +505,8 @@ extension Volcengine {
 
             let products = [productName, product]
             let labels = products + [element, configuration]
-            let textTranslation = /文本翻译|text[\s_-]*translation|TranslateText/.ignoresCase()
             guard (products + [configuration]).contains("机器翻译接口服务")
-                    || labels.contains(where: { $0.contains(textTranslation) })
+                    || labels.contains(where: Self.isTextTranslationLabel)
                     || (products.contains("机器翻译") && (element == "百万字符数" || multiplier != nil)) else {
                 return 0
             }

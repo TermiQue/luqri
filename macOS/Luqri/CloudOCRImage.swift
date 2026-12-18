@@ -8,6 +8,7 @@ enum CloudOCRImage {
     static let maximumDimension = 2048
     static let jpegQualities = [0.9, 0.72, 0.55]
     static let imageTranslateJpegQualities = [0.92, 0.78, 0.62, 0.45]
+    static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
     struct CanvasTransform: Equatable, Sendable {
         let scaleX: Double
@@ -31,10 +32,6 @@ enum CloudOCRImage {
         }
     }
 
-    static func prepare(_ image: CGImage) throws -> CGImage {
-        try prepareWithTransform(image).image
-    }
-
     static func prepareWithTransform(_ image: CGImage) throws -> (image: CGImage, transform: CanvasTransform) {
         let scale = min(1, CGFloat(maximumDimension) / CGFloat(max(1, max(image.width, image.height))))
         let scaledWidth = max(1, Int((CGFloat(image.width) * scale).rounded()))
@@ -54,7 +51,7 @@ enum CloudOCRImage {
             origHeight: image.height
         )
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { throw CloudFailure("无法编码截图，请重新框选。") }
+        let colorSpace = sRGBColorSpace
         let opaque = image.alphaInfo == .none || image.alphaInfo == .noneSkipFirst || image.alphaInfo == .noneSkipLast
         if opaque, width == image.width, height == image.height, image.bitsPerComponent == 8,
            let sourceSpace = image.colorSpace, CFEqual(sourceSpace, colorSpace) {
@@ -88,9 +85,7 @@ enum CloudOCRImage {
             let targetWidth = max(1, Int((CGFloat(image.width) * scale).rounded()))
             let targetHeight = max(1, Int((CGFloat(image.height) * scale).rounded()))
 
-            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-                throw CloudFailure("无法编码截图，请重新框选。")
-            }
+            let colorSpace = sRGBColorSpace
             let opaque = image.alphaInfo == .none || image.alphaInfo == .noneSkipFirst || image.alphaInfo == .noneSkipLast
             let prepared: CGImage
             if opaque, targetWidth == image.width, targetHeight == image.height, image.bitsPerComponent == 8,
@@ -145,9 +140,10 @@ enum CloudOCRImage {
     }
 
     static func decodeCGImage(from data: Data) throws -> CGImage {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard !data.isEmpty,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions),
               image.width > 0, image.height > 0 else {
             throw CloudFailure("无法解码返回的图片。")
         }

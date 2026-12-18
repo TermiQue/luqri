@@ -190,6 +190,7 @@ enum OpenAICompatibleTranslator {
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = 45
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if !apiKey.isEmpty {
@@ -390,8 +391,22 @@ enum EdgeTranslator {
                 throw CloudFailure("Edge 翻译未能获取有效鉴权令牌。")
             }
             token = jwt
-            expiresAt = Date.now.addingTimeInterval(8 * 60)
+            expiresAt = Self.jwtExpiration(jwt) ?? Date.now.addingTimeInterval(8 * 60)
             return jwt
+        }
+
+        private static func jwtExpiration(_ jwt: String) -> Date? {
+            let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return nil }
+            var base64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let rem = base64.count % 4
+            if rem != 0 { base64 += String(repeating: "=", count: 4 - rem) }
+            guard let payload = Data(base64Encoded: base64),
+                  let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+                  let exp = (obj["exp"] as? NSNumber)?.doubleValue else { return nil }
+            let now = Date.now.timeIntervalSince1970
+            let ttl = min(max(exp - now, 60), 15 * 60)
+            return Date(timeIntervalSince1970: now + ttl)
         }
     }
 
