@@ -92,7 +92,7 @@ final class UtilityPanel: NSPanel {
     }
 }
 
-private struct TranslationWindowDragArea: NSViewRepresentable {
+struct TranslationWindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
 
     func updateNSView(_ view: DragView, context: Context) {}
@@ -181,8 +181,20 @@ private struct CollapseTransitionContainer<Content: View>: View, Animatable {
             content()
         }
         .opacity(opacity)
-        .clipped()
+        .modifier(ConditionalClip(enabled: clamped < 0.999))
         .allowsHitTesting(allowsInteraction && clamped > 0.9)
+    }
+}
+
+private struct ConditionalClip: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.clipped()
+        } else {
+            content
+        }
     }
 }
 
@@ -211,7 +223,7 @@ private struct CollapseRevealLayout: Layout {
     }
 }
 
-private struct PanelButtonStyle: ButtonStyle {
+struct PanelButtonStyle: ButtonStyle {
     var prominent = false
     var cornerRadius: CGFloat = 6
 
@@ -432,11 +444,9 @@ struct TranslationView: View {
             TranslationEditor(text: editorText, inputError: model.inputError, isLoading: model.isLoadingInput) {
                 editorFocused = $0
             }
-            .overlay(alignment: .topLeading) {
+            .overlay(alignment: .center) {
                 if model.isLoadingInput {
                     LoadingSweepLabel(title: "正在识别文字")
-                        .padding(.leading, TranslationEditor.placeholderLeading)
-                        .padding(.top, TranslationEditor.verticalInset)
                         .allowsHitTesting(false)
                 }
             }
@@ -475,11 +485,11 @@ struct TranslationView: View {
     }
 
     private var clipboardHint: some View {
-        Label {
+        HStack(alignment: .center, spacing: 6) {
+            LucideIcon(name: "lightbulb", size: 13)
+                .foregroundStyle(.secondary)
             Text("剪贴板中没有可翻译的文字")
                 .font(.system(size: 13))
-        } icon: {
-            LucideIcon(name: "lightbulb", size: 13)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -526,11 +536,11 @@ private struct AppleTranslationTask: View {
     let model: TranslationModel
 
     var body: some View {
-        if let job = model.appleJob {
-            Color.clear
-                .frame(width: 0, height: 0)
-                .translationTask(job.appleConfiguration, action: model.appleAction(for: job))
-                .id(job.id)
+        AppleTranslationHost(
+            request: model.appleSessionRequest,
+            cancelToken: model.appleCancelToken
+        ) { jobID, session in
+            await model.runAppleSession(jobID: jobID, session: session)
         }
     }
 }
@@ -592,6 +602,7 @@ private struct TranslationServiceRow: View {
             switch output {
             case .translating:
                 LoadingSweepLabel(title: "正在翻译")
+                    .frame(maxWidth: .infinity, minHeight: 22, alignment: .center)
             case .failed(let error):
                 TranslationResultText(text: error, width: resultWidth, maximumHeight: resultHeight)
             case .translated(let text, let language):
@@ -605,7 +616,9 @@ private struct TranslationServiceRow: View {
                     }
                 }
             case .idle:
-                Text("按 Enter 翻译").foregroundStyle(.secondary)
+                Text("按 Enter 翻译")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 22, alignment: .center)
             }
         }
         .font(.system(size: 14))
@@ -702,7 +715,7 @@ private struct SpeechButton: View {
 }
 
 @MainActor
-private func iconButton(
+func iconButton(
     _ icon: String, label: String, selected: Bool = false, size: CGFloat = 14, action: @escaping () -> Void
 ) -> some View {
     Button(action: action) {
@@ -914,7 +927,7 @@ private struct TranslationEditor: NSViewRepresentable {
     }
 }
 
-private struct LoadingSweepLabel: View {
+struct LoadingSweepLabel: View {
     let title: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sweeping = false

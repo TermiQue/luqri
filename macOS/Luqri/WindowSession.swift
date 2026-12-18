@@ -1,24 +1,32 @@
 import Foundation
 
-enum WindowOperation: Codable {
+enum WindowOperation: Codable, Sendable {
     case translate(text: String, supplier: SupplierConfig, source: Language?, target: Language)
     case recognize(UUID, source: Language?)
+    case recognizeLines(provider: OCRProvider, imagePNG: Data, source: Language?)
+    case translateImage(account: CloudAccount, jpegData: Data, source: Language?, target: Language)
     case usage(CloudMeter, forceRefresh: Bool)
+    case checkCapabilities(CloudAccount)
 }
 
-struct WindowResult: Codable {
+struct WindowResult: Codable, Sendable {
     var text: String? = nil
+    var ocrLines: [ImageOCRLine]? = nil
+    var imageData: Data? = nil
+    var capabilities: ProviderCapabilities? = nil
     var used: Decimal? = nil
     var note: String? = nil
     var error: String? = nil
 }
 
-enum WindowMessage: Codable {
+enum WindowMessage: Codable, Sendable {
     case showSettings(UUID, section: String?)
     case showTranslation(UUID, input: String?, screenshot: UUID?)
+    case showImageTranslation(UUID, imagePNG: Data, anchorX: Double, anchorY: Double)
     case opened(UUID)
     case requestFocus
-    case closeTranslation
+    case prepareForCapture
+    case finishCapture
     case discardScreenshot(UUID)
     case closing
     case quit
@@ -56,7 +64,10 @@ final class WindowChannel {
         self.output = output
     }
 
-    func start(receive: @escaping (WindowMessage) -> Void, disconnect: @escaping () -> Void) {
+    func start(
+        receive: @escaping @MainActor (WindowMessage) -> Void,
+        disconnect: @escaping @MainActor () -> Void
+    ) {
         let stream = AsyncStream<Data>.makeStream()
         input.readabilityHandler = { handle in
             let data = handle.availableData
@@ -67,23 +78,47 @@ final class WindowChannel {
                 stream.continuation.yield(data)
             }
         }
-        receiveTask = Task {
+        // Frame and JSON-decode messages off the MainActor so multi-MB screenshot payloads
+        // neither stall UI nor retain oversized Data buffers after draining.
+        receiveTask = Task.detached(priority: .userInitiated) {
             let decoder = JSONDecoder()
             var buffered = Data()
+            var scanOffset = 0
+            var peakBufferBytes = 0
             for await chunk in stream.stream {
                 guard !Task.isCancelled else { return }
                 buffered.append(chunk)
-                while let newline = buffered.firstIndex(of: 10) {
-                    guard let message = try? decoder.decode(WindowMessage.self, from: buffered[..<newline]) else {
-                        disconnect()
+                if buffered.count > peakBufferBytes { peakBufferBytes = buffered.count }
+                while scanOffset < buffered.count {
+                    let searchStart = buffered.index(buffered.startIndex, offsetBy: scanOffset)
+                    guard let newline = buffered[searchStart...].firstIndex(of: 10) else {
+                        scanOffset = buffered.count
+                        break
+                    }
+                    let frame = buffered[..<newline]
+                    let decoded: WindowMessage
+                    do {
+                        decoded = try decoder.decode(WindowMessage.self, from: frame)
+                    } catch {
+                        await disconnect()
                         return
                     }
                     buffered.removeSubrange(...newline)
-                    receive(message)
+                    scanOffset = 0
+                    if buffered.isEmpty {
+                        if peakBufferBytes > 64 * 1024 {
+                            buffered = Data()
+                            peakBufferBytes = 0
+                        }
+                    } else if peakBufferBytes > 256 * 1024 && buffered.count < 16 * 1024 {
+                        buffered = Data(buffered)
+                        peakBufferBytes = buffered.count
+                    }
+                    await receive(decoded)
                     guard !Task.isCancelled else { return }
                 }
             }
-            if !Task.isCancelled { disconnect() }
+            if !Task.isCancelled { await disconnect() }
         }
     }
 

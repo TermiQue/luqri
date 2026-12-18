@@ -13,6 +13,7 @@ final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
     private(set) var error: String?
     @ObservationIgnored private var synthesizer: AVSpeechSynthesizer?
     @ObservationIgnored private var utteranceID: ObjectIdentifier?
+    @ObservationIgnored private var voiceCache: [Language: AVSpeechSynthesisVoice] = [:]
 
     func toggle(_ item: Item, text: String, language: Language?) {
         let wasPlaying = playing == item
@@ -22,7 +23,7 @@ final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
             error = "离线朗读支持中文和英语。"
             return
         }
-        guard let voice = Self.localVoice(for: language) else {
+        guard let voice = resolvedVoice(for: language) else {
             error = "未找到本机的\(language.title)语音，请在系统设置的「朗读与发声」中检查。"
             return
         }
@@ -79,6 +80,13 @@ final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
         return nil
     }
 
+    private func resolvedVoice(for language: Language) -> AVSpeechSynthesisVoice? {
+        if let cached = voiceCache[language] { return cached }
+        guard let voice = Self.localVoice(for: language) else { return nil }
+        voiceCache[language] = voice
+        return voice
+    }
+
     private static func localVoice(for language: Language) -> AVSpeechSynthesisVoice? {
         let locale = switch language {
         case .english: "en-US"
@@ -89,14 +97,24 @@ final class SpeechPlayback: NSObject, AVSpeechSynthesizerDelegate {
         var best: AVSpeechSynthesisVoice?
         var bestRank = Int.max
         for voice in AVSpeechSynthesisVoice.speechVoices()
-        where voice.quality == .default && voice.voiceTraits.isEmpty && voice.language.hasPrefix(prefix) {
+        where voice.voiceTraits.isEmpty && voice.language.hasPrefix(prefix) {
+            let id = voice.identifier
+            // Skip Siri neural bundles which may require extra daemon resources or fail in ad-hoc builds.
+            if id.contains("gryphon-neural") || id.contains(".siri.") { continue }
+            let exactLocale = voice.language == locale
             let rank: Int
-            if voice.language != locale {
-                rank = 3
-            } else if voice.identifier.hasPrefix("com.apple.voice.compact.") {
-                return voice
+            if exactLocale {
+                if id.hasPrefix("com.apple.voice.premium.") { return voice }
+                else if id.hasPrefix("com.apple.voice.enhanced.") { rank = 1 }
+                else if id.hasPrefix("com.apple.voice.compact.") { rank = 2 }
+                else if id.hasPrefix("com.apple.voice.super-compact.") { rank = 3 }
+                else if voice.quality == .default { rank = 4 }
+                else { continue }
             } else {
-                rank = voice.identifier.hasPrefix("com.apple.voice.super-compact.") ? 1 : 2
+                if id.hasPrefix("com.apple.voice.premium.") { rank = 5 }
+                else if id.hasPrefix("com.apple.voice.enhanced.") { rank = 6 }
+                else if voice.quality == .default { rank = 7 }
+                else { continue }
             }
             if rank < bestRank {
                 best = voice

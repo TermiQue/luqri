@@ -9,9 +9,55 @@ final class SettingsPermissions {
     var loginItem = LoginItemStatus.unavailable
 }
 
+@MainActor
+@Observable
+final class ImageTranslateSettings {
+    var mode: ImageTranslateMode
+    var nativeProvider: CloudAccount
+    var showOriginal: Bool
+    var stitchOCRProvider: OCRProvider
+    var stitchTranslationID: String
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let loaded = ImageTranslatePreferences.load(from: defaults)
+        mode = loaded.mode
+        nativeProvider = loaded.nativeProvider
+        showOriginal = loaded.showOriginal
+        stitchOCRProvider = loaded.stitchOCRProvider
+        stitchTranslationID = loaded.stitchTranslationID
+    }
+
+    var preferences: ImageTranslatePreferences {
+        ImageTranslatePreferences(
+            mode: mode,
+            nativeProvider: nativeProvider,
+            showOriginal: showOriginal,
+            stitchOCRProvider: stitchOCRProvider,
+            stitchTranslationID: stitchTranslationID
+        )
+    }
+
+    func reload() {
+        let loaded = ImageTranslatePreferences.load(from: defaults)
+        if mode != loaded.mode { mode = loaded.mode }
+        if nativeProvider != loaded.nativeProvider { nativeProvider = loaded.nativeProvider }
+        if showOriginal != loaded.showOriginal { showOriginal = loaded.showOriginal }
+        if stitchOCRProvider != loaded.stitchOCRProvider { stitchOCRProvider = loaded.stitchOCRProvider }
+        if stitchTranslationID != loaded.stitchTranslationID { stitchTranslationID = loaded.stitchTranslationID }
+    }
+
+    func save() {
+        preferences.save(to: defaults)
+    }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
     case translation
     case ocr
+    case imageTranslation
     case suppliers
     case shortcuts
     case permissions
@@ -24,6 +70,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .translation: "翻译服务"
         case .ocr: "OCR 服务"
+        case .imageTranslation: "图片翻译"
         case .suppliers: "供应商"
         case .shortcuts: "快捷键"
         case .permissions: "系统权限"
@@ -36,6 +83,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .translation: "languages"
         case .ocr: "scan-text"
+        case .imageTranslation: "image"
         case .suppliers: "server"
         case .shortcuts: "keyboard"
         case .permissions: "shield-check"
@@ -60,14 +108,16 @@ private final class ScrollSpyTracker {
 struct SettingsView: View {
     static let preferredSize = CGSize(width: 780, height: 590)
     static let minimumSize = CGSize(width: 680, height: 480)
-    private static let sidebarWidth: CGFloat = 196
+    fileprivate static let sidebarWidth: CGFloat = 196
 
     @Bindable var model: TranslationModel
+    @Bindable var imageSettings: ImageTranslateSettings
     let shortcuts: GlobalShortcuts
     let updateState: UpdateState
     let navigation: SettingsNavigation
     let credentialsChanged: (CloudAccount) -> Void
     let ocrChanged: (OCRProvider) -> Void
+    let imagePreferencesChanged: (ImageTranslatePreferences) -> Void
     let checkForUpdates: () -> Void
     let startUpdateDownload: () -> Void
     let cancelUpdateDownload: () -> Void
@@ -79,6 +129,7 @@ struct SettingsView: View {
     let requestPermission: (AppPermission) -> Void
     let lightweightModeChanged: (Bool) -> Void
     let readUsage: (CloudMeter, Bool) async throws -> (used: Decimal, note: String?)
+    let checkCapabilities: (CloudAccount) async throws -> ProviderCapabilities
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(OCRProvider.preferenceKey) private var ocrProvider = OCRProvider.appleVision
@@ -92,6 +143,10 @@ struct SettingsView: View {
     @State private var openAIDrafts: [String: OpenAIDraft] = [:]
     @State private var cloudDrafts: [CloudAccount: CloudCredentials] = [:]
     @State private var supplierStatus: [String: String] = [:]
+    @State private var supplierStatusIsError: [String: Bool] = [:]
+    @State private var checkingAccounts = Set<CloudAccount>()
+    @State private var capabilityVersions: [CloudAccount: Int] = [:]
+    @State private var capabilityTasks: [CloudAccount: Task<Void, Never>] = [:]
     @State private var usageVersions: [CloudAccount: Int] = [:]
     @State private var usage = SettingsUsage()
 
@@ -123,12 +178,29 @@ struct SettingsView: View {
             .onAppear {
                 refreshPermissions()
                 syncCredentialState()
+                imageSettings.reload()
+                for supplier in model.suppliers {
+                    if let account = supplier.cloudAccount,
+                       model.hasCredential(for: supplier.id),
+                       !supplier.capabilities.hasChecked {
+                        requestCapabilityCheck(account, userInitiated: false, autoEnableOnFirstConfig: false)
+                    }
+                }
                 if let section = navigation.requestedSection {
                     navigation.requestedSection = nil
                     Task { @MainActor in
                         scrollTo(section, using: proxy)
                     }
                 }
+            }
+            .onDisappear {
+                scrollLockTask?.cancel()
+                scrollLockTask = nil
+                for task in capabilityTasks.values { task.cancel() }
+                capabilityTasks.removeAll()
+                checkingAccounts.removeAll()
+                usage.cancelAll()
+                FloatingTooltipPresenter.shared.tearDown()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -147,20 +219,21 @@ struct SettingsView: View {
                 .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                HStack(alignment: .center, spacing: 9) {
                     if let brandIcon = LuqriApp.brandIcon {
                         Image(nsImage: brandIcon)
                             .resizable()
                             .scaledToFit()
                             .frame(width: 32, height: 32)
-                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 7 }
                     }
-                    Text("Luqri")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text("v\(updateState.status.currentVersion)")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("Luqri")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("v\(updateState.status.currentVersion)")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer(minLength: 0)
                 }
                 .padding(.top, 8)
@@ -199,6 +272,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 26) {
                 sectionContainer(.translation) { translationSection }
                 sectionContainer(.ocr) { ocrSection }
+                sectionContainer(.imageTranslation) { imageTranslationSection(scrollProxy: scrollProxy) }
                 sectionContainer(.suppliers) { suppliersSection }
                 sectionContainer(.shortcuts) { shortcutsSection }
                 sectionContainer(.permissions) { permissionsSection }
@@ -268,30 +342,67 @@ struct SettingsView: View {
 
     // MARK: - Section 1: 翻译服务（仅显示已配置密钥或免密供应商）
 
+    private var unifiedPickerWidth: CGFloat {
+        let font = NSFont.systemFont(ofSize: 13)
+        var labels: [String] = [
+            model.source?.title ?? "自动检测",
+            model.target?.title ?? "自动选择",
+            ocrProvider.title,
+            imageSettings.mode.title
+        ]
+        if imageSettings.mode == .native {
+            if let activeNative = imageSettings.preferences.activeNativeProvider(available: model.availableImageTranslateAccounts) {
+                labels.append(activeNative.title)
+            }
+        } else {
+            let stitchOCR = imageSettings.preferences.activeStitchOCRProvider(
+                available: model.availableOCRProviders, fallback: ocrProvider
+            )
+            labels.append(stitchOCR.title)
+            if let stitchTrans = imageSettings.preferences.activeStitchTranslationSupplier(
+                configured: model.configuredTranslationSuppliers, enabled: model.enabledSuppliers
+            ) {
+                labels.append(stitchTrans.displayTitle)
+            }
+        }
+        var maxWidth: CGFloat = 108
+        for label in labels {
+            let measured = (label as NSString).size(withAttributes: [.font: font]).width
+            maxWidth = max(maxWidth, ceil(measured) + 46)
+        }
+        return min(maxWidth, 172)
+    }
+
     private var translationSection: some View {
-        SettingsCard {
+        let pickerWidth = unifiedPickerWidth
+        let sourceOptions: [PopUpOption<Language?>] = [PopUpOption(value: nil, title: "自动检测")]
+            + Language.allCases.map { PopUpOption(value: Optional($0), title: $0.title) }
+        let targetOptions: [PopUpOption<Language?>] = [PopUpOption(value: nil, title: "自动选择")]
+            + Language.allCases.map { PopUpOption(value: Optional($0), title: $0.title) }
+
+        return SettingsCard {
             settingsRow("原文语言") {
-                Picker("原文语言", selection: $model.source) {
-                    Text("自动检测").tag(nil as Language?)
-                    ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
-                }
-                .labelsHidden()
-                .fixedSize()
+                UniformPopUpPicker(
+                    accessibilityLabel: "原文语言",
+                    options: sourceOptions,
+                    selection: model.source,
+                    width: pickerWidth
+                ) { model.source = $0 }
             }
             cardDivider
             settingsRow("译文语言") {
-                Picker("译文语言", selection: $model.target) {
-                    Text("自动选择").tag(nil as Language?)
-                    ForEach(Language.allCases) { Text($0.title).tag(Optional($0)) }
-                }
-                .labelsHidden()
-                .fixedSize()
+                UniformPopUpPicker(
+                    accessibilityLabel: "译文语言",
+                    options: targetOptions,
+                    selection: model.target,
+                    width: pickerWidth
+                ) { model.target = $0 }
             }
             ForEach(model.configuredTranslationSuppliers) { supplier in
                 cardDivider
                 let enabled = model.isEnabled(supplier.id)
                 settingsRow {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         if enabled, let meter = supplier.translationMeter {
                             usageRing(meter)
                         }
@@ -326,20 +437,163 @@ struct SettingsView: View {
 
     private var ocrSection: some View {
         let providers = model.availableOCRProviders
+        let pickerWidth = unifiedPickerWidth
+        let options = providers.map { PopUpOption(value: $0, title: $0.title) }
         return SettingsCard {
             settingsRow("识别服务") {
                 HStack(spacing: 6) {
                     if let meter = ocrProvider.meter {
                         usageRing(meter)
                     }
-                    Picker("识别服务", selection: $ocrProvider) {
-                        ForEach(providers) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                    UniformPopUpPicker(
+                        accessibilityLabel: "识别服务",
+                        options: options,
+                        selection: ocrProvider,
+                        width: pickerWidth
+                    ) { ocrProvider = $0 }
                 }
             }
         }
+    }
+
+    // MARK: - Section 3: 图片翻译（支持拼接流水线与云端原生两种模式）
+
+    private func imageTranslationSection(scrollProxy: ScrollViewProxy) -> some View {
+        let isNative = imageSettings.mode == .native
+        let availableNative = model.availableImageTranslateAccounts
+        let availableOCR = model.availableOCRProviders
+        let configuredTrans = model.configuredTranslationSuppliers
+        let pickerWidth = unifiedPickerWidth
+        let modeOptions = ImageTranslateMode.allCases.map { PopUpOption(value: $0, title: $0.title) }
+
+        return SettingsCard {
+            settingsRow("翻译模式") {
+                UniformPopUpPicker(
+                    accessibilityLabel: "翻译模式",
+                    options: modeOptions,
+                    selection: imageSettings.mode,
+                    width: pickerWidth
+                ) { next in
+                    imageSettings.mode = next
+                    if next == .native,
+                       let active = imageSettings.preferences.activeNativeProvider(available: availableNative) {
+                        imageSettings.nativeProvider = active
+                    }
+                    persistImageSettings()
+                }
+            }
+            .help("拼接：本地 OCR 识别并重绘原图；原生：云端直接返回译后图片。")
+
+            cardDivider
+
+            if isNative {
+                if availableNative.isEmpty {
+                    settingsRow {
+                        Button("配置供应商…") {
+                            scrollTo(.suppliers, using: scrollProxy)
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        Text("尚未开通可用的原生图片翻译服务")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let activeAccount = imageSettings.preferences.activeNativeProvider(available: availableNative) ?? availableNative[0]
+                    let nativeOptions = availableNative.map { PopUpOption(value: $0, title: $0.title) }
+                    settingsRow("图片翻译服务") {
+                        HStack(spacing: 6) {
+                            usageRing(activeAccount.imageTranslationMeter)
+                            UniformPopUpPicker(
+                                accessibilityLabel: "图片翻译服务",
+                                options: nativeOptions,
+                                selection: activeAccount,
+                                width: pickerWidth
+                            ) { next in
+                                imageSettings.nativeProvider = next
+                                persistImageSettings()
+                            }
+                        }
+                    }
+                }
+            } else {
+                let activeStitchOCR = imageSettings.preferences.activeStitchOCRProvider(
+                    available: availableOCR, fallback: ocrProvider
+                )
+                let stitchOCROptions = availableOCR.map { PopUpOption(value: $0, title: $0.title) }
+                settingsRow("识别服务") {
+                    HStack(spacing: 6) {
+                        if let meter = activeStitchOCR.meter {
+                            usageRing(meter)
+                        }
+                        UniformPopUpPicker(
+                            accessibilityLabel: "识别服务",
+                            options: stitchOCROptions,
+                            selection: activeStitchOCR,
+                            width: pickerWidth
+                        ) { next in
+                            imageSettings.stitchOCRProvider = next
+                            persistImageSettings()
+                        }
+                    }
+                }
+
+                cardDivider
+
+                if configuredTrans.isEmpty {
+                    settingsRow {
+                        Button("配置供应商…") {
+                            scrollTo(.suppliers, using: scrollProxy)
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        Text("尚未配置可用的翻译供应商")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let activeTrans = imageSettings.preferences.activeStitchTranslationSupplier(
+                        configured: configuredTrans, enabled: model.enabledSuppliers
+                    ) ?? configuredTrans[0]
+                    let stitchTransOptions = configuredTrans.map { PopUpOption(value: $0.id, title: $0.displayTitle) }
+                    settingsRow("翻译服务") {
+                        HStack(spacing: 6) {
+                            if let meter = activeTrans.translationMeter {
+                                usageRing(meter)
+                            }
+                            UniformPopUpPicker(
+                                accessibilityLabel: "翻译服务",
+                                options: stitchTransOptions,
+                                selection: activeTrans.id,
+                                width: pickerWidth
+                            ) { nextID in
+                                imageSettings.stitchTranslationID = nextID
+                                persistImageSettings()
+                            }
+                        }
+                    }
+                }
+            }
+
+            cardDivider
+
+            settingsRow("显示原图") {
+                Toggle("显示原图", isOn: Binding(
+                    get: { imageSettings.showOriginal },
+                    set: { show in
+                        imageSettings.showOriginal = show
+                        persistImageSettings()
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            }
+        }
+    }
+
+    private func persistImageSettings() {
+        imageSettings.save()
+        imagePreferencesChanged(imageSettings.preferences)
     }
 
     // MARK: - Section 3: 供应商（添加制 + 对齐能力列 + 平滑可打断展开动画）
@@ -352,22 +606,17 @@ struct SettingsView: View {
             }
             cardDivider
             HStack {
-                Menu {
-                    ForEach(SupplierKind.addableCatalog) { kind in
+                AddSupplierMenuButton(
+                    items: SupplierKind.addableCatalog.map { kind in
                         let addable = model.canAdd(kind)
-                        Button {
-                            addSupplier(kind)
-                        } label: {
-                            Text(addable ? kind.defaultName : "\(kind.defaultName)（已添加）")
-                        }
-                        .disabled(!addable)
-                    }
-                } label: {
-                    AddSupplierButtonLabel()
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                        return AddSupplierMenuItem(
+                            kind: kind,
+                            title: addable ? kind.defaultName : "\(kind.defaultName)（已添加）",
+                            enabled: addable
+                        )
+                    },
+                    onSelect: addSupplier
+                )
                 Spacer()
             }
             .padding(.horizontal, 14)
@@ -391,10 +640,11 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Fixed 2-Column Aligned Capability Badges
+            // Fixed 3-Column Aligned Capability Badges
             HStack(spacing: 4) {
                 capabilitySlot(active: supplier.supportsTextTranslation, icon: "type", tooltip: "支持文本翻译")
                 capabilitySlot(active: supplier.supportsOCR, icon: "scan-text", tooltip: "支持 OCR 识别")
+                capabilitySlot(active: supplier.supportsImageTranslation, icon: "image", tooltip: "支持图片翻译")
             }
 
             Text(supplier.statusLabel(hasCredential: hasCred))
@@ -402,7 +652,6 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .frame(width: 72, alignment: .trailing)
-                .offset(y: -0.5)
 
             Group {
                 if supplier.isExpandable {
@@ -415,7 +664,6 @@ struct SettingsView: View {
                 }
             }
             .frame(width: 14, height: 14)
-            .offset(y: 0.5)
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 40)
@@ -517,7 +765,7 @@ struct SettingsView: View {
                 TextField("可选", text: draftBinding.userAgent)
                     .textFieldStyle(.roundedBorder)
             }
-            HStack {
+            HStack(spacing: 10) {
                 Text("允许免 Key 请求")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
@@ -571,6 +819,8 @@ struct SettingsView: View {
         )
         let hasCred = model.hasCredential(for: supplier.id)
         let message = supplierStatus[supplier.id] ?? ""
+        let isError = supplierStatusIsError[supplier.id] ?? false
+        let checking = checkingAccounts.contains(account)
 
         return VStack(alignment: .leading, spacing: 10) {
             editorFieldRow("Access Key ID") {
@@ -583,13 +833,14 @@ struct SettingsView: View {
                     supplierID: supplier.id
                 )
             }
+            capabilityStatusRow(supplier: supplier, account: account, hasCred: hasCred, checking: checking)
             HStack(spacing: 8) {
                 deleteSupplierButton(for: supplier)
 
                 if !message.isEmpty {
                     Text(message)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isError ? Color(nsColor: .systemRed) : .secondary)
                         .lineLimit(1)
                 }
 
@@ -615,6 +866,56 @@ struct SettingsView: View {
         }
     }
 
+    private func capabilityStatusRow(
+        supplier: SupplierConfig, account: CloudAccount, hasCred: Bool, checking: Bool
+    ) -> some View {
+        func tooltip(name: String, item: CapabilityCheckItem) -> String {
+            if checking { return "正在检测\(name)…" }
+            if !hasCred { return "\(name)未开通（请先保存密钥）" }
+            if !supplier.capabilities.hasChecked || item.service == .unknown {
+                return "\(name)未检测"
+            }
+            if item.service == .enabled { return "\(name)已开通" }
+            return item.detail.isEmpty ? "\(name)未开通" : "\(name)未开通\n\(item.detail)"
+        }
+
+        let specs: [(icon: String, name: String, item: CapabilityCheckItem)] = [
+            ("type", "文本翻译", supplier.capabilities.textTranslate),
+            ("scan-text", "OCR 识别", supplier.capabilities.ocr),
+            ("image", "图片翻译", supplier.capabilities.imageTranslate)
+        ]
+
+        return HStack(spacing: 10) {
+            Text("功能状态")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 112, alignment: .leading)
+
+            HStack(spacing: 8) {
+                ForEach(Array(specs.enumerated()), id: \.offset) { _, spec in
+                    let isOpen = hasCred && supplier.capabilities.hasChecked && spec.item.service == .enabled
+                    CapabilityStatusPill(
+                        icon: spec.icon,
+                        isOpen: isOpen,
+                        tooltip: tooltip(name: spec.name, item: spec.item)
+                    )
+                }
+            }
+
+            Spacer()
+
+            if hasCred {
+                Button(checking ? "检测中…" : "重新检测") {
+                    supplierStatus[supplier.id] = "正在检测功能与用量…"
+                    supplierStatusIsError[supplier.id] = false
+                    requestCapabilityCheck(account, userInitiated: true, autoEnableOnFirstConfig: false)
+                }
+                .controlSize(.small)
+                .disabled(checking)
+            }
+        }
+    }
+
     private func editorFieldRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
         HStack(spacing: 10) {
             Text(title)
@@ -626,14 +927,16 @@ struct SettingsView: View {
     }
 
     private func secretInputRow(title: String, text: Binding<String>, supplierID: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             SecureField("", text: text)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel(title)
             Button {
                 supplierStatus[supplierID] = Clipboard.writeCredential(text.wrappedValue) ? "已复制密钥。" : "无法写入剪贴板。"
             } label: {
-                LucideIcon(name: "copy", size: 13)
+                LucideIcon(name: "copy", size: 14)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("复制 \(title)")
@@ -646,7 +949,9 @@ struct SettingsView: View {
                 text.wrappedValue = pasted
                 supplierStatus[supplierID] = ""
             } label: {
-                LucideIcon(name: "clipboard-paste", size: 13)
+                LucideIcon(name: "clipboard-paste", size: 14)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("粘贴 \(title)")
@@ -774,6 +1079,7 @@ struct SettingsView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 40, height: 40)
+                        .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("Luqri")
@@ -863,7 +1169,7 @@ struct SettingsView: View {
         case .available:
             let sizeText = status.target.map { "（\(UpdateChecker.formatByteCount($0.size))）" } ?? ""
             HStack(spacing: 5) {
-                LucideIcon(name: "circle-arrow-up", size: 13)
+                LucideIcon(name: "circle-arrow-up", size: 14)
                     .foregroundStyle(Color.accentColor)
                 Text("发现 v\(status.latestVersion ?? "")\(sizeText)")
                     .font(.system(size: 12.5, weight: .medium))
@@ -975,7 +1281,7 @@ struct SettingsView: View {
                 ProgressView(value: 1)
                     .progressViewStyle(.linear)
             case .readyToInstall:
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text("请将打开镜像中的 Luqri.app 拖入「应用程序」替换旧版本，随后退出并重新打开 Luqri。因当前版本未使用固定开发者签名，替换后若系统权限失效，请在系统设置中移除旧条目并手动重新授权。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -985,7 +1291,7 @@ struct SettingsView: View {
                         .font(.caption)
                 }
             case .updated:
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text("因未使用固定开发者签名，更新后需要手动重新授权辅助功能或屏幕录制权限。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -1111,30 +1417,40 @@ struct SettingsView: View {
         let access = draft.accessKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = draft.secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !access.isEmpty, !secret.isEmpty else { return }
+        let wasConfigured = model.isConfigured(supplier)
         do {
             try CloudCredentials(accessKey: access, secretKey: secret).save(to: account.file)
             cloudDrafts[account] = CloudCredentials(accessKey: access, secretKey: secret)
-            supplierStatus[supplier.id] = "密钥已保存在本机。"
+            model.resetCapabilities(for: account)
+            supplierStatus[supplier.id] = "密钥已保存，正在检测功能与用量…"
+            supplierStatusIsError[supplier.id] = false
             syncCredentialState(autoEnable: supplier.id)
             usage.invalidate(account)
             usageVersions[account, default: 0] += 1
             credentialsChanged(account)
+            requestCapabilityCheck(account, userInitiated: true, autoEnableOnFirstConfig: !wasConfigured)
         } catch {
             supplierStatus[supplier.id] = error.localizedDescription
+            supplierStatusIsError[supplier.id] = true
         }
     }
 
     private func removeCloudCredentials(for supplier: SupplierConfig, account: CloudAccount) {
         do {
             try CloudCredentials.remove(from: account.file)
+            cancelCapabilityCheck(for: account)
+            model.resetCapabilities(for: account)
             cloudDrafts[account] = CloudCredentials(accessKey: "", secretKey: "")
             supplierStatus[supplier.id] = "密钥已移除。"
+            supplierStatusIsError[supplier.id] = false
             syncCredentialState()
+            syncImageSettingsFallbacks()
             usage.invalidate(account)
             usageVersions[account, default: 0] += 1
             credentialsChanged(account)
         } catch {
             supplierStatus[supplier.id] = error.localizedDescription
+            supplierStatusIsError[supplier.id] = true
         }
     }
 
@@ -1144,7 +1460,9 @@ struct SettingsView: View {
         }
         openAIDrafts.removeValue(forKey: supplier.id)
         supplierStatus.removeValue(forKey: supplier.id)
+        supplierStatusIsError.removeValue(forKey: supplier.id)
         if let account = supplier.cloudAccount {
+            cancelCapabilityCheck(for: account)
             cloudDrafts.removeValue(forKey: account)
         }
         let outcome = model.removeSupplier(id: supplier.id, currentOCR: ocrProvider)
@@ -1156,6 +1474,89 @@ struct SettingsView: View {
         if let fallbackOCR = outcome.fallbackOCR {
             ocrProvider = fallbackOCR
             ocrChanged(fallbackOCR)
+        }
+        syncImageSettingsFallbacks()
+    }
+
+    private func cancelCapabilityCheck(for account: CloudAccount) {
+        capabilityVersions[account, default: 0] += 1
+        capabilityTasks.removeValue(forKey: account)?.cancel()
+        checkingAccounts.remove(account)
+    }
+
+    private func requestCapabilityCheck(
+        _ account: CloudAccount, userInitiated: Bool, autoEnableOnFirstConfig: Bool
+    ) {
+        guard !checkingAccounts.contains(account),
+              let supplier = model.supplier(for: account),
+              model.hasCredential(for: supplier.id) else { return }
+
+        checkingAccounts.insert(account)
+        let version = capabilityVersions[account, default: 0] + 1
+        capabilityVersions[account] = version
+        let supplierID = supplier.id
+
+        capabilityTasks[account] = Task { @MainActor in
+            do {
+                let caps = try await checkCapabilities(account)
+                guard !Task.isCancelled, capabilityVersions[account] == version else { return }
+                checkingAccounts.remove(account)
+                capabilityTasks[account] = nil
+
+                let fallbackOCR = model.applyCapabilities(
+                    caps,
+                    for: account,
+                    autoEnableOnFirstConfig: autoEnableOnFirstConfig,
+                    currentOCR: ocrProvider
+                )
+                usage.applyProbedUsage(for: account, capabilities: caps)
+                if let fallbackOCR {
+                    ocrProvider = fallbackOCR
+                    ocrChanged(fallbackOCR)
+                }
+                syncImageSettingsFallbacks()
+
+                if userInitiated {
+                    var opened: [String] = []
+                    if caps.textTranslate.service == .enabled { opened.append("文本翻译") }
+                    if caps.ocr.service == .enabled { opened.append("OCR") }
+                    if caps.imageTranslate.service == .enabled { opened.append("图片翻译") }
+                    if opened.isEmpty {
+                        supplierStatus[supplierID] = "未检测到已开通功能"
+                        supplierStatusIsError[supplierID] = true
+                    } else {
+                        supplierStatus[supplierID] = "已开通：\(opened.joined(separator: "、"))"
+                        supplierStatusIsError[supplierID] = false
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, capabilityVersions[account] == version else { return }
+                checkingAccounts.remove(account)
+                capabilityTasks[account] = nil
+                if userInitiated {
+                    supplierStatus[supplierID] = "功能检测失败：\(error.localizedDescription)"
+                    supplierStatusIsError[supplierID] = true
+                }
+            }
+        }
+    }
+
+    private func syncImageSettingsFallbacks() {
+        var changed = false
+        let availableNative = model.availableImageTranslateAccounts
+        if let activeNative = imageSettings.preferences.activeNativeProvider(available: availableNative),
+           imageSettings.nativeProvider != activeNative {
+            imageSettings.nativeProvider = activeNative
+            changed = true
+        }
+        let availableOCR = model.availableOCRProviders
+        let activeStitchOCR = imageSettings.preferences.activeStitchOCRProvider(available: availableOCR, fallback: ocrProvider)
+        if imageSettings.stitchOCRProvider != activeStitchOCR {
+            imageSettings.stitchOCRProvider = activeStitchOCR
+            changed = true
+        }
+        if changed {
+            persistImageSettings()
         }
     }
 
@@ -1208,24 +1609,448 @@ struct SettingsView: View {
 
 // MARK: - Supporting Settings UI Components
 
-private struct AddSupplierButtonLabel: View {
+private struct PopUpOption<Value: Hashable>: Equatable {
+    let value: Value
+    let title: String
+}
+
+private struct UniformPopUpPicker<Value: Hashable>: NSViewRepresentable {
+    let accessibilityLabel: String
+    let options: [PopUpOption<Value>]
+    let selection: Value
+    let width: CGFloat
+    let onSelect: (Value) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+
+    func makeNSView(context: Context) -> FixedWidthPopUpButton {
+        let button = FixedWidthPopUpButton(frame: .zero, pullsDown: false)
+        button.controlSize = .regular
+        button.font = .systemFont(ofSize: 13)
+        button.lineBreakMode = .byTruncatingTail
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.selectionChanged(_:))
+        return button
+    }
+
+    func updateNSView(_ button: FixedWidthPopUpButton, context: Context) {
+        context.coordinator.onSelect = onSelect
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.fixedWidth = width
+
+        if context.coordinator.options != options {
+            context.coordinator.options = options
+            button.removeAllItems()
+            button.addItems(withTitles: options.map(\.title))
+        }
+        if let index = options.firstIndex(where: { $0.value == selection }),
+           button.indexOfSelectedItem != index {
+            button.selectItem(at: index)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var options: [PopUpOption<Value>] = []
+        var onSelect: (Value) -> Void
+
+        init(onSelect: @escaping (Value) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func selectionChanged(_ sender: NSPopUpButton) {
+            let idx = sender.indexOfSelectedItem
+            guard idx >= 0, idx < options.count else { return }
+            onSelect(options[idx].value)
+        }
+    }
+}
+
+private final class FixedWidthPopUpButton: NSPopUpButton {
+    var fixedWidth: CGFloat = 120 {
+        didSet {
+            if abs(oldValue - fixedWidth) >= 0.5 {
+                invalidateIntrinsicContentSize()
+            }
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        size.width = fixedWidth
+        return size
+    }
+}
+
+private enum FloatingTooltipPlacement {
+    case above
+    case leading
+    case trailing
+}
+
+@MainActor
+private final class FloatingTooltipPresenter {
+    static let shared = FloatingTooltipPresenter()
+
+    private var panel: NSPanel?
+    private weak var parentWindow: NSWindow?
+    private var activeOwner: ObjectIdentifier?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var scrollMonitor: Any?
+
+    func show(
+        owner: ObjectIdentifier,
+        anchorView: NSView,
+        text: String,
+        placement: FloatingTooltipPlacement,
+        maxWidth: CGFloat
+    ) {
+        guard !text.isEmpty, let parent = anchorView.window else {
+            hide(owner: owner)
+            return
+        }
+        let anchorInWindow = anchorView.convert(anchorView.bounds, to: nil)
+        let anchorScreen = parent.convertToScreen(anchorInWindow)
+        guard anchorScreen.width > 0, anchorScreen.height > 0 else {
+            hide(owner: owner)
+            return
+        }
+
+        let panel = ensurePanel()
+        panel.appearance = parent.effectiveAppearance
+
+        let content = makeContentView(text: text, maxWidth: maxWidth, appearance: parent.effectiveAppearance)
+        let tipSize = content.frame.size
+        panel.contentView = content
+
+        let parentFrame = parent.frame
+        let gap: CGFloat = 6
+        let edgeMargin: CGFloat = 6
+
+        var origin: CGPoint
+        switch placement {
+        case .above:
+            let minX = parentFrame.minX + edgeMargin
+            let maxX = max(minX, parentFrame.maxX - tipSize.width - edgeMargin)
+            let x = min(max(anchorScreen.midX - tipSize.width * 0.5, minX), maxX)
+            var y = anchorScreen.maxY + gap
+            if y + tipSize.height > parentFrame.maxY - edgeMargin {
+                let flippedY = anchorScreen.minY - tipSize.height - gap
+                y = max(parentFrame.minY + edgeMargin, flippedY)
+            }
+            origin = CGPoint(x: x.rounded(), y: y.rounded())
+        case .leading:
+            let minX = parentFrame.minX + SettingsView.sidebarWidth + edgeMargin
+            let x = max(minX, anchorScreen.minX - tipSize.width - gap)
+            let minY = parentFrame.minY + edgeMargin
+            let maxY = max(minY, parentFrame.maxY - tipSize.height - edgeMargin)
+            let y = min(max(anchorScreen.midY - tipSize.height * 0.5, minY), maxY)
+            origin = CGPoint(x: x.rounded(), y: y.rounded())
+        case .trailing:
+            let maxX = max(parentFrame.minX + edgeMargin, parentFrame.maxX - tipSize.width - edgeMargin)
+            let x = min(maxX, anchorScreen.maxX + gap)
+            let minY = parentFrame.minY + edgeMargin
+            let maxY = max(minY, parentFrame.maxY - tipSize.height - edgeMargin)
+            let y = min(max(anchorScreen.midY - tipSize.height * 0.5, minY), maxY)
+            origin = CGPoint(x: x.rounded(), y: y.rounded())
+        }
+
+        if parentWindow !== parent {
+            detachFromParent()
+            parentWindow = parent
+            attachWindowObservers(to: parent)
+            parent.addChildWindow(panel, ordered: .above)
+        } else if panel.parent !== parent {
+            parent.addChildWindow(panel, ordered: .above)
+        }
+
+        activeOwner = owner
+        panel.setFrame(CGRect(origin: origin, size: tipSize), display: true)
+        panel.orderFront(nil)
+        installScrollMonitor()
+    }
+
+    func hide(owner: ObjectIdentifier) {
+        guard activeOwner == owner else { return }
+        hideNow()
+    }
+
+    func hideNow() {
+        activeOwner = nil
+        removeScrollMonitor()
+        detachFromParent()
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+    }
+
+    func tearDown() {
+        hideNow()
+        panel?.close()
+        panel = nil
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NSPanel(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.ignoresMouseEvents = true
+        p.isReleasedWhenClosed = false
+        p.isRestorable = false
+        p.hidesOnDeactivate = false
+        p.animationBehavior = .none
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        panel = p
+        return p
+    }
+
+    private func makeContentView(text: String, maxWidth: CGFloat, appearance: NSAppearance) -> NSView {
+        let font = NSFont.systemFont(ofSize: 12)
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = font
+        label.textColor = .labelColor
+        label.alignment = .left
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 8
+        label.preferredMaxLayoutWidth = maxWidth
+
+        let fit = label.sizeThatFits(NSSize(width: maxWidth, height: 600))
+        let textW = min(maxWidth, max(16, ceil(fit.width)))
+        let textH = max(14, ceil(fit.height))
+        let padX: CGFloat = 7
+        let padY: CGFloat = 5
+        let boxW = textW + padX * 2
+        let boxH = max(24, textH + padY * 2)
+
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: boxW, height: boxH))
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 5
+        container.layer?.borderWidth = 1
+        appearance.performAsCurrentDrawingAppearance {
+            container.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            container.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+        }
+
+        label.frame = CGRect(x: padX, y: ((boxH - textH) * 0.5).rounded(), width: textW, height: textH)
+        container.addSubview(label)
+        return container
+    }
+
+    private func attachWindowObservers(to window: NSWindow) {
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didResignKeyNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didMoveNotification,
+            NSWindow.didResizeNotification
+        ]
+        windowObservers = names.map { name in
+            nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.hideNow() }
+            }
+        }
+    }
+
+    private func detachFromParent() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+        if let panel, let parent = panel.parent {
+            parent.removeChildWindow(panel)
+        }
+        parentWindow = nil
+    }
+
+    private func installScrollMonitor() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            Task { @MainActor in self?.hideNow() }
+            return event
+        }
+    }
+
+    private func removeScrollMonitor() {
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+            self.scrollMonitor = nil
+        }
+    }
+}
+
+private struct FloatingTooltipAnchor: NSViewRepresentable {
+    let active: Bool
+    let text: String
+    let placement: FloatingTooltipPlacement
+    let maxWidth: CGFloat
+
+    final class AnchorView: NSView {
+        var isActive = false
+        var tooltipText = ""
+        var placement: FloatingTooltipPlacement = .above
+        var maxWidth: CGFloat = 280
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                FloatingTooltipPresenter.shared.hide(owner: ObjectIdentifier(self))
+            } else {
+                syncTooltip()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            if isActive {
+                syncTooltip()
+            }
+        }
+
+        func syncTooltip() {
+            let owner = ObjectIdentifier(self)
+            if isActive, !tooltipText.isEmpty {
+                FloatingTooltipPresenter.shared.show(
+                    owner: owner,
+                    anchorView: self,
+                    text: tooltipText,
+                    placement: placement,
+                    maxWidth: maxWidth
+                )
+            } else {
+                FloatingTooltipPresenter.shared.hide(owner: owner)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        AnchorView(frame: .zero)
+    }
+
+    func updateNSView(_ view: AnchorView, context: Context) {
+        view.isActive = active
+        view.tooltipText = text
+        view.placement = placement
+        view.maxWidth = maxWidth
+        view.syncTooltip()
+    }
+
+    static func dismantleNSView(_ view: AnchorView, coordinator: ()) {
+        FloatingTooltipPresenter.shared.hide(owner: ObjectIdentifier(view))
+    }
+}
+
+private extension View {
+    func floatingTooltip(
+        active: Bool,
+        text: String,
+        placement: FloatingTooltipPlacement = .above,
+        maxWidth: CGFloat = 280
+    ) -> some View {
+        background {
+            FloatingTooltipAnchor(
+                active: active,
+                text: text,
+                placement: placement,
+                maxWidth: maxWidth
+            )
+        }
+    }
+}
+
+private struct AddSupplierMenuItem: Equatable {
+    let kind: SupplierKind
+    let title: String
+    let enabled: Bool
+}
+
+private struct AddSupplierMenuButton: View {
+    let items: [AddSupplierMenuItem]
+    let onSelect: (SupplierKind) -> Void
     @State private var hovered = false
+    @State private var anchorBox = AnchorBox()
 
     var body: some View {
-        HStack(spacing: 5) {
-            LucideIcon(name: "plus", size: 12.5)
-            Text("添加供应商")
-                .font(.system(size: 12.5, weight: .medium))
+        Button {
+            anchorBox.view?.popUp(items: items, onSelect: onSelect)
+        } label: {
+            HStack(alignment: .center, spacing: 5) {
+                LucideIcon(name: "plus", size: 12)
+                Text("添加供应商")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(hovered ? 0.13 : 0.08))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.primary.opacity(hovered ? 0.13 : 0.08))
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .background {
+            MenuAnchorRepresentable(box: anchorBox)
+        }
+        .accessibilityLabel("添加供应商")
+    }
+
+    @MainActor
+    private final class AnchorBox {
+        weak var view: MenuAnchorNSView?
+    }
+
+    private struct MenuAnchorRepresentable: NSViewRepresentable {
+        let box: AnchorBox
+
+        func makeNSView(context: Context) -> MenuAnchorNSView {
+            let view = MenuAnchorNSView(frame: .zero)
+            box.view = view
+            return view
+        }
+
+        func updateNSView(_ view: MenuAnchorNSView, context: Context) {
+            box.view = view
+        }
+    }
+
+    @MainActor
+    private final class MenuAnchorNSView: NSView {
+        private var currentItems: [AddSupplierMenuItem] = []
+        private var currentOnSelect: ((SupplierKind) -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func popUp(items: [AddSupplierMenuItem], onSelect: @escaping (SupplierKind) -> Void) {
+            currentItems = items
+            currentOnSelect = onSelect
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for (index, item) in items.enumerated() {
+                let entry = NSMenuItem(title: item.title, action: #selector(selectItem(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.tag = index
+                entry.isEnabled = item.enabled
+                menu.addItem(entry)
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+        }
+
+        @objc private func selectItem(_ sender: NSMenuItem) {
+            let index = sender.tag
+            guard index >= 0, index < currentItems.count else { return }
+            currentOnSelect?(currentItems[index].kind)
+        }
     }
 }
 
@@ -1297,7 +2122,7 @@ private struct SidebarUpgradeButton: View {
 
     var body: some View {
         Button(action: action) {
-            LucideIcon(name: "circle-arrow-up", size: 17)
+            LucideIcon(name: "circle-arrow-up", size: 16)
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 30, height: 30)
                 .background(
@@ -1308,21 +2133,7 @@ private struct SidebarUpgradeButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .overlay(alignment: .leading) {
-            if hovered {
-                Text(tooltip)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .fixedSize()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
-                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.separator) }
-                    .offset(x: 36)
-                    .allowsHitTesting(false)
-            }
-        }
-        .zIndex(2)
+        .floatingTooltip(active: hovered, text: tooltip, placement: .trailing, maxWidth: 240)
         .accessibilityLabel(tooltip)
     }
 }
@@ -1341,21 +2152,32 @@ private struct CapabilityBadge: View {
                     .fill(Color.primary.opacity(hovered ? 0.12 : 0.07))
             )
             .onHover { hovered = $0 }
-            .overlay(alignment: .top) {
-                if hovered {
-                    Text(tooltip)
-                        .font(.caption2)
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .fixedSize()
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
-                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.separator) }
-                        .offset(y: -26)
-                        .allowsHitTesting(false)
-                }
-            }
-            .zIndex(hovered ? 2 : 0)
+            .floatingTooltip(active: hovered, text: tooltip, placement: .above, maxWidth: 280)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tooltip)
+    }
+}
+
+private struct CapabilityStatusPill: View {
+    let icon: String
+    let isOpen: Bool
+    let tooltip: String
+    @State private var hovered = false
+
+    var body: some View {
+        LucideIcon(name: icon, size: 12)
+            .foregroundStyle(isOpen ? Color.accentColor : Color.secondary.opacity(0.78))
+            .frame(width: 28, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isOpen
+                            ? Color.accentColor.opacity(hovered ? 0.22 : 0.14)
+                            : Color.primary.opacity(hovered ? 0.12 : 0.07)
+                    )
+            )
+            .onHover { hovered = $0 }
+            .floatingTooltip(active: hovered, text: tooltip, placement: .above, maxWidth: 280)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tooltip)
     }
@@ -1433,6 +2255,48 @@ private final class SettingsUsage {
         }
     }
 
+    func applyProbedUsage(for account: CloudAccount, capabilities: ProviderCapabilities) {
+        let pairs: [(CloudMeter, CapabilityCheckItem)] = account == .volcengine
+            ? [
+                (.volcengineTranslation, capabilities.textTranslate),
+                (.volcengineOCR, capabilities.ocr),
+                (.volcengineImageTranslation, capabilities.imageTranslate)
+            ]
+            : [
+                (.aliyunTranslation, capabilities.textTranslate),
+                (.aliyunOCR, capabilities.ocr),
+                (.aliyunImageTranslation, capabilities.imageTranslate)
+            ]
+
+        for (meter, item) in pairs {
+            if item.usage == .enabled, let used = item.used {
+                tasks.removeValue(forKey: meter)?.cancel()
+                attempted.insert(meter)
+                entries[meter] = Entry(
+                    cached: CloudUsageSnapshot(used: used, checkedAt: item.checkedAt),
+                    live: item.note == nil ? used : nil,
+                    note: item.note,
+                    querying: false
+                )
+            } else if item.usage == .disabled, !item.detail.isEmpty {
+                tasks.removeValue(forKey: meter)?.cancel()
+                attempted.insert(meter)
+                var entry = entries[meter] ?? Entry()
+                entry.note = item.detail
+                entry.querying = false
+                entries[meter] = entry
+            }
+        }
+    }
+
+    func cancelAll() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        for meter in entries.keys {
+            entries[meter]?.querying = false
+        }
+    }
+
     func invalidate(_ account: CloudAccount) {
         for meter in entries.keys.filter({ $0.account == account }) {
             tasks.removeValue(forKey: meter)?.cancel()
@@ -1478,23 +2342,12 @@ private struct CloudUsageRing: View {
             hovered = hovering
             if hovering { usage.request(meter, read: readUsage) }
         }
-        .overlay(alignment: .trailing) {
-            if hovered {
-                Text(detail.isEmpty ? "悬停或按下以查询用量。" : detail)
-                    .font(.caption)
-                    .lineLimit(4)
-                    .frame(maxWidth: 240, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .fixedSize()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.separator) }
-                    .offset(x: -(Self.hoverWidth + 6))
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .zIndex(1)
+        .floatingTooltip(
+            active: hovered,
+            text: detail.isEmpty ? "悬停或按下以查询用量。" : detail,
+            placement: .leading,
+            maxWidth: 260
+        )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(meter.title)
         .accessibilityValue(detail)

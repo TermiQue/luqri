@@ -62,9 +62,9 @@ if [[ $version != "$expected_version" ]]; then
 fi
 bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 if [[ $architecture == arm64 ]]; then
-    filename="Luqri-macOS-arm64.dmg"
+    filename="Luqri-${version}-macOS-arm64.dmg"
 else
-    filename="Luqri-macOS-universal${suffix}.dmg"
+    filename="Luqri-${version}-macOS-universal${suffix}.dmg"
 fi
 dmg="$scratch/$filename"
 ln -s /Applications "$scratch/stage/Applications"

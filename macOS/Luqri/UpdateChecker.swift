@@ -35,7 +35,6 @@ struct UpdateStatus: Codable, Equatable, Sendable {
     var error: String? = nil
 
     var latestVersion: String? { target?.version }
-    var hasUpdate: Bool { phase == .available }
     var hasActiveNotice: Bool {
         switch phase {
         case .available, .downloading, .verifying, .readyToInstall: true
@@ -122,9 +121,9 @@ enum UpdateArchitecture: String, Sendable {
         #endif
     }
 
-    var macOSPackageFilename: String? {
+    func macOSPackageFilename(for version: String) -> String? {
         switch self {
-        case .arm64: UpdateManifest.macOSArm64Package
+        case .arm64: UpdateManifest.macOSArm64Package(for: version)
         case .unsupported: nil
         }
     }
@@ -137,12 +136,12 @@ struct UpdateManifest: Equatable, Sendable {
     }
 
     static let supportedSchemaVersion: Int64 = 2
-    static let macOSArm64Package = "Luqri-macOS-arm64.dmg"
-    static let windowsX64Package = "Luqri-Setup-Windows-x64.exe"
-    static let windowsArm64Package = "Luqri-Setup-Windows-arm64.exe"
-    static let requiredPackages: Set<String> = [
-        macOSArm64Package, windowsX64Package, windowsArm64Package
-    ]
+    static func macOSArm64Package(for version: String) -> String { "Luqri-\(version)-macOS-arm64.dmg" }
+    static func windowsX64Package(for version: String) -> String { "Luqri-\(version)-Setup-Windows-x64.exe" }
+    static func windowsArm64Package(for version: String) -> String { "Luqri-\(version)-Setup-Windows-arm64.exe" }
+    static func requiredPackages(for version: String) -> Set<String> {
+        [macOSArm64Package(for: version), windowsX64Package(for: version), windowsArm64Package(for: version)]
+    }
 
     let schemaVersion: Int
     let version: ReleaseVersion
@@ -165,15 +164,16 @@ struct UpdateManifest: Equatable, Sendable {
               let version = ReleaseVersion.parse(versionString) else {
             throw UpdateFailure.invalidManifest("更新清单版本号格式无效。")
         }
+        let expectedPackages = requiredPackages(for: version.description)
         guard case .object(let packageEntries) = top["packages"],
-              packageEntries.count == requiredPackages.count else {
+              packageEntries.count == expectedPackages.count else {
             throw UpdateFailure.invalidManifest("更新清单安装包列表不完整或包含额外字段。")
         }
 
         var packages: [String: Package] = [:]
         packages.reserveCapacity(packageEntries.count)
         for (name, value) in packageEntries {
-            guard requiredPackages.contains(name) else {
+            guard expectedPackages.contains(name) else {
                 throw UpdateFailure.invalidManifest("更新清单包含未知安装包项。")
             }
             guard case .object(let fields) = value, fields.count == 2 else {
@@ -189,7 +189,7 @@ struct UpdateManifest: Equatable, Sendable {
             }
             packages[name] = Package(size: size, sha256: sha256)
         }
-        guard Set(packages.keys) == requiredPackages else {
+        guard Set(packages.keys) == expectedPackages else {
             throw UpdateFailure.invalidManifest("更新清单缺少必需的安装包条目。")
         }
         return UpdateManifest(schemaVersion: Int(schemaVersion), version: version, packages: packages)
@@ -241,7 +241,7 @@ enum UpdateChecker {
     static var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             .flatMap { let t = $0.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : t }
-            ?? "1.0.4"
+            ?? "1.0.5"
     }
 
     static var updatesDirectory: URL {
@@ -486,13 +486,13 @@ enum UpdateChecker {
             return result
         }
 
-        guard let filename = architecture.macOSPackageFilename,
+        let versionString = manifest.version.description
+        guard let filename = architecture.macOSPackageFilename(for: versionString),
               let package = manifest.packages[filename] else {
             result.error = UpdateFailure.unsupportedArchitecture.errorDescription
             return result
         }
 
-        let versionString = manifest.version.description
         let downloadURL = packageDownloadURL(
             for: versionString,
             filename: filename,
@@ -638,7 +638,7 @@ enum UpdateChecker {
             try Task.checkCancellation()
             let chunk: Data
             do {
-                chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+                chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
             } catch {
                 throw UpdateFailure.fileSystem("读取安装包校验数据失败。")
             }
@@ -710,8 +710,10 @@ private enum UpdateHTTP {
     ) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
+        configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = resourceTimeout
         return configuration

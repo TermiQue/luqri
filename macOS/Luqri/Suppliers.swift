@@ -1,5 +1,105 @@
 import Foundation
 
+enum CapabilityState: Int, Codable, Equatable, Hashable, Sendable {
+    case unknown = 0
+    case enabled = 1
+    case disabled = 2
+}
+
+struct CapabilityCheckItem: Codable, Equatable, Hashable, Sendable {
+    var service: CapabilityState = .unknown
+    var usage: CapabilityState = .unknown
+    var detail: String = ""
+    var used: Decimal? = nil
+    var checkedAt: Date? = nil
+    var note: String? = nil
+}
+
+struct ProviderCapabilities: Codable, Equatable, Hashable, Sendable {
+    var textTranslate = CapabilityCheckItem()
+    var ocr = CapabilityCheckItem()
+    var imageTranslate = CapabilityCheckItem()
+    var hasChecked: Bool = false
+    var checkedAt: Date? = nil
+}
+
+enum ImageTranslateMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case stitched
+    case native
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .stitched: "拼接"
+        case .native: "原生"
+        }
+    }
+}
+
+struct ImageTranslatePreferences: Equatable, Codable, Sendable {
+    static let modeKey = "imageTranslateMode"
+    static let providerKey = "imageTranslateProvider"
+    static let showOriginalKey = "imageTranslateShowOriginal"
+    static let stitchOCRProviderKey = "imageStitchOCRProvider"
+    static let stitchTranslationIDKey = "imageStitchTranslationID"
+
+    var mode: ImageTranslateMode = .stitched
+    var nativeProvider: CloudAccount = .aliyun
+    var showOriginal: Bool = false
+    var stitchOCRProvider: OCRProvider = .appleVision
+    var stitchTranslationID: String = ""
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        var prefs = Self()
+        if let rawMode = defaults.string(forKey: modeKey), let mode = ImageTranslateMode(rawValue: rawMode) {
+            prefs.mode = mode
+        }
+        if let rawProvider = defaults.string(forKey: providerKey), let account = CloudAccount(rawValue: rawProvider) {
+            prefs.nativeProvider = account
+        }
+        prefs.showOriginal = defaults.bool(forKey: showOriginalKey)
+        if let rawOCR = defaults.string(forKey: stitchOCRProviderKey), let ocr = OCRProvider(rawValue: rawOCR) {
+            prefs.stitchOCRProvider = ocr
+        }
+        prefs.stitchTranslationID = defaults.string(forKey: stitchTranslationIDKey) ?? ""
+        return prefs
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: Self.modeKey)
+        defaults.set(nativeProvider.rawValue, forKey: Self.providerKey)
+        defaults.set(showOriginal, forKey: Self.showOriginalKey)
+        defaults.set(stitchOCRProvider.rawValue, forKey: Self.stitchOCRProviderKey)
+        if stitchTranslationID.isEmpty {
+            defaults.removeObject(forKey: Self.stitchTranslationIDKey)
+        } else {
+            defaults.set(stitchTranslationID, forKey: Self.stitchTranslationIDKey)
+        }
+    }
+
+    func activeNativeProvider(available: [CloudAccount]) -> CloudAccount? {
+        guard !available.isEmpty else { return nil }
+        return available.contains(nativeProvider) ? nativeProvider : available.first
+    }
+
+    func activeStitchOCRProvider(available: [OCRProvider], fallback: OCRProvider) -> OCRProvider {
+        if available.contains(stitchOCRProvider) { return stitchOCRProvider }
+        if available.contains(fallback) { return fallback }
+        return available.first ?? .appleVision
+    }
+
+    func activeStitchTranslationSupplier(
+        configured: [SupplierConfig], enabled: [SupplierConfig]
+    ) -> SupplierConfig? {
+        guard !configured.isEmpty else { return nil }
+        if !stitchTranslationID.isEmpty, let matched = configured.first(where: { $0.id == stitchTranslationID }) {
+            return matched
+        }
+        return enabled.first ?? configured.first
+    }
+}
+
 enum SupplierKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case apple
     case bilibili
@@ -46,6 +146,7 @@ enum SupplierKind: String, CaseIterable, Codable, Identifiable, Sendable {
     var isExpandable: Bool { self != .apple }
     var supportsTextTranslation: Bool { true }
     var supportsOCR: Bool { self == .apple || self == .volcengine || self == .aliyun }
+    var supportsImageTranslation: Bool { self == .volcengine || self == .aliyun }
 
     var translationMeter: CloudMeter? {
         switch self {
@@ -92,6 +193,11 @@ struct SupplierConfig: Codable, Equatable, Hashable, Identifiable, Sendable {
     var model: String
     var allowKeyless: Bool
     var userAgent: String
+    var capabilities: ProviderCapabilities
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, baseURL, model, allowKeyless, userAgent, capabilities
+    }
 
     init(
         id: String,
@@ -100,7 +206,8 @@ struct SupplierConfig: Codable, Equatable, Hashable, Identifiable, Sendable {
         baseURL: String = "",
         model: String = "",
         allowKeyless: Bool = false,
-        userAgent: String = ""
+        userAgent: String = "",
+        capabilities: ProviderCapabilities = ProviderCapabilities()
     ) {
         self.id = id
         self.kind = kind
@@ -109,6 +216,37 @@ struct SupplierConfig: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.model = model
         self.allowKeyless = allowKeyless
         self.userAgent = userAgent
+        self.capabilities = capabilities
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(SupplierKind.self, forKey: .kind)
+        name = try container.decode(String.self, forKey: .name)
+        baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        allowKeyless = try container.decodeIfPresent(Bool.self, forKey: .allowKeyless) ?? false
+        userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
+        if kind.cloudAccount != nil {
+            capabilities = try container.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities) ?? ProviderCapabilities()
+        } else {
+            capabilities = ProviderCapabilities()
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(name, forKey: .name)
+        try container.encode(baseURL, forKey: .baseURL)
+        try container.encode(model, forKey: .model)
+        try container.encode(allowKeyless, forKey: .allowKeyless)
+        try container.encode(userAgent, forKey: .userAgent)
+        if kind.cloudAccount != nil && capabilities.hasChecked {
+            try container.encode(capabilities, forKey: .capabilities)
+        }
     }
 
     var displayTitle: String {
@@ -130,9 +268,34 @@ struct SupplierConfig: Codable, Equatable, Hashable, Identifiable, Sendable {
     var isExpandable: Bool { kind.isExpandable }
     var supportsTextTranslation: Bool { kind.supportsTextTranslation }
     var supportsOCR: Bool { kind.supportsOCR }
+    var supportsImageTranslation: Bool { kind.supportsImageTranslation }
     var translationMeter: CloudMeter? { kind.translationMeter }
     var ocrProvider: OCRProvider? { kind.ocrProvider }
     var cloudAccount: CloudAccount? { kind.cloudAccount }
+
+    var isTextTranslationEnabled: Bool {
+        guard supportsTextTranslation else { return false }
+        if cloudAccount != nil, capabilities.hasChecked, capabilities.textTranslate.service == .disabled {
+            return false
+        }
+        return true
+    }
+
+    var isOCREnabled: Bool {
+        guard supportsOCR else { return false }
+        if cloudAccount != nil, capabilities.hasChecked, capabilities.ocr.service == .disabled {
+            return false
+        }
+        return true
+    }
+
+    var isImageTranslationEnabled: Bool {
+        guard supportsImageTranslation else { return false }
+        if cloudAccount != nil, capabilities.hasChecked, capabilities.imageTranslate.service == .disabled {
+            return false
+        }
+        return true
+    }
 
     static func apple() -> Self {
         SupplierConfig(id: appleID, kind: .apple, name: SupplierKind.apple.defaultName, allowKeyless: true)

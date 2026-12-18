@@ -7,12 +7,14 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
     case translate = 1
     case recognize
     case screenshotTranslate
+    case imageTranslate
 
     var title: String {
         switch self {
         case .translate: "划词翻译"
         case .recognize: "OCR 识别"
         case .screenshotTranslate: "OCR 翻译"
+        case .imageTranslate: "图片翻译"
         }
     }
 
@@ -20,7 +22,8 @@ enum Command: UInt32, CaseIterable, Codable, Sendable {
         let (code, symbol): (Int, String) = switch self {
         case .translate: (kVK_ANSI_D, "d")
         case .recognize: (kVK_ANSI_W, "w")
-        case .screenshotTranslate: (kVK_ANSI_S, "s")
+        case .screenshotTranslate: (kVK_ANSI_E, "e")
+        case .imageTranslate: (kVK_ANSI_S, "s")
         }
         return Shortcut(keyCode: UInt32(code), modifiers: UInt32(optionKey), key: symbol)
     }
@@ -818,7 +821,8 @@ final class GlobalShortcuts {
         }
 
         if !needsTapCommands.isEmpty {
-            if !installEventTap() {
+            let tapShortcuts = needsTapCommands.map { bindings[$0] ?? $0.defaultShortcut }
+            if !installEventTap(for: tapShortcuts) {
                 for command in needsTapCommands { failed.insert(command) }
             }
         }
@@ -843,16 +847,24 @@ final class GlobalShortcuts {
 
     // MARK: - CGEventTap for Double-Tap, Modifier Chords, and Mouse Shortcuts
 
-    private func installEventTap() -> Bool {
+    private func installEventTap(for shortcuts: [Shortcut]) -> Bool {
         uninstallEventTap()
         guard AXIsProcessTrusted() else { return false }
 
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << CGEventType.otherMouseDown.rawValue) |
-            (1 << CGEventType.otherMouseUp.rawValue)
+        // Subscribe only to event types required by the active enhanced shortcuts to minimize idle wakeups.
+        var mask: CGEventMask = 0
+        for shortcut in shortcuts {
+            if shortcut.mouseButton != .none {
+                mask |= (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+            } else if shortcut.modifierOnly {
+                mask |= (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+            } else if shortcut.isCapsLock {
+                mask |= (1 << CGEventType.flagsChanged.rawValue)
+            } else if shortcut.doubleTap {
+                mask |= (1 << CGEventType.keyDown.rawValue)
+            }
+        }
+        guard mask != 0 else { return false }
 
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
@@ -1460,6 +1472,22 @@ enum Clipboard {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+    }
+
+    @discardableResult
+    static func writeImage(_ image: CGImage, to pasteboard: NSPasteboard = .general) -> Bool {
+        autoreleasepool {
+            let rep = NSBitmapImageRep(cgImage: image)
+            guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+            let item = NSPasteboardItem()
+            var wrote = item.setData(png, forType: .png)
+            if let tiff = rep.tiffRepresentation {
+                wrote = item.setData(tiff, forType: .tiff) || wrote
+            }
+            guard wrote else { return false }
+            pasteboard.clearContents()
+            return pasteboard.writeObjects([item])
+        }
     }
 }
 
