@@ -145,6 +145,10 @@ final class ScreenshotCapture {
         let size = pixelSize(for: selection.rect.size, scale: CGFloat(filter.pointPixelScale), limit: limit)
         configuration.width = size.width
         configuration.height = size.height
+        configuration.captureResolution = .best
+        configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.shouldBeOpaque = true
+        configuration.capturesAudio = false
         configuration.showsCursor = false
         return try await withCheckedThrowingContinuation { continuation in
             SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in

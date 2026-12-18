@@ -2,7 +2,7 @@ import Foundation
 import os
 import Vision
 
-enum OCRProvider: String, CaseIterable, Identifiable, Codable {
+enum OCRProvider: String, CaseIterable, Identifiable, Codable, Sendable {
     case appleVision, volcengine, aliyun
 
     static let preferenceKey = "ocrProvider"
@@ -112,12 +112,28 @@ enum ScreenOCR {
         return [primary]
     }
 
-    // Vision permits cancellation from another thread. Processing and results stay on the worker.
+    // Vision permits cancellation from another thread. Requests and results stay scoped inside autoreleasepool
+    // so internal neural-engine buffers are released immediately after each recognition finishes.
     private final class Recognition: @unchecked Sendable {
-        private let request = VNRecognizeTextRequest()
-        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+        private let source: Language?
+        private let lock = NSLock()
+        private var cancelled = false
+        private var activeRequest: VNRecognizeTextRequest?
 
         init(source: Language?) {
+            self.source = source
+        }
+
+        func cancel() {
+            let request: VNRecognizeTextRequest? = lock.withLock {
+                cancelled = true
+                return activeRequest
+            }
+            request?.cancel()
+        }
+
+        private func makeRequest() throws -> VNRecognizeTextRequest {
+            let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
             let languages = source.map {
@@ -125,26 +141,40 @@ enum ScreenOCR {
             } ?? []
             request.automaticallyDetectsLanguage = languages.isEmpty
             if !languages.isEmpty { request.recognitionLanguages = languages }
+
+            let shouldCancel = lock.withLock { () -> Bool in
+                if cancelled { return true }
+                activeRequest = request
+                return false
+            }
+            if shouldCancel { throw CancellationError() }
+            return request
         }
 
-        func cancel() {
-            cancelled.withLock { $0 = true }
-            request.cancel()
+        private func clearActiveRequest() {
+            lock.withLock { activeRequest = nil }
+        }
+
+        private var isCancelled: Bool {
+            lock.withLock { cancelled }
         }
 
         func perform(on image: CGImage) throws -> String {
             try autoreleasepool {
+                defer { clearActiveRequest() }
+                let request = try makeRequest()
+                let (prepared, _) = Self.prepareForVision(image)
                 do {
                     try checkCancellation()
-                    try VNImageRequestHandler(cgImage: image).perform([request])
+                    try VNImageRequestHandler(cgImage: prepared).perform([request])
                 } catch {
                     try checkCancellation()
                     throw error
                 }
                 try checkCancellation()
-                let width = image.width, height = image.height
+                let width = prepared.width, height = prepared.height
                 let observations = (request.results ?? []).lazy.prefix { _ in
-                    !self.cancelled.withLock { $0 }
+                    !self.isCancelled
                 }
                 let lines = observations.compactMap { observation -> OCRLine? in
                     guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -160,6 +190,8 @@ enum ScreenOCR {
 
         func performLines(on image: CGImage) throws -> [ImageOCRLine] {
             try autoreleasepool {
+                defer { clearActiveRequest() }
+                let request = try makeRequest()
                 let (prepared, transform) = Self.prepareForVision(image)
                 do {
                     try checkCancellation()
@@ -171,7 +203,7 @@ enum ScreenOCR {
                 try checkCancellation()
                 let width = prepared.width, height = prepared.height
                 let observations = (request.results ?? []).lazy.prefix { _ in
-                    !self.cancelled.withLock { $0 }
+                    !self.isCancelled
                 }
                 let lines: [ImageOCRLine] = Array(observations.compactMap { observation -> ImageOCRLine? in
                     guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -201,8 +233,7 @@ enum ScreenOCR {
             )
             // Upscale tiny UI crops 2x with slight padding so small glyphs are recognized accurately.
             guard (origH < 64 || (origW <= 320 && origH <= 160)),
-                  origW * 2 + 24 <= 2048, origH * 2 + 24 <= 2048,
-                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+                  origW * 2 + 24 <= 2048, origH * 2 + 24 <= 2048 else {
                 return (image, identity)
             }
             let scaledW = origW * 2
@@ -212,7 +243,8 @@ enum ScreenOCR {
             let canvasH = scaledH + pad * 2
             guard let ctx = CGContext(
                 data: nil, width: canvasW, height: canvasH, bitsPerComponent: 8,
-                bytesPerRow: 0, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                bytesPerRow: 0, space: CloudOCRImage.sRGBColorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
             ) else {
                 return (image, identity)
             }
@@ -230,7 +262,7 @@ enum ScreenOCR {
         }
 
         private func checkCancellation() throws {
-            if cancelled.withLock({ $0 }) { throw CancellationError() }
+            if isCancelled { throw CancellationError() }
         }
     }
 }

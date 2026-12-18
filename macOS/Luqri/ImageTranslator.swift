@@ -24,7 +24,7 @@ struct RawRGBAImage: Sendable {
     init(cgImage: CGImage) throws {
         let w = cgImage.width
         let h = cgImage.height
-        guard w > 0, h > 0, let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+        guard w > 0, h > 0 else {
             throw CloudFailure("无效的原始图像。")
         }
         var buffer = [UInt8](repeating: 0xFF, count: w * h * 4)
@@ -36,20 +36,16 @@ struct RawRGBAImage: Sendable {
                       height: h,
                       bitsPerComponent: 8,
                       bytesPerRow: w * 4,
-                      space: colorSpace,
+                      space: CloudOCRImage.sRGBColorSpace,
                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                   ) else { return false }
-            // Flatten any transparency onto white for consistent luminance & contrast sampling.
+            // Flatten any transparency onto opaque white; source-over preserves alpha == 0xFF everywhere.
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
             ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
         guard ok else { throw CloudFailure("无法读取图像像素数据。") }
-        // Force opaque alpha channel.
-        for idx in stride(from: 3, to: buffer.count, by: 4) {
-            buffer[idx] = 0xFF
-        }
         self.width = w
         self.height = h
         self.rgba = buffer
@@ -127,10 +123,14 @@ enum ImageTranslator {
         return dr * dr + dg * dg + db * db
     }
 
+    private static let srgbLinearLUT: [Float] = (0..<256).map { i in
+        let s = Float(i) / 255.0
+        return s <= 0.04045 ? (s / 12.92) : powf((s + 0.055) / 1.055, 2.4)
+    }
+
     @inline(__always)
     private static func srgbToLinear(_ c: UInt8) -> Float {
-        let s = Float(c) / 255.0
-        return s <= 0.04045 ? (s / 12.92) : powf((s + 0.055) / 1.055, 2.4)
+        srgbLinearLUT[Int(c)]
     }
 
     /// WCAG 2.1 relative luminance using linearized sRGB.
@@ -225,16 +225,26 @@ enum ImageTranslator {
         return medianRGB(pts)
     }
 
-    private static func pointInsideOtherBlock(x: Int, y: Int, selfIdx: Int, blocks: [ImageTextBlock]) -> Bool {
-        let fx = CGFloat(x)
-        let fy = CGFloat(y)
-        for (i, blk) in blocks.enumerated() where i != selfIdx && !blk.bounds.isEmpty {
-            let b = blk.bounds
-            if fx >= b.minX - 1 && fx <= b.maxX + 1 && fy >= b.minY - 1 && fy <= b.maxY + 1 {
-                return true
-            }
+    @inline(__always)
+    private static func medianOfUpTo4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8, count: Int) -> UInt8 {
+        switch count {
+        case 1: return a
+        case 2: return max(a, b)
+        case 3:
+            var x = a, y = b, z = c
+            if x > y { swap(&x, &y) }
+            if y > z { swap(&y, &z) }
+            if x > y { swap(&x, &y) }
+            return y
+        default:
+            var v0 = a, v1 = b, v2 = c, v3 = d
+            if v0 > v1 { swap(&v0, &v1) }
+            if v2 > v3 { swap(&v2, &v3) }
+            if v0 > v2 { swap(&v0, &v2) }
+            if v1 > v3 { swap(&v1, &v3) }
+            if v1 > v2 { swap(&v1, &v2) }
+            return v2
         }
-        return false
     }
 
     // MARK: - Coons Patch Inpainting
@@ -257,17 +267,52 @@ enum ImageTranslator {
         let bw = x1 - x0
         let bh = y1 - y0
 
+        let haloRect = CGRect(x: x0 - 4, y: y0 - 4, width: bw + 8, height: bh + 8)
+        var nearbyRects: [CGRect] = []
+        for (i, blk) in allBlocks.enumerated() where i != selfIdx && !blk.bounds.isEmpty {
+            let expanded = blk.bounds.insetBy(dx: -1, dy: -1)
+            if expanded.intersects(haloRect) {
+                nearbyRects.append(expanded)
+            }
+        }
+
+        @inline(__always)
+        func insideNearby(_ x: Int, _ y: Int) -> Bool {
+            guard !nearbyRects.isEmpty else { return false }
+            let fx = CGFloat(x)
+            let fy = CGFloat(y)
+            for b in nearbyRects {
+                if fx >= b.minX && fx <= b.maxX && fy >= b.minY && fy <= b.maxY { return true }
+            }
+            return false
+        }
+
         func sampleOutward(px: Int, py: Int, dx: Int, dy: Int) -> RGB {
-            var ring: [RGB] = []
-            ring.reserveCapacity(4)
+            var r0: UInt8 = 0, r1: UInt8 = 0, r2: UInt8 = 0, r3: UInt8 = 0
+            var g0: UInt8 = 0, g1: UInt8 = 0, g2: UInt8 = 0, g3: UInt8 = 0
+            var b0: UInt8 = 0, b1: UInt8 = 0, b2: UInt8 = 0, b3: UInt8 = 0
+            var count = 0
             for d in 1...4 {
                 let sx = px + dx * d
                 let sy = py + dy * d
                 if sx < 0 || sx >= imgW || sy < 0 || sy >= imgH { continue }
-                if pointInsideOtherBlock(x: sx, y: sy, selfIdx: selfIdx, blocks: allBlocks) { continue }
-                ring.append(source.readPixel(x: sx, y: sy))
+                if insideNearby(sx, sy) { continue }
+                let p = source.readPixel(x: sx, y: sy)
+                switch count {
+                case 0: r0 = p.r; g0 = p.g; b0 = p.b
+                case 1: r1 = p.r; g1 = p.g; b1 = p.b
+                case 2: r2 = p.r; g2 = p.g; b2 = p.b
+                default: r3 = p.r; g3 = p.g; b3 = p.b
+                }
+                count += 1
             }
-            if !ring.isEmpty { return medianRGB(ring) }
+            if count > 0 {
+                return RGB(
+                    r: medianOfUpTo4(r0, r1, r2, r3, count: count),
+                    g: medianOfUpTo4(g0, g1, g2, g3, count: count),
+                    b: medianOfUpTo4(b0, b1, b2, b3, count: count)
+                )
+            }
             return source.readPixel(x: min(max(px + dx * 2, 0), imgW - 1),
                                     y: min(max(py + dy * 2, 0), imgH - 1))
         }
@@ -355,60 +400,69 @@ enum ImageTranslator {
         let isBusy = localRoughness > 14.0
         // For vertical stripes, preserve stripe geometry (no flat scrim) and rely on halo for readability.
         let scrimMix: Float = (isBusy && !verticalStripePattern) ? 0.48 : 0.0
+        let oneMinusScrim: Float = 1.0 - scrimMix
+        let scrimR: Float = Float(medBg.r) * scrimMix
+        let scrimG: Float = Float(medBg.g) * scrimMix
+        let scrimB: Float = Float(medBg.b) * scrimMix
         let featherPx: Float = (bw >= 12 && bh >= 12) ? 2.5 : 1.0
-        let pi: Float = .pi
+        let piOverFeather: Float = .pi / featherPx
+        let invBwMinus1: Float = bw > 1 ? 1.0 / Float(bw - 1) : 0.0
+        let invBhMinus1: Float = bh > 1 ? 1.0 / Float(bh - 1) : 0.0
 
-        for j in 0..<bh {
-            let v: Float = bh > 1 ? Float(j) / Float(bh - 1) : 0.5
-            let distY = Float(min(j, bh - 1 - j))
-            let lv = left[j]
-            let rv = right[j]
-            let rowBase = (y0 + j) * imgW
+        canvas.withUnsafeMutableBufferPointer { dst in
+            for j in 0..<bh {
+                let v: Float = bh > 1 ? Float(j) * invBhMinus1 : 0.5
+                let oneMinusV: Float = 1.0 - v
+                let distY = Float(min(j, bh - 1 - j))
+                let lv = left[j]
+                let rv = right[j]
+                let rowBase = (y0 + j) * imgW + x0
 
-            for i in 0..<bw {
-                let u: Float = bw > 1 ? Float(i) / Float(bw - 1) : 0.5
-                let tu = top[i]
-                let bu = bot[i]
+                for i in 0..<bw {
+                    let u: Float = bw > 1 ? Float(i) * invBwMinus1 : 0.5
+                    let oneMinusU: Float = 1.0 - u
+                    let tu = top[i]
+                    let bu = bot[i]
 
-                var pr: Float
-                var pg: Float
-                var pb: Float
-                if verticalStripePattern {
-                    pr = (1.0 - v) * tu.r + v * bu.r
-                    pg = (1.0 - v) * tu.g + v * bu.g
-                    pb = (1.0 - v) * tu.b + v * bu.b
-                } else {
-                    let w00 = (1.0 - u) * (1.0 - v)
-                    let w10 = u * (1.0 - v)
-                    let w01 = (1.0 - u) * v
-                    let w11 = u * v
-                    pr = (1.0 - v) * tu.r + v * bu.r + (1.0 - u) * lv.r + u * rv.r - (w00 * c00.r + w10 * c10.r + w01 * c01.r + w11 * c11.r)
-                    pg = (1.0 - v) * tu.g + v * bu.g + (1.0 - u) * lv.g + u * rv.g - (w00 * c00.g + w10 * c10.g + w01 * c01.g + w11 * c11.g)
-                    pb = (1.0 - v) * tu.b + v * bu.b + (1.0 - u) * lv.b + u * rv.b - (w00 * c00.b + w10 * c10.b + w01 * c01.b + w11 * c11.b)
+                    var pr: Float
+                    var pg: Float
+                    var pb: Float
+                    if verticalStripePattern {
+                        pr = oneMinusV * tu.r + v * bu.r
+                        pg = oneMinusV * tu.g + v * bu.g
+                        pb = oneMinusV * tu.b + v * bu.b
+                    } else {
+                        let w00 = oneMinusU * oneMinusV
+                        let w10 = u * oneMinusV
+                        let w01 = oneMinusU * v
+                        let w11 = u * v
+                        pr = oneMinusV * tu.r + v * bu.r + oneMinusU * lv.r + u * rv.r - (w00 * c00.r + w10 * c10.r + w01 * c01.r + w11 * c11.r)
+                        pg = oneMinusV * tu.g + v * bu.g + oneMinusU * lv.g + u * rv.g - (w00 * c00.g + w10 * c10.g + w01 * c01.g + w11 * c11.g)
+                        pb = oneMinusV * tu.b + v * bu.b + oneMinusU * lv.b + u * rv.b - (w00 * c00.b + w10 * c10.b + w01 * c01.b + w11 * c11.b)
+                    }
+
+                    if scrimMix > 0 {
+                        pr = pr * oneMinusScrim + scrimR
+                        pg = pg * oneMinusScrim + scrimG
+                        pb = pb * oneMinusScrim + scrimB
+                    }
+
+                    let distX = Float(min(i, bw - 1 - i))
+                    let edgeDist = min(distX, distY)
+                    let idx = (rowBase + i) * 4
+                    if edgeDist < featherPx {
+                        let alpha = 0.5 - 0.5 * cosf(edgeDist * piOverFeather)
+                        let invAlpha = 1.0 - alpha
+                        dst[idx] = clampU8(Float(dst[idx]) * invAlpha + pr * alpha)
+                        dst[idx + 1] = clampU8(Float(dst[idx + 1]) * invAlpha + pg * alpha)
+                        dst[idx + 2] = clampU8(Float(dst[idx + 2]) * invAlpha + pb * alpha)
+                    } else {
+                        dst[idx] = clampU8(pr)
+                        dst[idx + 1] = clampU8(pg)
+                        dst[idx + 2] = clampU8(pb)
+                    }
+                    dst[idx + 3] = 0xFF
                 }
-
-                if scrimMix > 0 {
-                    pr = pr * (1.0 - scrimMix) + Float(medBg.r) * scrimMix
-                    pg = pg * (1.0 - scrimMix) + Float(medBg.g) * scrimMix
-                    pb = pb * (1.0 - scrimMix) + Float(medBg.b) * scrimMix
-                }
-
-                let distX = Float(min(i, bw - 1 - i))
-                let edgeDist = min(distX, distY)
-                var alpha: Float = 1.0
-                if edgeDist < featherPx {
-                    let t = edgeDist / featherPx
-                    alpha = 0.5 - 0.5 * cosf(t * pi)
-                }
-
-                let idx = (rowBase + x0 + i) * 4
-                let or_ = Float(canvas[idx])
-                let og = Float(canvas[idx + 1])
-                let ob = Float(canvas[idx + 2])
-                canvas[idx] = clampU8(or_ * (1.0 - alpha) + pr * alpha)
-                canvas[idx + 1] = clampU8(og * (1.0 - alpha) + pg * alpha)
-                canvas[idx + 2] = clampU8(ob * (1.0 - alpha) + pb * alpha)
-                canvas[idx + 3] = 0xFF
             }
         }
 
@@ -429,22 +483,27 @@ enum ImageTranslator {
         let x1 = min(max(Int(ceil(box.maxX)), 0), source.width - 1)
         let y1 = min(max(Int(ceil(box.maxY)), 0), source.height - 1)
 
-        var samples: [(distSq: Int, color: RGB)] = []
         let stepX = max(1, (x1 - x0) / 48)
         let stepY = max(1, (y1 - y0) / 32)
+        let cols = (x1 - x0) / stepX + 1
+        let rows = (y1 - y0) / stepY + 1
+
+        var samples: [(distSq: Int, color: RGB)] = []
+        samples.reserveCapacity(cols * rows)
         var maxDistSq = 0
 
-        var y = y0
-        while y <= y1 {
-            var x = x0
-            while x <= x1 {
+        // Single column-major scan so both maxDistSq and per-column ink coverage reuse the same samples.
+        var x = x0
+        while x <= x1 {
+            var y = y0
+            while y <= y1 {
                 let c = source.readPixel(x: x, y: y)
                 let d = colorDistSq(c, bg)
                 if d > maxDistSq { maxDistSq = d }
                 samples.append((d, c))
-                x += stepX
+                y += stepY
             }
-            y += stepY
+            x += stepX
         }
 
         var out = ForegroundStyle(color: bestFallbackColor(against: bg), isBold: false)
@@ -457,24 +516,20 @@ enum ImageTranslator {
         var activeColPixels = 0
         var activeColInk = 0
 
-        var x = x0
-        while x <= x1 {
+        for col in 0..<cols {
+            let base = col * rows
+            let end = min(base + rows, samples.count)
+            guard base < end else { break }
             var colInk = 0
-            var colTot = 0
-            var sy = y0
-            while sy <= y1 {
-                let c = source.readPixel(x: x, y: sy)
-                let d = colorDistSq(c, bg)
-                colTot += 1
-                if d >= inkThreshSq { colInk += 1 }
-                if d >= coreThreshSq { coreInkPts.append(c) }
-                sy += stepY
+            for idx in base..<end {
+                let s = samples[idx]
+                if s.distSq >= inkThreshSq { colInk += 1 }
+                if s.distSq >= coreThreshSq { coreInkPts.append(s.color) }
             }
             if colInk > 0 {
-                activeColPixels += colTot
+                activeColPixels += (end - base)
                 activeColInk += colInk
             }
-            x += stepX
         }
         if activeColPixels > 0 {
             let glyphInkRatio = Float(activeColInk) / Float(activeColPixels)
@@ -908,6 +963,7 @@ enum ImageTranslator {
                     } else {
                         hi = mid
                     }
+                    if hi - lo < 0.25 { break }
                 }
                 return (best, ok, bestCharWrap)
             }
@@ -956,9 +1012,6 @@ enum ImageTranslator {
 
         // Pass 1: Inpaint ALL original text regions onto canvas first (no overlap-erase bugs).
         var canvas = source.rgba
-        for idx in stride(from: 3, to: canvas.count, by: 4) {
-            canvas[idx] = 0xFF
-        }
 
         for idx in 0..<prepared.count {
             try Task.checkCancellation()
@@ -981,10 +1034,6 @@ enum ImageTranslator {
         }
 
         // Pass 2: Render all translated text onto the inpainted canvas via CoreGraphics / AppKit typography.
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw CloudFailure("无法创建图片渲染画布。")
-        }
-
         let rendered: CGImage? = try canvas.withUnsafeMutableBytes { rawPtr in
             guard let base = rawPtr.baseAddress,
                   let ctx = CGContext(
@@ -993,8 +1042,8 @@ enum ImageTranslator {
                       height: imgH,
                       bitsPerComponent: 8,
                       bytesPerRow: imgW * 4,
-                      space: colorSpace,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                      space: CloudOCRImage.sRGBColorSpace,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                   ) else {
                 throw CloudFailure("无法创建图片渲染上下文。")
             }
