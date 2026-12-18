@@ -10,6 +10,7 @@ struct AppleServicesTests {
     @MainActor
     static func main() async throws {
         try await testTranslationModelAndVision()
+        try await testAppleTranslationEngine()
         testSuppliersAndMigration()
         testOpenAICompatibleHelpers()
         testEnhancedShortcuts()
@@ -35,38 +36,93 @@ struct AppleServicesTests {
 
         model.begin(with: "This request will be superseded.")
         model.begin(with: "这是一个中文翻译测试。")
-        try await waitForJob(model)
-        precondition(model.appleJob?.target == .english)
-        precondition(model.appleJob?.text == model.text)
+        try await waitForAppleOutcome(model)
+        if let job = model.appleJob {
+            precondition(job.target == .english)
+            precondition(job.text == model.text)
+        } else {
+            guard case .translated(let text, .english) = model.output(for: SupplierConfig.appleID),
+                  text.hasNonWhitespace else { fatalError("Expected direct zh->en Apple translation") }
+        }
         model.begin(with: "  Good morning.  ")
-        try await waitForJob(model)
-        precondition(model.appleJob?.target == .simplifiedChinese)
-        precondition(model.appleJob?.text == "Good morning.")
+        try await waitForAppleOutcome(model)
+        if let job = model.appleJob {
+            precondition(job.target == .simplifiedChinese)
+            precondition(job.text == "Good morning.")
+        } else {
+            guard case .translated(let text, .simplifiedChinese) = model.output(for: SupplierConfig.appleID),
+                  text.hasNonWhitespace else { fatalError("Expected direct en->zh Apple translation") }
+        }
         model.begin(with: "Cancel on reset")
         model.reset()
-        precondition(model.appleJob == nil && !model.isTranslating)
+        precondition(model.appleJob == nil && model.appleSessionRequest == nil && !model.isTranslating)
         model.begin(with: "Cancel on disable")
         model.setEnabled(false, for: SupplierConfig.appleID)
         model.setEnabled(true, for: SupplierConfig.appleID)
         await Task.yield()
-        precondition(model.appleJob == nil && model.output(for: SupplierConfig.appleID) == .idle)
+        precondition(model.appleJob == nil && model.appleSessionRequest == nil && model.output(for: SupplierConfig.appleID) == .idle)
 
         model.source = .english
         model.target = .english
         model.begin(with: "Good morning.")
         guard case .failed = model.output(for: SupplierConfig.appleID) else { fatalError("Same language") }
         precondition(!model.isTranslating && model.appleJob == nil)
+
+        model.source = .simplifiedChinese
+        model.target = .traditionalChinese
+        model.begin(with: "简体中文测试")
+        guard case .failed(let zhPairErr) = model.output(for: SupplierConfig.appleID),
+              zhPairErr.contains("简繁体") else { fatalError("Expected zh-Hans->zh-Hant unsupported error") }
+
+        model.source = .english
         model.target = .simplifiedChinese
-        model.translate()
+        model.begin(with: "Good morning.")
         #if compiler(>=6.2)
-        let job = model.appleJob!
         if #available(macOS 26, *),
-           await LanguageAvailability().status(from: Language.english.locale, to: job.target.locale) == .installed {
-            let session = TranslationSession(installedSource: Language.english.locale, target: job.target.locale)
-            await model.appleAction(for: job)(session)
+           await LanguageAvailability().status(from: Language.english.locale, to: Language.simplifiedChinese.locale) == .installed {
+            try await waitForAppleSettled(model)
             guard case .translated(let text, .simplifiedChinese) = model.output(for: SupplierConfig.appleID),
-                  text.hasNonWhitespace, text != job.text else { fatalError("Translation failed") }
+                  text.hasNonWhitespace, text != "Good morning." else { fatalError("Direct Apple translation failed") }
             print("Translation:", text)
+
+            // Verify explicit appleAction(for:) session path too (used by .translationTask on macOS 15 / download fallback).
+            model.begin(with: "Good evening.")
+            if let job = model.appleJob {
+                let session = TranslationSession(installedSource: Language.english.locale, target: job.target.locale)
+                await model.appleAction(for: job)(session)
+            } else {
+                try await waitForAppleSettled(model)
+            }
+            guard case .translated(let evening, .simplifiedChinese) = model.output(for: SupplierConfig.appleID),
+                  evening.hasNonWhitespace else { fatalError("Apple session action failed") }
+
+            // Verify short auto-detected words do not fail with unableToIdentifyLanguage.
+            model.source = nil
+            model.target = nil
+            model.begin(with: "Apple")
+            try await waitForAppleSettled(model)
+            guard case .translated(let appleZh, .simplifiedChinese) = model.output(for: SupplierConfig.appleID),
+                  appleZh.hasNonWhitespace else { fatalError("Short word auto-detect Apple translation failed") }
+            print("Short word Apple ->", appleZh)
+
+            model.begin(with: "早上好")
+            try await waitForAppleSettled(model)
+            guard case .translated(let morningEn, .english) = model.output(for: SupplierConfig.appleID),
+                  morningEn.hasNonWhitespace else { fatalError("Short Chinese auto-detect Apple translation failed") }
+            print("Short Chinese 早上好 ->", morningEn)
+
+            // Verify multi-line text preserves single \n and double \n\n verbatim.
+            model.source = .english
+            model.target = .simplifiedChinese
+            model.begin(with: "First line.\nSecond line.\n\nThird paragraph.")
+            try await waitForAppleSettled(model)
+            guard case .translated(let multiOut, .simplifiedChinese) = model.output(for: SupplierConfig.appleID) else {
+                fatalError("Multi-line Apple translation failed")
+            }
+            precondition(multiOut.contains("\n\n"), "Expected paragraph separator preserved: \(multiOut)")
+            let paragraphParts = multiOut.components(separatedBy: "\n\n")
+            precondition(paragraphParts.count == 2, "Expected exactly 2 paragraphs without doubling single newlines: \(multiOut.debugDescription)")
+            precondition(paragraphParts[0].components(separatedBy: "\n").count == 2, "Expected 2 lines in first paragraph: \(multiOut.debugDescription)")
         } else {
             print("Skipped live translation (requires macOS 26 and installed English/Chinese models)")
         }
@@ -411,56 +467,72 @@ struct AppleServicesTests {
 
     @MainActor
     static func solidColorImage(width: Int, height: Int, color: NSColor) -> CGImage {
-        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
-            color.setFill()
-            bounds.fill()
-            return true
-        }
-        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        ctx.setFillColor(red: srgb.redComponent, green: srgb.greenComponent, blue: srgb.blueComponent, alpha: srgb.alphaComponent)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()!
     }
 
     @MainActor
     static func makeTopRedBottomBlueImage(width: Int, height: Int) -> CGImage {
-        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
-            NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1).setFill()
-            NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height * 0.5).fill()
-            NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1).setFill()
-            NSRect(x: 0, y: bounds.height * 0.5, width: bounds.width, height: bounds.height * 0.5).fill()
-            return true
-        }
-        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        // CGContext origin is bottom-left: fill bottom half blue, top half red.
+        let half = CGFloat(height) * 0.5
+        ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: half))
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: half, width: CGFloat(width), height: CGFloat(height) - half))
+        return ctx.makeImage()!
     }
 
     @MainActor
     static func makeCompositeTestCard(width: Int, height: Int) -> CGImage {
-        let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { bounds in
-            NSColor.white.setFill()
-            bounds.fill()
-            ("Welcome Back" as NSString).draw(at: NSPoint(x: 24, y: 20), withAttributes: [
-                .font: NSFont.boldSystemFont(ofSize: 22),
-                .foregroundColor: NSColor(srgbRed: 0.1, green: 0.1, blue: 0.12, alpha: 1)
-            ])
-            NSColor(srgbRed: 0, green: 0.48, blue: 1, alpha: 1).setFill()
-            NSBezierPath(roundedRect: NSRect(x: 160, y: 84, width: 160, height: 40), xRadius: 8, yRadius: 8).fill()
-            ("Continue" as NSString).draw(at: NSPoint(x: 196, y: 92), withAttributes: [
-                .font: NSFont.systemFont(ofSize: 18, weight: .semibold),
-                .foregroundColor: NSColor.white
-            ])
-            // Vertical striped band at bottom
-            for x in stride(from: 0, to: Int(bounds.width), by: 8) {
-                let c = (x / 8).isMultiple(of: 2)
-                    ? NSColor(srgbRed: 0.90, green: 0.92, blue: 0.96, alpha: 1)
-                    : NSColor(srgbRed: 0.72, green: 0.78, blue: 0.88, alpha: 1)
-                c.setFill()
-                NSRect(x: x, y: 144, width: 8, height: 64).fill()
-            }
-            ("Striped background text" as NSString).draw(at: NSPoint(x: 24, y: 158), withAttributes: [
-                .font: NSFont.systemFont(ofSize: 20),
-                .foregroundColor: NSColor.black
-            ])
-            return true
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+        NSColor.white.setFill()
+        bounds.fill()
+        ("Welcome Back" as NSString).draw(at: NSPoint(x: 24, y: 20), withAttributes: [
+            .font: NSFont.boldSystemFont(ofSize: 22),
+            .foregroundColor: NSColor(srgbRed: 0.1, green: 0.1, blue: 0.12, alpha: 1)
+        ])
+        NSColor(srgbRed: 0, green: 0.48, blue: 1, alpha: 1).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 160, y: 84, width: 160, height: 40), xRadius: 8, yRadius: 8).fill()
+        ("Continue" as NSString).draw(at: NSPoint(x: 196, y: 92), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 18, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ])
+        for x in stride(from: 0, to: width, by: 8) {
+            let c = (x / 8).isMultiple(of: 2)
+                ? NSColor(srgbRed: 0.90, green: 0.92, blue: 0.96, alpha: 1)
+                : NSColor(srgbRed: 0.72, green: 0.78, blue: 0.88, alpha: 1)
+            c.setFill()
+            NSRect(x: x, y: 144, width: 8, height: 64).fill()
         }
-        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+        ("Striped background text" as NSString).draw(at: NSPoint(x: 24, y: 158), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 20),
+            .foregroundColor: NSColor.black
+        ])
+        return ctx.makeImage()!
     }
 
     static func testUpdateCheckerV2() async throws {
@@ -688,6 +760,102 @@ struct AppleServicesTests {
         precondition(nextLaunch.phase == .idle)
     }
 
+    @MainActor
+    static func testAppleTranslationEngine() async throws {
+        // 1. Line splitting & separator/whitespace preservation
+        let single = AppleTranslation.splitPreservingSeparators("Hello world")
+        precondition(single.count == 1 && single[0].core == "Hello world" && single[0].separator.isEmpty)
+
+        let formatted = "  - First \n  - Second\r\n\r\nThird line  "
+        let segs = AppleTranslation.splitPreservingSeparators(formatted)
+        precondition(segs.count == 3)
+        precondition(segs[0].leadingWhitespace == "  " && segs[0].core == "- First" && segs[0].trailingWhitespace == " " && segs[0].separator == "\n")
+        precondition(segs[1].leadingWhitespace == "  " && segs[1].core == "- Second" && segs[1].separator == "\r\n\r\n")
+        precondition(segs[2].core == "Third line" && segs[2].trailingWhitespace == "  " && segs[2].separator.isEmpty)
+        let rebuilt = AppleTranslation.reassembleSegments(segs, translations: [0: "- 第一", 1: "- 第二", 2: "第三行"])
+        precondition(rebuilt == "  - 第一 \n  - 第二\r\n\r\n第三行  ", "Unexpected rebuilt text: \(rebuilt.debugDescription)")
+
+        let blankOnly = AppleTranslation.splitPreservingSeparators("   \n\t\n ")
+        precondition(!blankOnly.contains(where: \.isTranslatable))
+
+        // 2. Out-of-order batch response reassembly via clientIdentifier
+        let en = Locale.Language(identifier: "en")
+        let zh = Locale.Language(identifier: "zh-Hans")
+        let outOfOrderResponses = [
+            TranslationSession.Response(sourceLanguage: en, targetLanguage: zh, sourceText: "Cancel", targetText: "取消", clientIdentifier: "2"),
+            TranslationSession.Response(sourceLanguage: en, targetLanguage: zh, sourceText: "Settings", targetText: "设置", clientIdentifier: "0"),
+            TranslationSession.Response(sourceLanguage: en, targetLanguage: zh, sourceText: "OK", targetText: "好", clientIdentifier: "1")
+        ]
+        let reassembled = AppleTranslation.reassembleBatch(originals: ["Settings", "OK", "Cancel"], responses: outOfOrderResponses)
+        precondition(reassembled == ["设置", "好", "取消"])
+
+        // 3. Short-text source language inference
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "OK", target: .simplifiedChinese)?.languageCode?.identifier == "en")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "Apple", target: .simplifiedChinese)?.languageCode?.identifier == "en")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "hello", target: .simplifiedChinese)?.languageCode?.identifier == "en")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "Bonjour", target: .simplifiedChinese)?.languageCode?.identifier == "fr")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "Danke", target: .simplifiedChinese)?.languageCode?.identifier == "de")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "ありがとう", target: .simplifiedChinese)?.languageCode?.identifier == "ja")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "안녕하세요", target: .simplifiedChinese)?.languageCode?.identifier == "ko")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "Привет", target: .simplifiedChinese)?.languageCode?.identifier == "ru")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "مرحبا", target: .simplifiedChinese)?.languageCode?.identifier == "ar")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "繁體中文", target: .english)?.script == .hanTraditional)
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "In Japanese, ありがとう means thank you.", target: .simplifiedChinese)?.languageCode?.identifier == "en")
+        precondition(AppleTranslation.inferSourceLanguageSync(for: "12345", target: .simplifiedChinese) == nil)
+
+        // 4. Language equivalence helpers
+        precondition(AppleTranslation.isSameLanguage(Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "zh-CN")))
+        precondition(!AppleTranslation.isSameLanguage(Locale.Language(identifier: "zh-Hans"), Locale.Language(identifier: "zh-Hant")))
+        precondition(AppleTranslation.isSameLanguage(Locale.Language(identifier: "en"), Locale.Language(identifier: "en-GB")))
+        precondition(AppleTranslation.isSameLanguage(Locale.Language(identifier: "ar"), Locale.Language(identifier: "ar-AE")))
+
+        // 5. Complete TranslationError message mapping
+        precondition(AppleTranslation.errorMessage(for: CancellationError()).contains("取消"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.nothingToTranslate).contains("未找到"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.unsupportedLanguagePairing).contains("语言组合"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.unsupportedSourceLanguage).contains("原文语言"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.unsupportedTargetLanguage).contains("译文语言"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.unableToIdentifyLanguage).contains("无法识别"))
+        precondition(AppleTranslation.errorMessage(for: TranslationError.internalError).contains("内部错误"))
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            precondition(AppleTranslation.errorMessage(for: TranslationError.notInstalled).contains("语言包"))
+            precondition(AppleTranslation.errorMessage(for: TranslationError.alreadyCancelled).contains("取消"))
+            precondition(AppleTranslation.isNotInstalledError(TranslationError.notInstalled))
+            precondition(AppleTranslation.isFatalError(TranslationError.notInstalled))
+            precondition(AppleTranslation.isFatalError(TranslationError.alreadyCancelled))
+        }
+        #endif
+
+        // 6. Live LanguageAvailability preflight & direct batch translation (macOS 26+)
+        if case .unsupported(let sameMsg) = await AppleTranslation.resolvePlan(sampleText: "Hello", source: .english, target: .english) {
+            precondition(sameMsg.contains("相同"))
+        } else {
+            fatalError("Expected same-language unsupported plan")
+        }
+        if case .unsupported(let zhMsg) = await AppleTranslation.resolvePlan(sampleText: "你好", source: .simplifiedChinese, target: .traditionalChinese) {
+            precondition(zhMsg.contains("简繁体"))
+        } else {
+            fatalError("Expected zh-Hans->zh-Hant unsupported plan")
+        }
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *),
+           await LanguageAvailability().status(from: en, to: zh) == .installed {
+            let shortPlan = await AppleTranslation.resolvePlan(sampleText: "Apple", source: nil, target: .simplifiedChinese)
+            guard case .direct(let src, _) = shortPlan, src.languageCode?.identifier == "en" else {
+                fatalError("Expected direct en->zh plan for short word Apple, got \(shortPlan)")
+            }
+            let batchOut = try await AppleTranslation.translateBatchDirect(
+                texts: ["Settings", "OK", "Cancel"],
+                installedSource: en,
+                target: zh
+            )
+            precondition(batchOut.count == 3 && batchOut.allSatisfy(\.hasNonWhitespace))
+            print("Apple batch UI labels:", batchOut.joined(separator: " / "))
+        }
+        #endif
+    }
+
     static func testSharedTextHelpers() {
         precondition(!"   \n\t\r  ".hasNonWhitespace)
         precondition("  a ".hasNonWhitespace)
@@ -696,12 +864,21 @@ struct AppleServicesTests {
     }
 
     @MainActor
-    static func waitForJob(_ model: TranslationModel) async throws {
+    static func waitForAppleOutcome(_ model: TranslationModel) async throws {
         for _ in 0..<500 {
-            if model.appleJob != nil { return }
+            if model.appleJob != nil || model.output(for: SupplierConfig.appleID) != .translating { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        fatalError("Language detection timed out")
+        fatalError("Apple translation start timed out")
+    }
+
+    @MainActor
+    static func waitForAppleSettled(_ model: TranslationModel) async throws {
+        for _ in 0..<500 {
+            if model.output(for: SupplierConfig.appleID) != .translating { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        fatalError("Apple translation completion timed out")
     }
 
     @MainActor
