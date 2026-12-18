@@ -1603,9 +1603,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 try Task.checkCancellation()
 
                 if transSupplier.kind == .apple {
-                    if sourceLang == destination {
-                        throw CloudFailure("原文和译文语言相同，请选择其他语言。")
-                    }
                     let translated = try await self.imageTranslationState.runAppleBatchTranslation(
                         texts: blocks.map(\.sourceText),
                         source: sourceLang,

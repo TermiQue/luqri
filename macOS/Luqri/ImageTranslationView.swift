@@ -17,13 +17,7 @@ final class ImageTranslationState {
     struct AppleBatchJob: Identifiable, Sendable {
         let id: UUID
         let texts: [String]
-        let source: Language?
-        let target: Language
         let complete: @MainActor @Sendable (Result<[String], any Error>) -> Void
-
-        var appleConfiguration: TranslationSession.Configuration {
-            .init(source: source?.locale, target: target.locale)
-        }
     }
 
     var phase: Phase = .idle
@@ -35,8 +29,10 @@ final class ImageTranslationState {
     var pinned: Bool = false
     var copiedFlash: Bool = false
     var sequence: Int = 0
-    var appleBatchJob: AppleBatchJob?
+    var appleSessionRequest: AppleTranslation.SessionRequest?
+    var appleCancelToken: Int = 0
 
+    @ObservationIgnored private var appleBatchJob: AppleBatchJob?
     @ObservationIgnored private var copyResetTask: Task<Void, Never>?
 
     var sideBySide: Bool {
@@ -106,105 +102,109 @@ final class ImageTranslationState {
     ) async throws -> [String] {
         try Task.checkCancellation()
         cancelAppleJob()
+
+        let sample = texts.joined(separator: "\n")
+        let plan = await AppleTranslation.resolvePlan(sampleText: sample, source: source, target: target)
+        try Task.checkCancellation()
+
+        switch plan {
+        case .unsupported(let message):
+            throw CloudFailure(message)
+        case .direct(let installedSource, let targetLocale):
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                do {
+                    return try await AppleTranslation.translateBatchDirect(
+                        texts: texts,
+                        installedSource: installedSource,
+                        target: targetLocale
+                    )
+                } catch where AppleTranslation.isNotInstalledError(error) {
+                    // Asset evicted mid-flight: fall through to SwiftUI .translationTask download sheet.
+                    return try await runAppleBatchSessionTask(
+                        texts: texts,
+                        source: installedSource,
+                        target: targetLocale
+                    )
+                }
+            }
+            #endif
+            return try await runAppleBatchSessionTask(
+                texts: texts,
+                source: installedSource,
+                target: targetLocale
+            )
+        case .sessionTask(let resolvedSource, let targetLocale):
+            return try await runAppleBatchSessionTask(
+                texts: texts,
+                source: resolvedSource,
+                target: targetLocale
+            )
+        }
+    }
+
+    private func runAppleBatchSessionTask(
+        texts: [String],
+        source: Locale.Language?,
+        target: Locale.Language
+    ) async throws -> [String] {
+        try Task.checkCancellation()
         let jobID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 var resumed = false
-                let job = AppleBatchJob(id: jobID, texts: texts, source: source, target: target) { result in
+                let job = AppleBatchJob(id: jobID, texts: texts) { result in
                     guard !resumed else { return }
                     resumed = true
                     continuation.resume(with: result)
                 }
                 self.appleBatchJob = job
+                self.appleSessionRequest = AppleTranslation.SessionRequest(
+                    id: jobID,
+                    source: source,
+                    target: target
+                )
             }
         } onCancel: {
             Task { @MainActor [weak self] in
                 guard let self, let job = self.appleBatchJob, job.id == jobID else { return }
                 self.appleBatchJob = nil
+                self.appleSessionRequest = nil
+                self.appleCancelToken &+= 1
                 job.complete(.failure(CancellationError()))
             }
         }
     }
 
-    nonisolated func appleBatchAction(for job: AppleBatchJob) -> (TranslationSession) async -> Void {
-        { session in
-            let stillActive = await MainActor.run { self.appleBatchJob?.id == job.id }
-            guard stillActive, !Task.isCancelled else {
-                await MainActor.run { job.complete(.failure(CancellationError())) }
-                return
+    func runAppleBatchSession(jobID: UUID, session: TranslationSession) async {
+        guard let job = appleBatchJob, job.id == jobID, !Task.isCancelled else { return }
+        do {
+            let ordered = try await AppleTranslation.translateBatch(job.texts, using: session)
+            if appleBatchJob?.id == job.id {
+                appleBatchJob = nil
+                appleSessionRequest = nil
             }
-            do {
-                let requests = job.texts.enumerated().map { idx, text in
-                    TranslationSession.Request(sourceText: text, clientIdentifier: String(idx))
-                }
-                var ordered = job.texts
-                do {
-                    let responses = try await session.translations(from: requests)
-                    for response in responses {
-                        if let idStr = response.clientIdentifier, let idx = Int(idStr),
-                           idx >= 0 && idx < ordered.count {
-                            let trimmed = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty { ordered[idx] = trimmed }
-                        }
-                    }
-                } catch {
-                    // If a single noisy OCR token fails a multi-block batch, retry per-block while propagating fatal pairing/install errors.
-                    if job.texts.count <= 1 || Self.isFatalAppleTranslationError(error) {
-                        throw error
-                    }
-                    var anySucceeded = false
-                    var lastError: (any Error)?
-                    for (idx, text) in job.texts.enumerated() {
-                        try Task.checkCancellation()
-                        do {
-                            let resp = try await session.translate(text)
-                            let trimmed = resp.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty { ordered[idx] = trimmed }
-                            anySucceeded = true
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            if Self.isFatalAppleTranslationError(error) { throw error }
-                            lastError = error
-                        }
-                    }
-                    if !anySucceeded, let lastError { throw lastError }
-                }
-                await MainActor.run {
-                    if self.appleBatchJob?.id == job.id { self.appleBatchJob = nil }
-                    job.complete(.success(ordered))
-                }
-            } catch {
-                await MainActor.run {
-                    if self.appleBatchJob?.id == job.id { self.appleBatchJob = nil }
-                    job.complete(.failure(error))
-                }
+            job.complete(.success(ordered))
+        } catch {
+            if appleBatchJob?.id == job.id {
+                appleBatchJob = nil
+                appleSessionRequest = nil
             }
-        }
-    }
-
-    private nonisolated static func isFatalAppleTranslationError(_ error: any Error) -> Bool {
-        if error is CancellationError { return true }
-        guard let err = error as? TranslationError else { return false }
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            switch err {
-            case .notInstalled, .alreadyCancelled: return true
-            default: break
-            }
-        }
-        #endif
-        switch err {
-        case .unsupportedLanguagePairing, .unsupportedSourceLanguage, .unsupportedTargetLanguage:
-            return true
-        default:
-            return false
+            job.complete(.failure(error))
         }
     }
 
     func cancelAppleJob() {
-        guard let job = appleBatchJob else { return }
+        guard let job = appleBatchJob else {
+            if appleSessionRequest != nil {
+                appleSessionRequest = nil
+                appleCancelToken &+= 1
+            }
+            return
+        }
         appleBatchJob = nil
+        appleSessionRequest = nil
+        appleCancelToken &+= 1
         job.complete(.failure(CancellationError()))
     }
 
@@ -698,11 +698,11 @@ private struct AppleBatchTranslationTask: View {
     let state: ImageTranslationState
 
     var body: some View {
-        if let job = state.appleBatchJob {
-            Color.clear
-                .frame(width: 0, height: 0)
-                .translationTask(job.appleConfiguration, action: state.appleBatchAction(for: job))
-                .id(job.id)
+        AppleTranslationHost(
+            request: state.appleSessionRequest,
+            cancelToken: state.appleCancelToken
+        ) { jobID, session in
+            await state.runAppleBatchSession(jobID: jobID, session: session)
         }
     }
 }

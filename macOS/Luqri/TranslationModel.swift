@@ -51,10 +51,6 @@ struct TranslationJob: Sendable {
     let target: Language
 
     var supplierID: String { supplier.id }
-
-    var appleConfiguration: TranslationSession.Configuration {
-        .init(source: source?.locale, target: target.locale)
-    }
 }
 
 enum TranslationOutput: Equatable {
@@ -99,6 +95,9 @@ final class TranslationModel {
     @ObservationIgnored private var activeJobs: [String: UUID] = [:]
     private(set) var isTranslating = false
     private(set) var appleJob: TranslationJob?
+    private(set) var appleSessionRequest: AppleTranslation.SessionRequest?
+    private(set) var appleCancelToken = 0
+    @ObservationIgnored private var appleTask: Task<Void, Never>?
     @ObservationIgnored private var detectionTask: Task<Void, Never>?
     @ObservationIgnored private var inputTask: Task<Void, Never>?
     @ObservationIgnored private var cloudTasks: [String: Task<Void, Never>] = [:]
@@ -369,14 +368,20 @@ final class TranslationModel {
 
     private func startJobs(_ input: String, destination: Language) {
         for supplier in enabledSuppliers where output(for: supplier.id) == .translating {
-            if supplier.kind == .apple, source == destination {
-                slot(for: supplier.id).value = .failed("原文和译文语言相同，请选择其他语言。")
-                continue
+            if supplier.kind == .apple {
+                if source == destination {
+                    slot(for: supplier.id).value = .failed("原文和译文语言相同，请选择其他语言。")
+                    continue
+                }
+                if source?.isChinese == true && destination.isChinese {
+                    slot(for: supplier.id).value = .failed("Apple 翻译暂不支持简繁体中文互译，请更换原文语言或译文语言，或使用其他翻译服务。")
+                    continue
+                }
             }
             let job = TranslationJob(text: input, supplier: supplier, source: source, target: destination)
             activeJobs[supplier.id] = job.id
             if supplier.kind == .apple {
-                appleJob = job
+                startAppleJob(job)
                 continue
             }
             cloudTasks[supplier.id] = Task { [weak self] in
@@ -392,15 +397,90 @@ final class TranslationModel {
         if activeJobs.isEmpty { isTranslating = false }
     }
 
-    nonisolated func appleAction(for job: TranslationJob) -> (TranslationSession) async -> Void {
-        { session in
-            guard await self.appleJob?.id == job.id, !Task.isCancelled else { return }
-            do {
-                let response = try await session.translate(job.text)
-                await self.finish(job, with: .success(response.targetText))
-            } catch {
-                await self.finish(job, with: .failure(error))
+    private func startAppleJob(_ job: TranslationJob) {
+        appleTask?.cancel()
+        appleTask = nil
+        appleJob = job
+        appleSessionRequest = nil
+
+        appleTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let plan = await AppleTranslation.resolvePlan(
+                sampleText: job.text,
+                source: job.source,
+                target: job.target
+            )
+            guard !Task.isCancelled, self.activeJobs[job.supplierID] == job.id else { return }
+
+            switch plan {
+            case .unsupported(let message):
+                self.finish(job, with: .failure(CloudFailure(message)))
+            case .direct(let installedSource, let targetLocale):
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    do {
+                        let translated = try await AppleTranslation.translateDirect(
+                            text: job.text,
+                            installedSource: installedSource,
+                            target: targetLocale
+                        )
+                        guard !Task.isCancelled, self.activeJobs[job.supplierID] == job.id else { return }
+                        self.finish(job, with: .success(translated))
+                    } catch is CancellationError {
+                        return
+                    } catch where AppleTranslation.isNotInstalledError(error) {
+                        guard !Task.isCancelled, self.activeJobs[job.supplierID] == job.id else { return }
+                        self.appleTask = nil
+                        self.appleSessionRequest = AppleTranslation.SessionRequest(
+                            id: job.id,
+                            source: installedSource,
+                            target: targetLocale
+                        )
+                    } catch {
+                        guard !Task.isCancelled, self.activeJobs[job.supplierID] == job.id else { return }
+                        self.finish(job, with: .failure(error))
+                    }
+                    return
+                }
+                #endif
+                self.appleTask = nil
+                self.appleSessionRequest = AppleTranslation.SessionRequest(
+                    id: job.id,
+                    source: installedSource,
+                    target: targetLocale
+                )
+            case .sessionTask(let resolvedSource, let targetLocale):
+                self.appleTask = nil
+                self.appleSessionRequest = AppleTranslation.SessionRequest(
+                    id: job.id,
+                    source: resolvedSource,
+                    target: targetLocale
+                )
             }
+        }
+    }
+
+    func runAppleSession(jobID: UUID, session: TranslationSession) async {
+        guard let job = appleJob, job.id == jobID, !Task.isCancelled else { return }
+        await executeAppleSession(for: job, session: session)
+    }
+
+    func executeAppleSession(for job: TranslationJob, session: TranslationSession) async {
+        guard appleJob?.id == job.id, !Task.isCancelled else { return }
+        do {
+            let translated = try await AppleTranslation.translateText(job.text, using: session)
+            guard !Task.isCancelled else { return }
+            finish(job, with: .success(translated))
+        } catch is CancellationError {
+            return
+        } catch {
+            finish(job, with: .failure(error))
+        }
+    }
+
+    nonisolated func appleAction(for job: TranslationJob) -> @MainActor (TranslationSession) async -> Void {
+        { session in
+            await self.executeAppleSession(for: job, session: session)
         }
     }
 
@@ -431,13 +511,26 @@ final class TranslationModel {
 
     private func cancelJob(for supplierID: String) {
         activeJobs[supplierID] = nil
-        if appleJob?.supplierID == supplierID { appleJob = nil }
+        if appleJob?.supplierID == supplierID {
+            cancelAppleTranslation()
+        }
         outputs[supplierID]?.value = .idle
         cloudTasks.removeValue(forKey: supplierID)?.cancel()
         if !outputs.values.contains(where: { $0.value == .translating }) {
             detectionTask?.cancel()
             detectionTask = nil
             isTranslating = false
+        }
+    }
+
+    private func cancelAppleTranslation() {
+        appleTask?.cancel()
+        appleTask = nil
+        let hadActiveSession = appleSessionRequest != nil || appleJob != nil
+        appleJob = nil
+        appleSessionRequest = nil
+        if hadActiveSession {
+            appleCancelToken &+= 1
         }
     }
 
@@ -471,7 +564,7 @@ final class TranslationModel {
         detectionTask = nil
         activeJobs.removeAll()
         if isTranslating { isTranslating = false }
-        if appleJob != nil { appleJob = nil }
+        cancelAppleTranslation()
         for task in cloudTasks.values { task.cancel() }
         cloudTasks.removeAll()
         for slot in outputs.values where slot.value != .idle { slot.value = .idle }
@@ -481,7 +574,11 @@ final class TranslationModel {
         guard activeJobs[job.supplierID] == job.id else { return }
         activeJobs[job.supplierID] = nil
         if activeJobs.isEmpty { isTranslating = false }
-        if job.supplier.kind == .apple { appleJob = nil }
+        if job.supplier.kind == .apple {
+            appleTask = nil
+            appleJob = nil
+            appleSessionRequest = nil
+        }
         cloudTasks[job.supplierID] = nil
         switch outcome {
         case .success(let translation):
@@ -492,29 +589,7 @@ final class TranslationModel {
     }
 
     static func message(for error: any Error) -> String {
-        if error is CancellationError { return "翻译已取消。" }
-        guard let translationError = error as? TranslationError else { return error.localizedDescription }
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            switch translationError {
-            case .notInstalled: return "请先下载 Apple 翻译所需的语言包。"
-            case .alreadyCancelled: return "Apple 翻译已取消。"
-            default: break
-            }
-        }
-        #endif
-        switch translationError {
-        case .nothingToTranslate:
-            return "未找到可翻译的文字。"
-        case .unsupportedLanguagePairing:
-            return "当前语言组合无法翻译，请更换原文语言或译文语言。"
-        case .unsupportedSourceLanguage, .unsupportedTargetLanguage:
-            return "Apple 翻译不支持该语言，请更换语言。"
-        case .unableToIdentifyLanguage:
-            return "无法识别原文语言，请手动选择原文语言。"
-        default:
-            return "Apple 翻译未完成，请重试。"
-        }
+        AppleTranslation.errorMessage(for: error)
     }
 }
 

@@ -536,11 +536,11 @@ private struct AppleTranslationTask: View {
     let model: TranslationModel
 
     var body: some View {
-        if let job = model.appleJob {
-            Color.clear
-                .frame(width: 0, height: 0)
-                .translationTask(job.appleConfiguration, action: model.appleAction(for: job))
-                .id(job.id)
+        AppleTranslationHost(
+            request: model.appleSessionRequest,
+            cancelToken: model.appleCancelToken
+        ) { jobID, session in
+            await model.runAppleSession(jobID: jobID, session: session)
         }
     }
 }
