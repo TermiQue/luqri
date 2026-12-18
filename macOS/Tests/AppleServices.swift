@@ -18,6 +18,7 @@ struct AppleServicesTests {
         testImageEncodingAndClipboard()
         try await testImageTranslatorEngineAndVisionLines()
         try await testUpdateCheckerV2()
+        try await testCloudHTTPDownload()
         testSharedTextHelpers()
         print("All macOS tests passed")
     }
@@ -230,8 +231,8 @@ struct AppleServicesTests {
         // Default macOS shortcuts preserved + image translate shortcut.
         precondition(Command.translate.defaultShortcut.label == "⌥D")
         precondition(Command.recognize.defaultShortcut.label == "⌥W")
-        precondition(Command.screenshotTranslate.defaultShortcut.label == "⌥S")
-        precondition(Command.imageTranslate.defaultShortcut.label == "⌥E")
+        precondition(Command.screenshotTranslate.defaultShortcut.label == "⌥E")
+        precondition(Command.imageTranslate.defaultShortcut.label == "⌥S")
 
         // Reserved single-press Cmd+C vs valid double-tap Cmd+C.
         let singleCopy = Shortcut(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), key: "c", doubleTap: false)
@@ -548,21 +549,21 @@ struct AppleServicesTests {
         precondition(ReleaseVersion.parse("1.0.4+build.1") == nil)
         precondition(ReleaseVersion.parse(" 1.0.4") == nil)
 
-        // 2. Strict schemaVersion 2 manifest validation.
+        // 2. Strict schemaVersion 2 manifest validation (versioned package filenames per docs/auto-update.md).
         let validManifestJSON = """
         {
           "schemaVersion": 2,
           "version": "1.1.0",
           "packages": {
-            "Luqri-macOS-arm64.dmg": {
+            "Luqri-1.1.0-macOS-arm64.dmg": {
               "size": 1142682,
               "sha256": "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df"
             },
-            "Luqri-Setup-Windows-x64.exe": {
+            "Luqri-1.1.0-Setup-Windows-x64.exe": {
               "size": 2505837,
               "sha256": "326920a3cae336a0ff4e56e7aa93e50e2fbab5dd8ff49a103939e9bee9d511be"
             },
-            "Luqri-Setup-Windows-arm64.exe": {
+            "Luqri-1.1.0-Setup-Windows-arm64.exe": {
               "size": 2463113,
               "sha256": "e008dcd551b71fe4c0b87f91d9154f3d1d532c16df10ce7e296cb3592cd74017"
             }
@@ -571,13 +572,13 @@ struct AppleServicesTests {
         """
         let validData = Data(validManifestJSON.utf8)
 
-        let available = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.4", architecture: .arm64)
+        let available = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.5", architecture: .arm64)
         precondition(available.phase == .available)
         precondition(available.latestVersion == "1.1.0")
-        precondition(available.target?.filename == "Luqri-macOS-arm64.dmg")
+        precondition(available.target?.filename == "Luqri-1.1.0-macOS-arm64.dmg")
         precondition(available.target?.size == 1142682)
         precondition(available.target?.sha256 == "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df")
-        precondition(available.target?.downloadURL == "https://github.com/TermiQue/luqri/releases/download/v1.1.0/Luqri-macOS-arm64.dmg")
+        precondition(available.target?.downloadURL == "https://github.com/TermiQue/luqri/releases/download/v1.1.0/Luqri-1.1.0-macOS-arm64.dmg")
         precondition(available.target?.releaseURL == "https://github.com/TermiQue/luqri/releases/tag/v1.1.0")
 
         // Equal or lower remote version must not downgrade.
@@ -587,15 +588,16 @@ struct AppleServicesTests {
         precondition(noDowngrade.phase == .upToDate && noDowngrade.target == nil)
 
         // Unsupported architecture must fail cleanly without target.
-        let unsupportedArch = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.4", architecture: .unsupported)
+        let unsupportedArch = UpdateChecker.parseManifest(data: validData, currentVersion: "1.0.5", architecture: .unsupported)
         precondition(unsupportedArch.phase == .failed && unsupportedArch.target == nil)
 
         // UTF-8 BOM rejected.
         var bomData = Data([0xEF, 0xBB, 0xBF])
         bomData.append(validData)
-        precondition(UpdateChecker.parseManifest(data: bomData, currentVersion: "1.0.4", architecture: .arm64).phase == .failed)
+        precondition(UpdateChecker.parseManifest(data: bomData, currentVersion: "1.0.5", architecture: .arm64).phase == .failed)
 
-        // Invalid manifests: wrong schemaVersion, float schemaVersion, duplicate keys, extra fields, missing package, bad sha256/size.
+        // Invalid manifests: wrong schemaVersion, float schemaVersion, duplicate keys, extra fields,
+        // unversioned/mismatched package names, missing package, bad sha256/size.
         let invalidManifests: [String] = [
             validManifestJSON.replacingOccurrences(of: "\"schemaVersion\": 2", with: "\"schemaVersion\": 1"),
             validManifestJSON.replacingOccurrences(of: "\"schemaVersion\": 2", with: "\"schemaVersion\": 2.0"),
@@ -603,6 +605,8 @@ struct AppleServicesTests {
             validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"v1.1.0\""),
             validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"1.1.0\", \"notes\": \"extra\""),
             validManifestJSON.replacingOccurrences(of: "\"version\": \"1.1.0\"", with: "\"version\": \"1.1.0\", \"version\": \"1.1.0\""),
+            validManifestJSON.replacingOccurrences(of: "Luqri-1.1.0-macOS-arm64.dmg", with: "Luqri-macOS-arm64.dmg"),
+            validManifestJSON.replacingOccurrences(of: "Luqri-1.1.0-macOS-arm64.dmg", with: "Luqri-1.0.9-macOS-arm64.dmg"),
             validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 0"),
             validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 1142682.0"),
             validManifestJSON.replacingOccurrences(of: "\"size\": 1142682", with: "\"size\": 1142682, \"url\": \"https://example.com/a.dmg\""),
@@ -615,7 +619,7 @@ struct AppleServicesTests {
               "schemaVersion": 2,
               "version": "1.1.0",
               "packages": {
-                "Luqri-macOS-arm64.dmg": {
+                "Luqri-1.1.0-macOS-arm64.dmg": {
                   "size": 1142682,
                   "sha256": "bca8e368295bfc09e894ff4ebabafc18b8bb8f826d8d2d318ee7a4fdfd2089df"
                 }
@@ -624,7 +628,7 @@ struct AppleServicesTests {
             """
         ]
         for bad in invalidManifests {
-            let status = UpdateChecker.parseManifest(data: Data(bad.utf8), currentVersion: "1.0.4", architecture: .arm64)
+            let status = UpdateChecker.parseManifest(data: Data(bad.utf8), currentVersion: "1.0.5", architecture: .arm64)
             precondition(status.phase == .failed, "Expected invalid manifest to fail: \(bad)")
         }
 
@@ -643,20 +647,20 @@ struct AppleServicesTests {
         let digest = CloudDigest.hex(SHA256.hash(data: payload))
 
         let server = try LoopbackHTTPServer(routes: [
-            "/releases/download/v1.1.0/Luqri-macOS-arm64.dmg": .body(200, payload),
+            "/releases/download/v1.1.0/Luqri-1.1.0-macOS-arm64.dmg": .body(200, payload),
             "/releases/download/v1.1.0/bad-hash.dmg": .body(200, Data("corrupted-dmg-bytes-same-length!!".utf8)),
             "/releases/download/v1.1.0/bad-size.dmg": .body(200, Data("short".utf8)),
-            "/releases/download/v1.1.0/insecure-redirect.dmg": .redirect("http://example.com/Luqri-macOS-arm64.dmg")
+            "/releases/download/v1.1.0/insecure-redirect.dmg": .redirect("http://example.com/Luqri-1.1.0-macOS-arm64.dmg")
         ])
         defer { server.stop() }
         let baseURL = "http://127.0.0.1:\(server.port)"
 
         let goodTarget = UpdatePackageTarget(
             version: "1.1.0",
-            filename: "Luqri-macOS-arm64.dmg",
+            filename: "Luqri-1.1.0-macOS-arm64.dmg",
             size: Int64(payload.count),
             sha256: digest,
-            downloadURL: "\(baseURL)/releases/download/v1.1.0/Luqri-macOS-arm64.dmg",
+            downloadURL: "\(baseURL)/releases/download/v1.1.0/Luqri-1.1.0-macOS-arm64.dmg",
             releaseURL: UpdateChecker.releaseTagURL(for: "1.1.0")
         )
         let staged = try await UpdateChecker.downloadAndVerify(
@@ -672,7 +676,7 @@ struct AppleServicesTests {
         // Checksum mismatch must fail and delete the .part file.
         let badTarget = UpdatePackageTarget(
             version: "1.1.0",
-            filename: "Luqri-macOS-arm64.dmg",
+            filename: "Luqri-1.1.0-macOS-arm64.dmg",
             size: Int64(payload.count),
             sha256: digest,
             downloadURL: "\(baseURL)/releases/download/v1.1.0/bad-hash.dmg",
@@ -695,7 +699,7 @@ struct AppleServicesTests {
         // Size mismatch must fail and delete the .part file.
         let badSizeTarget = UpdatePackageTarget(
             version: "1.1.0",
-            filename: "Luqri-macOS-arm64.dmg",
+            filename: "Luqri-1.1.0-macOS-arm64.dmg",
             size: Int64(payload.count),
             sha256: digest,
             downloadURL: "\(baseURL)/releases/download/v1.1.0/bad-size.dmg",
@@ -718,7 +722,7 @@ struct AppleServicesTests {
         // Insecure HTTP redirect to non-loopback host must be rejected.
         let redirectTarget = UpdatePackageTarget(
             version: "1.1.0",
-            filename: "Luqri-macOS-arm64.dmg",
+            filename: "Luqri-1.1.0-macOS-arm64.dmg",
             size: Int64(payload.count),
             sha256: digest,
             downloadURL: "\(baseURL)/releases/download/v1.1.0/insecure-redirect.dmg",
@@ -758,6 +762,42 @@ struct AppleServicesTests {
         // Subsequent launch returns idle.
         let nextLaunch = UpdateChecker.startupStatus(currentVersion: "1.1.0", defaults: defaults, updatesDirectory: tempDir)
         precondition(nextLaunch.phase == .idle)
+    }
+
+    static func testCloudHTTPDownload() async throws {
+        let blob = Data(repeating: 0x5A, count: 128 * 1024)
+        let server = try LoopbackHTTPServer(routes: [
+            "/img.bin": .body(200, blob),
+            "/missing": .body(404, Data("not found".utf8))
+        ])
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+
+        // Chunked download succeeds within maxBytes.
+        let (downloaded, status) = try await CloudHTTP.download(URL(string: "\(base)/img.bin")!, maxBytes: 256 * 1024, timeout: 10)
+        precondition(status == 200 && downloaded == blob)
+
+        // Non-200 status is returned cleanly to caller.
+        let (_, notFoundStatus) = try await CloudHTTP.download(URL(string: "\(base)/missing")!, maxBytes: 1024, timeout: 10)
+        precondition(notFoundStatus == 404)
+
+        // Exceeding maxBytes is rejected immediately.
+        var rejectedLimit = false
+        do {
+            _ = try await CloudHTTP.download(URL(string: "\(base)/img.bin")!, maxBytes: 32 * 1024, timeout: 10)
+        } catch is CloudFailure {
+            rejectedLimit = true
+        }
+        precondition(rejectedLimit, "Expected CloudHTTP.download to reject payloads exceeding maxBytes")
+
+        // Non-HTTP(S) schemes are rejected.
+        var rejectedScheme = false
+        do {
+            _ = try await CloudHTTP.download(URL(string: "file:///etc/hosts")!, maxBytes: 1024, timeout: 5)
+        } catch is CloudFailure {
+            rejectedScheme = true
+        }
+        precondition(rejectedScheme, "Expected CloudHTTP.download to reject non-HTTP schemes")
     }
 
     @MainActor
