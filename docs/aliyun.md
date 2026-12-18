@@ -1,5 +1,7 @@
 # 阿里云配置要求
 
+**简体中文** · [English](aliyun.en.md)
+
 [返回服务配置](../README.md#服务配置) · macOS 和 Windows
 
 ## 服务与权限

@@ -1,5 +1,7 @@
 # 火山引擎配置要求
 
+**简体中文** · [English](volcengine.en.md)
+
 [返回服务配置](../README.md#服务配置) · macOS 和 Windows
 
 ## 服务与权限
